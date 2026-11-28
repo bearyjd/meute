@@ -278,6 +278,33 @@ work:
 5. **Progress** -- the page polls the run status (current item, done/remaining,
    recent outcomes).
 
+Resolve and Dismiss on the inbox tab are durable decisions: the page sends
+the same transaction as `meute resolve|dismiss --request-key` (above), under the
+operator label `web`, which the server chooses (an `operator` in the request is
+ignored). `POST /api/act` takes `{verb, id, n, message?, reason?,
+request_key, expected_revision}`: `id` is the report id (`<repo>/<name>`),
+`request_key` is 8-128 of `A-Za-z0-9._:-` and `expected_revision` the
+finding's `revision` from `GET /api/inbox`. Both are required for `resolve`
+and `dismiss`; missing or malformed fields are 400 and write nothing. Replies:
+
+| Status | Body | Meaning |
+|---|---|---|
+| 200 | `{ok, message, receipt, replayed}` | applied (or, `replayed: true`, a retry of an applied request) |
+| 400 | `{error: "invalid", message}` or `{ok: false, message}` | bad request; nothing written |
+| 409 | `{error: "stale_revision", current_revision}` | the finding changed: review it, decide again with a new key |
+| 409 | `{error: "key_conflict"}` | the key was used for a different decision: inspect the finding |
+| 409 | `{error: "indeterminate", receipt, current_revision}` | an earlier attempt may have applied and the finding changed since: inspect it |
+| 503 | `{error: "busy"}` | `state/reports.lock` is busy: retry with the SAME key |
+| 500 | `{error: "receipt_unreadable"}` | the stored receipt for this key is damaged and left untouched for the owner |
+| 500 | `{ok: false, message: "internal error"}` | retry with the SAME key |
+
+The page makes one request key per decision. When a reply is lost or
+retryable (no reply, 503, other 5xx) it offers **Retry**, which resends the same
+key, revision and text, so the decision applies at most once. On
+`stale_revision` it reloads the inbox, shows the finding again and waits for
+**Reviewed** before a new decision (with a new key). Reloading the page only
+reads the current state; it never resubmits. Promote is unchanged.
+
 Safety model: it binds `127.0.0.1` by default (loopback only). Every POST needs
 a per-process token plus Host/Origin checks. Start refuses while the fleet is
 paused or a run is already going, and the runner's own quota floor still
