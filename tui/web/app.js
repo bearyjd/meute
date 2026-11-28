@@ -8,7 +8,12 @@ const beacon = (url) => { fetch(url, { keepalive: true }).catch(() => {}); };
 window.onerror = (msg, src, line) => {
   beacon("/api/client-error?msg=" + encodeURIComponent(msg + " @" + src + ":" + line));
 };
-const state = { data: null, rows: [], sel: -1, tab: "findings", busy: false };
+// seen: the selected finding's key and the revision /api/inbox gave for it when
+// the operator selected it. pending: a resolve/dismiss with no confirmed reply,
+// resent unchanged by Retry. review: a finding key whose decision was refused as
+// stale; no new decision on it until the operator clicks Reviewed.
+const state = { data: null, rows: [], sel: -1, tab: "findings", busy: false,
+  seen: null, pending: null, review: null };
 
 function el(tag, text, cls) {
   const e = document.createElement(tag);
@@ -28,6 +33,28 @@ async function getJSON(url) {
   if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
   return r.json();
 }
+
+// DECISION-BEGIN: pure (no DOM, no fetch); tests run this block under node.
+function newRequestKey(bytes) {
+  return "web-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// What the page does with one resolve/dismiss reply. status 0 = no reply at all.
+//   done: show the receipt, refresh.   retry: offer Retry with the SAME request.
+//   stale: refresh, operator review, then a NEW decision (new key).
+//   inspect: key conflict / indeterminate: refresh, say to inspect the finding.
+//   unreadable: the stored receipt is damaged; retrying cannot help.
+//   rejected: refused as invalid or forbidden; nothing was written.
+function decisionOutcome(status, body) {
+  const error = body && typeof body === "object" ? body.error : undefined;
+  if (status === 200) return body && body.ok && body.receipt ? "done" : "retry";
+  if (status === 409 && error === "stale_revision") return "stale";
+  if (status === 409 && (error === "key_conflict" || error === "indeterminate")) return "inspect";
+  if (error === "receipt_unreadable") return "unreadable";
+  if (status === 0 || status === 503 || status >= 500) return "retry";
+  return "rejected";
+}
+// DECISION-END
 
 async function postAct(payload) {
   const r = await fetch("/api/act", {
@@ -109,6 +136,7 @@ async function select(i) {
   state.sel = i;
   markSelected();
   const f = state.rows[i];
+  state.seen = { key: findingKey(f), revision: f.revision };
   $("panel").hidden = false;
   $("panel-title").textContent = f.report + " #" + f.n + "  " + f.title;
   $("panel-body").textContent = "loading...";
@@ -142,6 +170,79 @@ function fillReasons() {
   });
 }
 
+const findingKey = (f) => f.report + "#" + f.n;
+
+function showDecision(text, mode) {
+  $("decision").hidden = !text;
+  $("decision-text").textContent = text || "";
+  $("act-retry").hidden = mode !== "retry";
+  $("act-reviewed").hidden = mode !== "review";
+}
+
+async function sendDecision(payload) {
+  let r;
+  try {
+    r = await fetch("/api/act", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Meute-Token": TOKEN },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return { status: 0, body: null };
+  }
+  let body = null;
+  try { body = await r.json(); } catch (e) { body = null; }
+  return { status: r.status, body: body };
+}
+
+// Show a finding again after a refresh, decided or not, so it can be reviewed.
+async function reselect(key) {
+  let i = state.rows.findIndex((f) => findingKey(f) === key);
+  if (i < 0) {
+    $("show-decided").checked = true;
+    renderFindings();
+    i = state.rows.findIndex((f) => findingKey(f) === key);
+  }
+  if (i >= 0) await select(i);
+}
+
+async function submitDecision(payload) {
+  state.busy = true;
+  try {
+    const { status, body } = await sendDecision(payload);
+    const out = decisionOutcome(status, body);
+    const msg = (body && body.message) || (status ? "HTTP " + status : "no reply from the server");
+    const key = payload.id + "#" + payload.n;
+    state.pending = out === "retry" ? payload : null;
+    if (out === "done") {
+      const rec = body.receipt;
+      showDecision("receipt " + rec.receipt_id + ": " + rec.finding_key + " " + rec.disposition
+        + (body.replayed ? " (replayed: applied once)" : ""), null);
+      notice(body.message, true);
+      await refresh();
+    } else if (out === "retry") {
+      showDecision("not confirmed (" + msg + "). Retry resends the same request; it applies at most "
+        + "once. Reloading the page only reads the current state.", "retry");
+      notice("decision not confirmed", false);
+    } else if (out === "stale") {
+      state.review = key;
+      await refresh();
+      await reselect(key);
+      showDecision(msg + " (current revision " + body.current_revision + ")", "review");
+      notice("finding changed: review it before deciding", false);
+    } else if (out === "inspect") {
+      await refresh();
+      showDecision(msg, null);
+      notice(msg, false);
+    } else {
+      showDecision(out === "unreadable" ? msg : "", null);
+      notice("action failed: " + msg, false);
+    }
+  } finally {
+    state.busy = false;
+  }
+}
+
 async function act(verb) {
   if (state.busy) return;
   const f = state.rows[state.sel];
@@ -149,16 +250,28 @@ async function act(verb) {
   const payload = { verb: verb, id: f.report, n: f.n };
   if (verb === "promote") {
     if (!window.confirm("Promote " + f.report + " #" + f.n + "?")) return;
-  } else if (verb === "dismiss") {
-    const reason = $("dismiss-reason").value;
-    if (!reason) { notice("dismiss needs a reason", false); return; }
-    payload.reason = reason;
-    const m = $("dismiss-message").value.trim();
-    if (m) payload.message = m;
-  } else if (verb === "resolve") {
-    const m = $("resolve-message").value.trim();
-    if (!m) { notice("resolve needs a message", false); return; }
-    payload.message = m;
+  } else {
+    if (state.pending) { notice("an unconfirmed decision is waiting: Retry it first", false); return; }
+    if (state.review === findingKey(f)) {
+      notice("this finding changed: review it, then click Reviewed", false);
+      return;
+    }
+    if (verb === "dismiss") {
+      const reason = $("dismiss-reason").value;
+      if (!reason) { notice("dismiss needs a reason", false); return; }
+      payload.reason = reason;
+      const m = $("dismiss-message").value.trim();
+      if (m) payload.message = m;
+    } else {
+      const m = $("resolve-message").value.trim();
+      if (!m) { notice("resolve needs a message", false); return; }
+      payload.message = m;
+    }
+    const seen = state.seen && state.seen.key === findingKey(f) ? state.seen.revision : f.revision;
+    payload.expected_revision = seen;
+    payload.request_key = newRequestKey(crypto.getRandomValues(new Uint8Array(16)));
+    await submitDecision(payload);
+    return;
   }
   state.busy = true;
   try {
@@ -236,5 +349,13 @@ $("show-decided").addEventListener("change", renderFindings);
 $("act-promote").addEventListener("click", () => act("promote"));
 $("act-dismiss").addEventListener("click", () => act("dismiss"));
 $("act-resolve").addEventListener("click", () => act("resolve"));
+$("act-retry").addEventListener("click", () => {
+  if (state.pending && !state.busy) submitDecision(state.pending);
+});
+$("act-reviewed").addEventListener("click", () => {
+  state.review = null;
+  showDecision("", null);
+  notice("decide again: the new decision gets a new request key", true);
+});
 
 refresh();

@@ -1,6 +1,9 @@
 """Shared fixtures for the tui/webserver.py tests (not a test module itself).
 
 The inbox and run modules are faked; real act(), meute plan and run.sh never run.
+DecisionWebTestCase instead serves a real inbox reader over a disposable
+MEUTE_ROOT (decisions_helpers.Fixture), so resolve/dismiss run the real
+decisions.run_decide against real receipt storage.
 """
 import http.client
 import json
@@ -9,10 +12,12 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tui"))
 import webserver  # noqa: E402
+import inbox  # noqa: E402  (lib/ is on sys.path via webserver)
 
 REASONS = ["false-positive", "wont-fix"]
 
@@ -73,10 +78,14 @@ class FakeRun:
 class WebTestCase(unittest.TestCase):
     run_factory = None  # set to FakeRun to serve a fake run module
 
+    def make_inbox(self):
+        return FakeInbox()
+
     def setUp(self):
-        self.inbox = FakeInbox()
+        self.inbox = self.make_inbox()
         self.run = self.run_factory() if self.run_factory else None
-        self.server, self.token = webserver.make_server("127.0.0.1", 0, self.inbox, self.run)
+        self.server, self.token = webserver.make_server("127.0.0.1", 0, self.inbox, self.run,
+                                                        root=getattr(self, "meute_root", None))
         self.port = self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.02}, daemon=True)
@@ -110,6 +119,82 @@ class WebTestCase(unittest.TestCase):
 
     def post_act(self, payload, **kw):
         return self.request("POST", "/api/act", payload, **kw)
+
+
+class RealInbox:
+    """lib/inbox.py's real finding reader over a fixture root, minus the
+    bin/meute subprocesses dump() adds (status, branches)."""
+
+    DISMISS_REASONS = inbox.DISMISS_REASONS
+
+    def __init__(self, root):
+        self.root = str(root)
+        self.dump_calls = 0
+
+    def dump(self):
+        self.dump_calls += 1
+        reports, findings = inbox.load_reports(self.root)
+        return {"unreadable": [], "status": {}, "reports": reports, "findings": findings,
+                "branches": [], "dismiss_reasons": list(inbox.DISMISS_REASONS)}
+
+    def finding_body(self, rid, n):
+        return f"evidence of {rid}#{n}"
+
+    def act(self, verb, *rest):
+        raise AssertionError(f"{verb} must not go through inbox.act here")
+
+
+class DecisionWebTestCase(WebTestCase):
+    """A real web server over a fixture MEUTE_ROOT with real receipt storage.
+
+    Every POST /api/act is recorded: self.posts (parsed bodies) and
+    self.replies ((status, body, dropped)). Set self.drop_replies = N to run the
+    next N requests fully but send no reply: the client sees the connection
+    close, as on a lost reply."""
+
+    def make_inbox(self):
+        return RealInbox(self.fx.root)
+
+    def setUp(self):
+        from decisions_helpers import Fixture
+        self.fx = Fixture(self)
+        self.meute_root = str(self.fx.root)
+        self.posts, self.replies, self.drop_replies = [], [], 0
+        routes = patch.dict(webserver.ROUTES, {("POST", "/api/act"): self._recording_act})
+        routes.start()
+        self.addCleanup(routes.stop)
+        super().setUp()
+
+    def _recording_act(self, h, query):
+        read, send = h.read_json, h.send_json
+        drop = self.drop_replies > 0
+        if drop:
+            self.drop_replies -= 1
+
+        def recorded_read():
+            body = read()
+            self.posts.append(body)
+            return body
+
+        def recorded_send(status, obj):
+            self.replies.append((status, obj, drop))
+            if not drop:
+                send(status, obj)
+        h.read_json, h.send_json = recorded_read, recorded_send
+        webserver.post_act(h, query)
+
+    def finding(self, rid, n):
+        resp, raw = self.request("GET", "/api/inbox")
+        self.assertEqual(resp.status, 200)
+        found = [f for f in json.loads(raw)["findings"] if (f["report"], f["n"]) == (rid, n)]
+        self.assertEqual(len(found), 1, (rid, n))
+        return found[0]
+
+    def decide(self, verb, rid, n, key, rev, **fields):
+        payload = {"verb": verb, "id": rid, "n": n, "request_key": key, "expected_revision": rev,
+                   **fields}
+        resp, raw = self.post_act(payload)
+        return resp.status, json.loads(raw)
 
 
 def web_file(name):

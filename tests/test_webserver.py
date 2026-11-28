@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
@@ -38,9 +39,12 @@ class ReadTests(WebTestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(raw.decode(), "body of r1#2")
         self.assertTrue(resp.getheader("Content-Type").startswith("text/plain"))
+        resp, raw = self.request("GET", "/api/finding?id=alpha%2Faudit-a&n=1")
+        self.assertEqual((resp.status, raw.decode()), (200, "body of alpha/audit-a#1"))
 
     def test_finding_bad_args_is_400(self):
-        for q in ("id=../x&n=1", "id=r1&n=0", "id=r1&n=x", "n=1"):
+        for q in ("id=../x&n=1", "id=r1&n=0", "id=r1&n=x", "n=1", "id=a/../b&n=1",
+                  "id=a/b/c&n=1", "id=/b&n=1", "id=./b&n=1"):
             resp, _ = self.request("GET", "/api/finding?" + q)
             self.assertEqual(resp.status, 400, q)
 
@@ -96,27 +100,58 @@ class GuardTests(WebTestCase):
         self.assertEqual(resp.status, 200)
 
 
+RX = {"request_key": "key-00001", "expected_revision": "r1:absent"}
+
+
 class ActTests(WebTestCase):
+    """parse_act and the promote path. Resolve/dismiss against real receipt
+    storage: test_webserver_decisions.py."""
+
     def assert400(self, payload):
         resp, _ = self.post_act(payload)
         self.assertEqual(resp.status, 400, payload)
         self.assertEqual(self.inbox.calls, [])
 
     def test_dismiss_empty_reason_is_400(self):
-        self.assert400({"verb": "dismiss", "id": "r1", "n": 1, "reason": ""})
-        self.assert400({"verb": "dismiss", "id": "r1", "n": 1})
+        self.assert400({"verb": "dismiss", "id": "a/r1", "n": 1, "reason": "", **RX})
+        self.assert400({"verb": "dismiss", "id": "a/r1", "n": 1, **RX})
 
     def test_dismiss_reason_not_in_dismiss_reasons_is_400(self):
-        self.assert400({"verb": "dismiss", "id": "r1", "n": 1, "reason": "because"})
-
-    def test_dismiss_post_never_calls_dump(self):
-        resp, _ = self.post_act({"verb": "dismiss", "id": "r1", "n": 1, "reason": "wont-fix"})
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(self.inbox.dump_calls, 0)
+        self.assert400({"verb": "dismiss", "id": "a/r1", "n": 1, "reason": "because", **RX})
 
     def test_resolve_empty_message_is_400(self):
-        self.assert400({"verb": "resolve", "id": "r1", "n": 1, "message": "  "})
-        self.assert400({"verb": "resolve", "id": "r1", "n": 1})
+        self.assert400({"verb": "resolve", "id": "a/r1", "n": 1, "message": "  ", **RX})
+        self.assert400({"verb": "resolve", "id": "a/r1", "n": 1, **RX})
+
+    def test_parse_act_decision_tuple(self):
+        reasons = ["wont-fix"]
+        self.assertEqual(
+            webserver.parse_act({"verb": "resolve", "id": "a/r1", "n": 2, "message": " fixed ", **RX}, reasons),
+            ("resolve", "a/r1", 2, "", "fixed", "key-00001", "r1:absent"))
+        self.assertEqual(
+            webserver.parse_act({"verb": "dismiss", "id": "a/r1", "n": 2, "reason": "wont-fix", **RX}, reasons),
+            ("dismiss", "a/r1", 2, "wont-fix", "", "key-00001", "r1:absent"))
+
+    def test_decisions_require_request_key_and_expected_revision(self):
+        base = {"verb": "resolve", "id": "a/r1", "n": 1, "message": "fixed"}
+        rev = "r1:" + "a" * 64
+        for extra in ({}, {"request_key": "key-00001"}, {"expected_revision": rev},
+                      {"request_key": "short", "expected_revision": rev},
+                      {"request_key": "key 00001", "expected_revision": rev},
+                      {"request_key": "key-00001\n", "expected_revision": rev},
+                      {"request_key": 12345678, "expected_revision": rev},
+                      {"request_key": "k" * 129, "expected_revision": rev},
+                      {"request_key": "key-00001", "expected_revision": "r1:" + "A" * 64},
+                      {"request_key": "key-00001", "expected_revision": "r1:abc"},
+                      {"request_key": "key-00001", "expected_revision": "absent"},
+                      {"request_key": "key-00001", "expected_revision": None},
+                      {"request_key": "key-00001", "expected_revision": rev + "\n"}):
+            self.assert400({**base, **extra})
+            self.assert400({**base, "verb": "dismiss", "reason": "wont-fix", **extra})
+
+    def test_decision_ids_are_report_ids(self):
+        for rid in ("r1", "../etc", "a/../b", "a/b/c", "./b", "a b/c", "", 5, None):
+            self.assert400({"verb": "resolve", "id": rid, "n": 1, "message": "m", **RX})
 
     def test_bad_n_is_400(self):
         for n in (0, -1, "x", True, 1.5, None):
@@ -145,15 +180,19 @@ class ActTests(WebTestCase):
         self.assertEqual(json.loads(raw), {"ok": True, "message": "done"})
         self.assertEqual(self.inbox.calls, [("promote", "r1", 3)])
 
-    def test_valid_dismiss_passes_reason_and_message(self):
-        resp, _ = self.post_act({"verb": "dismiss", "id": "r1", "n": 2,
-                                 "reason": "wont-fix", "message": "later"})
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(self.inbox.calls, [("dismiss", "r1", 2, "wont-fix", "later")])
-
-    def test_valid_resolve_passes_message(self):
-        self.post_act({"verb": "resolve", "id": "r1", "n": 2, "message": "fixed"})
-        self.assertEqual(self.inbox.calls, [("resolve", "r1", 2, "fixed")])
+    def test_resolve_and_dismiss_never_call_inbox_act(self):
+        # They go through decisions.run_decide; an unknown report is exit 2 -> 400.
+        empty = tempfile.TemporaryDirectory()
+        self.addCleanup(empty.cleanup)
+        self.server.meute_root = empty.name
+        for payload in ({"verb": "resolve", "id": "a/r1", "n": 2, "message": "fixed", **RX},
+                        {"verb": "dismiss", "id": "a/r1", "n": 2, "reason": "wont-fix", **RX}):
+            resp, raw = self.post_act(payload)
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(json.loads(raw)["message"], "no such report: a/r1")
+        self.assertEqual(self.inbox.calls, [])
+        self.assertEqual(self.inbox.dump_calls, 0)
+        self.assertEqual(os.listdir(empty.name), [])
 
     def test_act_failure_passes_through_200(self):
         self.inbox.result = {"ok": False, "message": "nope"}

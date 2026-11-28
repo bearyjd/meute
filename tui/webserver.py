@@ -2,7 +2,9 @@
 
     python3 tui/webserver.py --host 127.0.0.1 --port 8642
 
-Every state change goes through inbox.act (-> bin/meute), so the page cannot
+Promote goes through inbox.act (-> bin/meute); resolve and dismiss go through
+decisions.run_decide, the durable transaction `meute resolve|dismiss
+--request-key` runs, under the operator label WEB_OPERATOR. So the page cannot
 drift from the CLI. Every request needs an exact Host match and is refused
 when the browser marks it cross-site or same-site (Sec-Fetch-Site): another
 site's <img> or no-cors fetch sends the right Host, and POST /api/plan/start
@@ -36,7 +38,9 @@ from urllib.parse import parse_qs, urlsplit
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("MEUTE_ROOT") or os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+import decisions  # noqa: E402
 import inbox  # noqa: E402
+import receipt_keys  # noqa: E402
 from report import ReportError  # noqa: E402
 
 sys.path.insert(0, HERE)
@@ -55,6 +59,10 @@ PLACEHOLDER = (
 )
 ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VERBS = ("promote", "dismiss", "resolve")
+REVISION_RE = re.compile(r"r1:(?:absent|[0-9a-f]{64})")
+# The operator label every browser decision is recorded under. The server picks
+# it, never the request body: it scopes the receipt (receipt_keys.scope_hash).
+WEB_OPERATOR = "web"
 MAX_BODY = 64 * 1024
 # R17: the token is printed as a startup link; opening it sets this cookie, and
 # only a request carrying it gets the page with the token embedded.
@@ -100,28 +108,47 @@ def _text(payload: dict, key: str) -> str:
     return val.strip()
 
 
+def _request_fields(payload: dict) -> tuple[str, str]:
+    key, rev = payload.get("request_key"), payload.get("expected_revision")
+    if not isinstance(key, str) or not receipt_keys.KEY_RE.fullmatch(key):
+        raise BadRequest("request_key must match [A-Za-z0-9._:-]{8,128}")
+    if not isinstance(rev, str) or not REVISION_RE.fullmatch(rev):
+        raise BadRequest("expected_revision must be a finding revision from /api/inbox")
+    return key, rev
+
+
 def parse_act(payload: object, reasons: list[str]) -> tuple:
-    """Validate an /api/act body into act() positional args."""
+    """Validate an /api/act body.
+
+    promote: act() positional args, as before. resolve/dismiss: (verb, rid, n,
+    reason, message, request_key, expected_revision) for decisions.run_decide.
+    """
     if not isinstance(payload, dict):
         raise BadRequest("body must be a JSON object")
     verb, rid, n = payload.get("verb"), payload.get("id"), payload.get("n")
     if verb not in VERBS:
         raise BadRequest("unknown verb")
-    if not valid_id(rid):
+    if verb == "promote":
+        if not valid_id(rid):
+            raise BadRequest("bad id")
+        if not valid_n(n):
+            raise BadRequest("n must be a positive integer")
+        return (verb, rid, n)
+    # Decisions name a report as inbox lists it: <repo>/<name>.
+    if not isinstance(rid, str) or not receipt_keys.valid_report_id(rid):
         raise BadRequest("bad id")
     if not valid_n(n):
         raise BadRequest("n must be a positive integer")
-    if verb == "promote":
-        return (verb, rid, n)
+    key, rev = _request_fields(payload)
+    message = _text(payload, "message")
     if verb == "dismiss":
         reason = _text(payload, "reason")
         if reason not in reasons:
             raise BadRequest("reason must be one of the dismiss reasons")
-        return (verb, rid, n, reason, _text(payload, "message"))
-    message = _text(payload, "message")
+        return (verb, rid, n, reason, message, key, rev)
     if not message:
         raise BadRequest("message is required")
-    return (verb, rid, n, message)
+    return (verb, rid, n, "", message, key, rev)
 
 
 # -------------------------------------------------------------- handlers ---
@@ -171,7 +198,9 @@ def get_inbox(h: "Handler", query: dict) -> None:
 def get_finding(h: "Handler", query: dict) -> None:
     rid = (query.get("id") or [""])[0]
     raw_n = (query.get("n") or [""])[0]
-    if not valid_id(rid) or not raw_n.isdigit() or int(raw_n) < 1:
+    # A finding's report id is <repo>/<name>, as /api/inbox lists it.
+    ok_id = valid_id(rid) or receipt_keys.valid_report_id(rid)
+    if not ok_id or not raw_n.isdigit() or int(raw_n) < 1:
         raise BadRequest("bad id or n")
     body = h.server.inbox_mod.finding_body(rid, int(raw_n))
     h.send_bytes(200, body.encode(), "text/plain; charset=utf-8")
@@ -180,7 +209,38 @@ def get_finding(h: "Handler", query: dict) -> None:
 def post_act(h: "Handler", query: dict) -> None:
     mod = h.server.inbox_mod
     args = parse_act(h.read_json(), list(mod.DISMISS_REASONS))
-    h.send_json(200, mod.act(*args))
+    if args[0] == "promote":
+        return h.send_json(200, mod.act(*args))
+    verb, rid, n, reason, message, key, rev = args
+    code, body = decisions.run_decide(h.server.meute_root, verb, h.server.operator, key, rid,
+                                      str(n), message, "", reason, rev)
+    status, extra = decision_status(code, body)
+    h.send_json(status, {**body, **extra})
+
+
+DECISION_MESSAGES = {
+    "stale_revision": "the finding changed since you loaded it: review it again and decide anew",
+    "key_conflict": "this request key was already used for a different decision: "
+                    "inspect the finding's current state",
+    "indeterminate": "an earlier attempt with this key may or may not have applied and the "
+                     "finding has since changed: inspect its current state before deciding again",
+    "busy": "the state lock is busy: retry the same request",
+    "receipt_unreadable": "the stored receipt for this request is unreadable; it was left "
+                          "untouched for the owner to inspect",
+}
+
+
+def decision_status(code: int, body: dict) -> tuple[int, dict]:
+    """decisions.run_decide exit code -> (HTTP status, extra JSON fields)."""
+    if code == 0:
+        rec = body["receipt"]
+        what = "resolved" if rec["operation"] == "finding.resolve" else "dismissed"
+        tail = " (replayed)" if body.get("replayed") else ""
+        return 200, {"ok": True, "message": f"{what} finding {rec['n']} of {rec['report_id']}{tail}"}
+    error = body.get("error", "")
+    message = DECISION_MESSAGES.get(error) or body.get("detail") or error or "decision failed"
+    status = {2: 400, 3: 409, 4: 409, 5: 409, 75: 503}.get(code, 500)
+    return status, {"ok": False, "message": message}
 
 
 def call_run(h: "Handler", method: str, *args) -> None:
@@ -481,10 +541,11 @@ def validate_fleet_finding(value: str) -> None:
         raise ValueError("expected a finding identity of the form repo/report#number")
 
 
-def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None):
+def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None):
     """Build (server, token). port=0 picks a free port: read server.server_port.
 
     run_mod defaults to a RunController for ROOT; constructing one runs nothing.
+    root is the MEUTE_ROOT resolve/dismiss decisions write under (default ROOT).
     """
     if finding is not None:
         validate_fleet_finding(finding)
@@ -499,6 +560,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.bound_host = host
     server.client_events = []  # (kind, detail) beacons from the page; see record_client
     server.inbox_mod = inbox_mod
+    server.meute_root = root if root is not None else ROOT
+    server.operator = WEB_OPERATOR
     server.run_mod = run_mod if run_mod is not None else runctl.RunController(ROOT)
     return server, server.token
 

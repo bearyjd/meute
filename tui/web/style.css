@@ -54,3 +54,4 @@ progress { appearance: none; -webkit-appearance: none; border: 0; background: #2
 progress::-webkit-progress-bar { background: #2c3038; }
 progress::-webkit-progress-value { background: #3b82f6; }
 progress::-moz-progress-bar { background: #3b82f6; }
+#decision { padding: 0 16px 8px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
