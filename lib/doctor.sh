@@ -95,13 +95,15 @@ cmd_doctor() {
     unknown_keys="$(python3 "$MANIFEST_PY" unknown-policy-keys "$MANIFEST" 2>/dev/null | paste -sd, - || true)"
     [[ -z "$unknown_keys" ]] \
       || d_warn "unknown policy key(s): ${unknown_keys//,/, } - not read by anything, so the default applies"
-    local repos community
+    local repos community triage
+    triage="$(python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])) or {}; print(len(d.get('triage') or []))" "$MANIFEST")"
     repos="$(python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])) or {}; print(len(d.get('repos') or []))" "$MANIFEST")"
     community="$(python3 -c "import yaml,sys; d=yaml.safe_load(open(sys.argv[1])) or {}; print(len(d.get('community') or []))" "$MANIFEST")"
-    if (( repos == 0 && community == 0 )); then
+    if (( repos == 0 && community == 0 && triage == 0 )); then
       d_warn "no projects configured — the fleet is inert until you fill in repos.yaml"
     else
       d_ok "${repos} repo(s), ${community} community project(s)"
+      (( triage == 0 )) || d_ok "${triage} account-wide triage entry(ies)"
       local slot
       for slot in daily weekly; do
         d_ok "$(printf '%-7s queue: %s item(s), next: %s' "$slot" \

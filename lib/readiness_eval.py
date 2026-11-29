@@ -93,7 +93,8 @@ def _parse_report(path: Path, directory: str, name: str, repo: str) -> dict:
     parsed = report_lib.parse_findings(body)  # as the inbox reads it; every match sits in a Findings section
     findings = [
         {"id": f"{rid}#{f['n']}", "report": rid, "n": f["n"], "severity": f["severity"],
-         "fingerprint": report_lib.fingerprint(fp_repo, f["location"], f["title"])}
+         "fingerprint": report_lib.fingerprint(fp_repo, f["location"], f["title"],
+                                               report_lib.is_triage(meta))}
         for f in parsed
     ]
     return {**entry, "findings": findings}

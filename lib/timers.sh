@@ -108,6 +108,9 @@ for key in ('repos', 'community'):
     for project in (d.get(key) or []):
         if isinstance(project, dict):
             scan(project.get('allowed_tools'))
+# A triage: entry names no command in any allowlist: the runner calls gh itself.
+if d.get('triage'):
+    seen.add('gh')
 print('\n'.join(sorted(seen)))
 " "$MANIFEST" 2>/dev/null)
 

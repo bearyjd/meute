@@ -234,12 +234,15 @@ def _validated_entry(data: dict, root: str, repo: str, task: str, slot: str):
     queue = manifest.build_queue(data, slot, root)
     key = f"{repo}/{task}"
     matches = [e for e in queue if e.get("key") == key]
+    # Every section the queue is built from, normalised as it normalises them
+    # (a triage entry's path is defaulted, and entry_digest reads it).
+    named = [p for kind in ("triage", "repos", "community")
+             for p in manifest.checked_projects(data, kind, tasks, root) if p["name"] == repo]
+    listing = [p for p in named if task in (p.get("tasks") or [])]
     if not matches:
-        projects = {p.get("name"): p for kind in ("repos", "community")
-                    for p in (data.get(kind) or []) if isinstance(p, dict)}
-        if repo not in projects:
+        if not named:
             raise Rejected("not-enrolled", f"{repo} is not in the manifest")
-        if task not in (projects[repo].get("tasks") or []):
+        if not listing:
             raise Rejected("task-not-allowed", f"{task} is not a task of {repo}")
         if slot not in (tasks[task].get("slots") or list(manifest.VALID_SLOTS)):
             raise Rejected("slot-not-allowed", f"{task} does not run in the {slot} slot")
@@ -250,9 +253,7 @@ def _validated_entry(data: dict, root: str, repo: str, task: str, slot: str):
         raise Rejected("task-not-allowed", f"{key} is not a read-only task without a ticket")
     if plan_queue.plan_task_class(tasks[task], tiers[tasks[task]["tier"]]) != "local":
         raise Rejected("task-not-allowed", f"{key} reaches beyond the checkout")
-    project = next(p for kind in ("repos", "community") for p in (data.get(kind) or [])
-                   if isinstance(p, dict) and p.get("name") == repo)
-    return entry, project, tasks[task]
+    return entry, listing[0], tasks[task]
 
 
 def _replay(existing, operator: str, payload: str) -> dict:

@@ -55,7 +55,8 @@ def tool_names(tools: str) -> frozenset:
 
 def plan_task_class(task: dict, tier: dict) -> str:
     """enrollment | local | web | other."""
-    if task.get("portfolio", True) is not True:
+    # An account-wide task has no repository for a plan to stage it against.
+    if tier.get("collect") or task.get("portfolio", True) is not True:
         return "enrollment"
     names = tool_names(tier["tools"])
     if names <= LOCAL_TOOLS:

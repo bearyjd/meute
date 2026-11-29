@@ -63,6 +63,11 @@ REQUIRED_TIER_KEYS = ("tools", "permission_mode", "writes_code")
 VALID_RUNTIMES = ("host", "container")
 VALID_NETWORKS = ("none", "proxied")
 VALID_ENGINES = ("claude", "codex")
+# A tier with `collect:` has the runner gather its input before the engine
+# starts (lib/gh_triage.py for `github`). That input is third-party text, so
+# the model reading it gets file reads and nothing else.
+VALID_COLLECTORS = ("github",)
+COLLECT_TOOLS = frozenset({"Read", "Grep", "Glob"})
 # Atelier's immutable tag for this repo's overlay image, or the shared base
 # image when the repo has no overlay. Anything else -- `latest`, a registry
 # prefix, another project's overlay -- is not a pin.
@@ -221,7 +226,27 @@ def checked_tiers(data: dict) -> dict:
         if not isinstance(tier["tools"], str):
             raise ManifestError(f"tiers.{name}.tools: must be a comma-separated string")
         checked_tier_network(name, tier)
+        checked_tier_collect(name, tier)
     return tiers
+
+
+def checked_tier_collect(name: str, tier: dict) -> None:
+    """A collecting tier reads untrusted text, so it must have nothing to act with.
+
+    No shell, no web, no edits, and no `allowed_tools`: under dontAsk a read
+    outside the working directory is refused only while nothing pre-approves it.
+    """
+    if "collect" not in tier:
+        return
+    if tier["collect"] not in VALID_COLLECTORS:
+        raise ManifestError(f"tiers.{name}.collect: must be 'github'")
+    tools = {tool.strip() for tool in tier["tools"].split(",") if tool.strip()}
+    if (not tools <= COLLECT_TOOLS or tier["writes_code"] or tier.get("runtime") != "host"
+            or tier["permission_mode"] != "dontAsk" or "allowed_tools" in tier):
+        raise ManifestError(
+            f"tiers.{name}.collect: a collecting tier reads untrusted text - it takes tools "
+            "from Read,Grep,Glob only, permission_mode dontAsk, writes_code false, "
+            "runtime host and no allowed_tools")
 
 
 def checked_tier_network(name: str, tier: dict) -> None:
@@ -273,6 +298,10 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
         if "runtime" in task:
             raise ManifestError(
                 f"tasks.{name}.runtime: runtime is set per repo or in defaults, not per task")
+        if tiers[task["tier"]].get("collect") and "allowed_tools" in task:
+            raise ManifestError(
+                f"tasks.{name}.allowed_tools: tier {task['tier']} collects its input; "
+                "its tools cannot be widened")
     return tasks
 
 
@@ -280,6 +309,14 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
     projects = data.get(key) or []
     if not isinstance(projects, list):
         raise ManifestError(f"{key}: must be a list")
+    if key == "triage":
+        # Account-wide, not a checkout: the run only needs a working directory,
+        # so default to this meute checkout and a stock spec. Host-run whatever
+        # defaults.runtime says: gh is authenticated on the host.
+        projects = [{"path": root or os.getcwd(),
+                     "spec": "Source repos owned by the authenticated account and its orgs.",
+                     "runtime": "host", **p}
+                    if isinstance(p, dict) else p for p in projects]
     defaults = merged_defaults(data)
     seen = set()
     for project in projects:
@@ -315,6 +352,8 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
             if not isinstance(ticket, dict) or not ticket.get("id"):
                 raise ManifestError(f"{key}.{name}.tickets: every ticket needs an id")
             checked_ticket(f"{key}.{name}.tickets[{ticket['id']}]", ticket)
+        if key == "triage":
+            checked_triage_fields(name, project)
         checked_container_fields(key, name, project, defaults)
         files = project.get("worktree_files") or []
         if not isinstance(files, list):
@@ -328,6 +367,43 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
                 raise ManifestError(
                     f"{key}.{name}.worktree_files: {rel!r} must be a relative path inside the repo")
     return projects
+
+
+def checked_triage_fields(name: str, project: dict) -> None:
+    """What a repos: entry may say and a triage: entry may not."""
+    for field in ("tickets", "allowed_tools", "image"):
+        if field in project:
+            raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
+    if project["runtime"] != "host":
+        raise ManifestError(f"triage.{name}.runtime: a triage entry runs on the host only")
+
+
+def checked_triage_names(sections: dict) -> None:
+    """Queue keys, reports/<name>/ and tickets are all keyed by name alone."""
+    taken = {project["name"] for key in ("repos", "community") for project in sections[key]}
+    for project in sections["triage"]:
+        if project["name"] in taken:
+            raise ManifestError(
+                f"triage: entry name {project['name']!r} is already used under repos or community")
+
+
+def checked_collect_task(key: str, project: dict, task_name: str, task: dict, tier: dict,
+                         defaults: dict) -> None:
+    """triage: takes collecting tasks and nothing else; they run nowhere else."""
+    where = f"{key}.{project['name']}.tasks"
+    collects = bool(tier.get("collect"))
+    if key == "triage" and not collects:
+        raise ManifestError(
+            f"{where}: {task_name!r} is not account-wide - its tier {task['tier']!r} "
+            "does not declare collect: github (see tier2-triage in repos.yaml)")
+    if key != "triage" and collects:
+        raise ManifestError(f"{where}: {task_name!r} is account-wide and runs only under triage:")
+    engine = next((source["engine"] for source in (task, project, defaults)
+                   if source.get("engine") is not None), None)
+    if collects and engine != "claude":
+        raise ManifestError(
+            f"{where}: {task_name!r} must run on engine: claude - codex ignores the tier's "
+            "tool list (set engine: claude on the task)")
 
 
 def checked_ticket(where: str, ticket: dict) -> None:
@@ -492,6 +568,8 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
 
     image = project.get("image") if isinstance(project.get("image"), dict) else None
     return {
+        # Only on a collecting tier, so every other entry reads as before.
+        **({"collect": tier["collect"]} if tier.get("collect") else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),
@@ -538,9 +616,21 @@ def build_queue(data: dict, slot: str, root: str) -> list:
     entries = []
     machine = load_machine_tickets(root)
     stages = load_stages(root)
-    for kind, key in (("personal", "repos"), ("community", "community")):
-        for project in checked_projects(data, key, tasks, root):
+    sections = {key: checked_projects(data, key, tasks, root)
+                for key in ("triage", "repos", "community")}
+    checked_triage_names(sections)
+    # Triage first: the 80/20 ordering stays structural, and open issues and
+    # PRs are the cheapest signal there is.
+    for kind, key in (("personal", "triage"), ("personal", "repos"), ("community", "community")):
+        for project in sections[key]:
             project = with_machine_tickets(project, machine)
+            if key == "triage" and project.get("tickets"):
+                raise ManifestError(
+                    f"triage.{project['name']}: tickets are not allowed on a triage entry "
+                    "(check state/tickets.yaml)")
+            for task_name in project.get("tasks") or []:
+                task = tasks[task_name]
+                checked_collect_task(key, project, task_name, task, tiers[task["tier"]], defaults)
             etiquette = load_etiquette(root, project) if kind == "community" else {}
             # A ticket mid-pipeline goes ahead of the repo's new work: its
             # branch is already one of the counted ones, and finishing it is
@@ -667,6 +757,7 @@ def cmd_list_tasks(args: list) -> int:
             "writes_code": bool(tier["writes_code"]) if tier else None,
             "tools": tier.get("tools") if tier else None,
             "plan_class": plan_task_class(task, tier) if tier else None,
+            "account_wide": bool(tier and tier.get("collect")),
         }))
     return 0
 

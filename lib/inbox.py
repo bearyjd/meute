@@ -133,8 +133,17 @@ def _order(meta: dict, rid: str) -> tuple:
 def _group(meta: dict, rid: str, repo: str, keyfps: list[tuple[str, str]]) -> dict:
     """One report as finding_status.superseded reads it."""
     return {"group": (repo, meta.get("task", ""), meta.get("lens", "")),
-            "order": _order(meta, rid), "live": meta.get("status") == "ok",
+            "order": _order(meta, rid),
+            "live": meta.get("status") == "ok" and _read_everything(meta),
             "findings": keyfps}
+
+
+def _read_everything(meta: dict) -> bool:
+    """Whether an ok report may supersede: a finding it does not raise is only
+    gone if the run looked. A collecting run's `coverage:` line is written by
+    the runner; a triage report without one cannot be shown complete."""
+    default = "" if report_lib.is_triage(meta) else "complete"
+    return meta.get("coverage", default) == "complete"
 
 
 def _joins(occurrences: list, groups: list, rows: dict, root: str | None = None) -> tuple:
@@ -204,7 +213,8 @@ def load_reports(root: str | None = None, ids: list[str] | None = None) -> tuple
             keyfps: list[tuple[str, str]] = []
             for f in report_lib.parse_findings(body):
                 fstate, fwhen, fnote = rows.get(f"{rid}#{f['n']}", ("new", "", ""))
-                fp = report_lib.fingerprint(repo, f["location"], f["title"])
+                fp = report_lib.fingerprint(repo, f["location"], f["title"],
+                                            report_lib.is_triage(meta))
                 occurrences.append((f"{rid}#{f['n']}", fp, _order(meta, rid)))
                 keyfps.append((f"{rid}#{f['n']}", fp))
                 findings.append({
@@ -266,7 +276,8 @@ def findings_tsv(only_new: bool) -> list[str]:
         keyfps: list[tuple[str, str]] = []
         for f in report_lib.parse_findings(body):
             key = f"{rid}#{f['n']}"
-            fp = report_lib.fingerprint(fp_repo, f["location"], f["title"])
+            fp = report_lib.fingerprint(fp_repo, f["location"], f["title"],
+                                        report_lib.is_triage(meta))
             occurrences.append((key, fp, _order(meta, rid)))
             keyfps.append((key, fp))
             found.append((repo, f, key))
