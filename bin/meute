@@ -49,6 +49,15 @@
 #                                 community_share or tier3_max_in_flight until it expires (7d max)
 #   policy show | clear           what is overridden now | drop it early
 #                                 (one invocation only: MEUTE_QUOTA_FLOOR=1 bin/run.sh ...)
+#   select stage --repo R --task T --slot daily|weekly --operator O --key K [--ttl 15m] [--product-task P]
+#                                 stage an immutable run selection for one read-only, local-only
+#                                 manifest task (state/run-selections/); refused (writes-disabled)
+#                                 unless state/fleet-writes.enabled passes. It STARTS NOTHING:
+#                                 no run, no queue entry, and the scheduler never reads it
+#   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
+#   select cancel <id> --operator O
+#                                 the selection's own operator withdraws it (idempotent)
+#                                 select prints JSON; exit 0 ok, 1 rejected ("error"), 2 usage
 #   drain <daily|weekly> [--source plan|staged|manifest] [--max N] [--until HH:MM] [--repo R]...
 #                                  run the slot unforced, fire after fire (waiting up to
 #                                  900 s for the lock), until one full rotation is done,
@@ -848,6 +857,8 @@ main() {
     pause)    cmd_pause "$@" ;;
     resume)   cmd_resume "$@" ;;
     policy)   cmd_policy "$@" ;;
+    select)   exec python3 -B "${MEUTE_ROOT}/lib/run_selections.py" --state-dir "$STATE_DIR" \
+                --manifest "$MANIFEST" --policy-file "$(policy_override_file)" "$@" ;;
     drain)    cmd_drain "$@" ;;
     discover) cmd_discover "$@" ;;
     plan)     cmd_plan "$@" ;;

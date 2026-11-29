@@ -241,6 +241,48 @@ default 10) bounds the wait for `state/reports.lock`. Without `--request-key`
 both commands behave exactly as before, except that `--expected-revision` or
 `--operator` given without `--request-key` is now an error (exit 1).
 
+### Run selections — `meute select` (staged intent; starts nothing)
+
+```sh
+./bin/meute select stage --repo R --task T --slot daily|weekly --operator O --key K [--ttl 15m] [--product-task P]
+./bin/meute select show <id> [--json]
+./bin/meute select cancel <id> --operator O
+```
+
+A run selection records that operator `O` wants manifest task `R/T` run in a
+slot. **Staging starts nothing**: it does not run, queue or schedule the task,
+it never touches `state/plan-queue.json`, the cursor, the log, the hold or any
+lock, and `bin/run.sh` never reads selections. Starting one is a later
+roadmap step.
+
+`stage` is refused with `writes-disabled` unless `state/fleet-writes.enabled`
+is a passing owner record (the same default-off gate as the other receipt
+writers); `show` and `cancel` are not gated. The task must be the manifest's
+own queue entry for that repo and slot, read-only (`writes_code: false`), not a
+ticket or stage, and on a tier whose tools stay inside the checkout
+(`Read`/`Grep`/`Glob`; a portfolio task). Rejections write nothing:
+`not-enrolled`, `task-not-allowed`, `slot-not-allowed`, `bad-input`,
+`writes-disabled`, `key-conflict` (`not-enrolled` also covers a manifest that
+does not load).
+
+The selection id is the first 32 hex of `scope_hash(O, "run.select", K)`, with
+the operator and key grammar of the durable decisions above. Retrying the same
+key with the same request returns the stored selection (`created: false`),
+even after it expired or the manifest changed; the same key with a different
+request is `key-conflict`. `--ttl` is 1s-1h (`90s`, `15m`, `1h`; default 15m);
+`--product-task` is `<name>/<number>`.
+
+Each selection is one file, `state/run-selections/<id>.json` (directory 0700,
+files 0600), written once and never rewritten. It carries the operator, the
+request, the engine, `config_rev` (the manifest bytes, the policy override's
+bytes and path) and `entry_digest` (the queue entry with its path and template
+as written, plus the template's sha256). Its status is derived: `consumed` once
+`state/runs/<run id>/` exists, `cancelled` once its operator cancelled it
+(`<id>.cancelled`, idempotent; another operator gets `operator-mismatch`, a
+consumed selection `consumed`), `expired` after its ttl, else `staged`. Every
+verb prints one JSON object; exit 0 ok, 1 rejected (`error` names why), 2 usage,
+70 internal error (nothing to retry differently; e.g. `state/` is not writable).
+
 `tui` is a Textual app (PRP-003): `j`/`k` move, `Enter` shows the
 finding with its evidence, `p` promotes, `d` dismisses (a reason is required —
 it is the sole promoted-vs-dismissed signal per lens), `r` resolves, `/`
