@@ -213,6 +213,35 @@ triage:
     tasks: [gh-triage]
 ```
 
+`repos.local.yaml` and `MEUTE_MANIFEST` select standalone manifests. If your
+existing private manifest does not declare `tier2-triage` and `gh-triage`, add
+both before the `triage:` entry, keeping your other declarations. First under
+its `tiers:` mapping:
+
+```yaml
+  tier2-triage:
+    tools: "Read,Grep,Glob"
+    permission_mode: dontAsk
+    writes_code: false
+    collect: github
+    runtime: host
+```
+
+Then under its `tasks:` mapping:
+
+```yaml
+  gh-triage:
+    tier: tier2-triage
+    template: tasks/gh-triage.md
+    slots: [daily]
+    engine: claude
+    model: sonnet
+    portfolio: false
+```
+
+Run `./bin/run.sh --validate` after editing. A manifest that fails validation
+stops every daily and weekly run, not only triage.
+
 **What the model can do.** Issue and PR text is written by other people, so the
 model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
 network, no edits. Before the engine starts, the runner makes every GitHub call

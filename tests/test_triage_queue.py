@@ -164,6 +164,40 @@ class TriageQueueTest(unittest.TestCase):
                          "enrollment")
 
 
+class ReadmeEnrollmentTest(unittest.TestCase):
+    """A private manifest is standalone, so the README has to carry every declaration."""
+
+    def blocks(self):
+        text = (ROOT / "README.md").read_text()
+        section = text.split("\n## Early GitHub triage\n")[1].split("\n## ")[0]
+        return re.findall(r"```yaml\n(.*?)```", section, re.S)
+
+    def test_an_older_private_manifest_validates_after_following_the_readme(self):
+        old = load()
+        del old["tiers"]["tier2-triage"]
+        del old["tasks"]["gh-triage"]
+        old["repos"] = [repo()]
+        text = yaml.safe_dump(old, sort_keys=False)
+        # Paste each block where the README says: the indented ones directly
+        # under their mapping, the triage: entry at the top level.
+        for block in self.blocks():
+            for mapping, name in (("tiers", "tier2-triage"), ("tasks", "gh-triage")):
+                if block.startswith(f"  {name}:\n"):
+                    text = text.replace(f"\n{mapping}:\n", f"\n{mapping}:\n{block}", 1)
+                    break
+            else:
+                text += block
+        merged = yaml.safe_load(text)
+        for slot in manifest.VALID_SLOTS:
+            queue(merged, slot)
+        self.assertEqual(queue(merged)[0]["key"], "github/gh-triage")
+        # And they say what the shipped manifest says, prose aside.
+        shipped = load()
+        shipped["tiers"]["tier2-triage"].pop("description")
+        for mapping, name in (("tiers", "tier2-triage"), ("tasks", "gh-triage")):
+            self.assertEqual(merged[mapping][name], shipped[mapping][name])
+
+
 class TriageCliTest(unittest.TestCase):
     """The commands that read the manifest beside the runner."""
 
