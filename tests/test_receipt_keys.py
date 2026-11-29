@@ -1,5 +1,6 @@
 """lib/receipt_keys.py: the grammar, hashes and revision shared by every receipt PR."""
 
+import errno
 import hashlib
 import json
 import os
@@ -108,6 +109,59 @@ class FsSelftestAndFlagTest(unittest.TestCase):
             os.replace(src, dst)
         with mock.patch("os.link", overwriting_link):
             self.assertFalse(rk.fs_selftest(str(self.state))["ok"])
+
+    def test_selftest_renames_a_directory_onto_a_non_empty_directory(self):
+        real_rename, seen = os.rename, []
+
+        def spying_rename(src, dst, *a, **kw):
+            seen.append((os.path.isdir(src), os.path.isdir(dst) and bool(os.listdir(dst))))
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch("os.rename", spying_rename):
+            result = rk.fs_selftest(str(self.state))
+        self.assertEqual(seen, [(True, True)])
+        self.assertTrue(result["rename_onto_nonempty_dir_fails"])
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_selftest_fails_when_rename_over_a_directory_succeeds(self):
+        def replacing_rename(src, dst, *a, **kw):
+            for name in os.listdir(dst):
+                os.unlink(os.path.join(dst, name))
+            os.rmdir(dst)
+            os.replace(src, dst)
+        with mock.patch("os.rename", replacing_rename):
+            result = rk.fs_selftest(str(self.state))
+        self.assertFalse(result["rename_onto_nonempty_dir_fails"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_selftest_fails_on_an_unrelated_rename_error(self):
+        for code in (errno.EISDIR, errno.EXDEV, errno.EPERM, errno.ENOTDIR):
+            with self.subTest(errno=code), mock.patch(
+                    "os.rename", side_effect=OSError(code, os.strerror(code))):
+                result = rk.fs_selftest(str(self.state))
+                self.assertFalse(result["rename_onto_nonempty_dir_fails"])
+                self.assertFalse(result["ok"])
+        for code in (errno.ENOTEMPTY, errno.EEXIST):
+            with self.subTest(errno=code), mock.patch(
+                    "os.rename", side_effect=OSError(code, os.strerror(code))):
+                self.assertTrue(rk.fs_selftest(str(self.state))["ok"])
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_selftest_keeps_its_flags_and_the_other_checks(self):
+        result = rk.fs_selftest(str(self.state))
+        for flag in ("link_exclusive", "rename_onto_nonempty_dir_fails", "dir_fsync", "ok"):
+            self.assertIs(result[flag], True, flag)
+        real_open = os.open
+
+        def no_dir_fsync(path, flags, *a, **kw):
+            if flags & os.O_DIRECTORY:
+                raise OSError(errno.EINVAL, "no")
+            return real_open(path, flags, *a, **kw)
+        with mock.patch("os.open", no_dir_fsync):
+            result = rk.fs_selftest(str(self.state))
+        self.assertFalse(result["dir_fsync"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(os.listdir(self.state), [])
 
     def test_writes_disabled_without_a_valid_flag(self):
         flag = self.state / "fleet-writes.enabled"

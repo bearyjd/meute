@@ -17,6 +17,7 @@ everywhere:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -116,15 +117,21 @@ def fs_selftest(state_dir: str) -> dict:
             results["link_exclusive"] = False
         except FileExistsError:
             results["link_exclusive"] = True
+        # A DIRECTORY renamed onto a non-empty directory: POSIX refuses with
+        # ENOTEMPTY or EEXIST. (A file renamed onto any directory fails with
+        # EISDIR on every filesystem, so it proves nothing.) Any other outcome
+        # -- success, or an unrelated error -- fails the probe.
         full = os.path.join(probe, "full")
         os.mkdir(full)
         with open(os.path.join(full, "f"), "wb") as fh:
             fh.write(b"x")
+        src = os.path.join(probe, "src")
+        os.mkdir(src)
         try:
-            os.rename(a, full)
+            os.rename(src, full)
             results["rename_onto_nonempty_dir_fails"] = False
-        except OSError:
-            results["rename_onto_nonempty_dir_fails"] = True
+        except OSError as exc:
+            results["rename_onto_nonempty_dir_fails"] = exc.errno in (errno.ENOTEMPTY, errno.EEXIST)
         try:
             _fsync_dir(probe)
             results["dir_fsync"] = True
