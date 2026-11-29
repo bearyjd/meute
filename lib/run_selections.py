@@ -275,7 +275,9 @@ def stage(state_dir: str, manifest_path: str, *, repo: str, task: str, slot: str
         if isinstance(now, bool) or not isinstance(now, int):
             raise Rejected("bad-input", "now must be an integer epoch")
         domain = os.path.realpath(state_dir)
-        root = os.path.dirname(domain)
+        # domain_root is the parent of state_dir as given (MEUTE_ROOT), not of its
+        # realpath: a symlinked state/ must not move template/stage resolution.
+        root = os.path.dirname(os.path.abspath(state_dir))
         sel_id = selection_id(operator, key)
         payload = payload_sha256(repo, task, slot, ttl_s, product_task)
         path = record_path(domain, sel_id)

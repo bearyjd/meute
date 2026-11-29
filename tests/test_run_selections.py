@@ -172,6 +172,30 @@ class StageRecordTest(unittest.TestCase):
         self.assertEqual(code, 0, body)
         self.assertEqual(body["selection"]["domain"], os.path.realpath(self.fx.state))
 
+    def test_symlinked_state_validates_against_meute_root(self):
+        # MEUTE_ROOT/state is a symlink to another disk: domain is the real
+        # state dir, but templates/stages resolve under MEUTE_ROOT, as run.sh does.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        elsewhere = Path(temp.name)
+        real_state = elsewhere / "state-disk"
+        os.rename(self.fx.state, real_state)
+        self.fx.state.symlink_to(real_state, target_is_directory=True)
+        # a decoy template beside the symlink target must not be hashed
+        (elsewhere / "tmpl").mkdir()
+        (elsewhere / "tmpl" / "review.md").write_text("decoy\n")
+        code, body = self.fx.stage()
+        self.assertEqual(code, 0, body)
+        self.assertEqual(body["selection"]["domain"], os.path.realpath(real_state))
+        _, ref = Fixture(self, repo_path=self.fx.repo_path).stage()
+        self.assertEqual(body["selection"]["entry_digest"], ref["selection"]["entry_digest"])
+        (elsewhere / "tmpl" / "review.md").unlink()
+        (elsewhere / "tmpl").rmdir()
+        out = self.fx.meute("select", "stage", "--repo", "alpha", "--task", "review",
+                            "--slot", "daily", "--operator", "alice", "--key", "key-00000002")
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        self.assertTrue(json.loads(out.stdout)["created"])
+
     def test_cli_stage_and_show(self):
         out = self.fx.meute("select", "stage", "--repo", "alpha", "--task", "review",
                             "--slot", "daily", "--operator", "alice", "--key", "key-00000001",
