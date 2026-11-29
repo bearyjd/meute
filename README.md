@@ -24,8 +24,9 @@ never have to choose between committing your project list and using the tool.
 MEUTE_MANIFEST  >  repos.local.yaml  >  repos.yaml
 ```
 
-`reports/` is committed by default too — see the note under *Output* before you
-push a repo containing real audit findings.
+`reports/*/` and the fleet's files under `state/` are gitignored too: reports
+name your repos and carry unfixed findings, so never force-add them (see
+*Output*).
 
 ## Quick start
 
@@ -194,6 +195,53 @@ meute: preflight: claude is not logged in. Run:  claude auth login
 ```
 
 There is no API-key mode.
+
+## Early GitHub triage
+
+An opt-in `triage:` entry in your manifest puts one account-wide `gh-triage` run
+at the head of the daily queue. It covers the source repos you and your orgs own,
+public and private (forks and archived repos skipped), and files the open issues
+and PRs that need you as findings, so they show up in `meute findings` and the
+inbox. Forks and collaborator repos are not triaged: the ones a GitHub search
+turns up are named under the report's *Coverage*, and any it does not turn up are
+not seen at all.
+
+```yaml
+# repos.local.yaml
+triage:
+  - name: github
+    tasks: [gh-triage]
+```
+
+**What the model can do.** Issue and PR text is written by other people, so the
+model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
+network, no edits. Before the engine starts, the runner makes every GitHub call
+itself with a fixed script (`lib/gh_triage.py`: `gh api user` for your login,
+`org list`, `repo list`, `issue list`, `pr list` and `search`, all reads) and
+writes the result into the run's worktree. Collection gets up to half the task's
+timeout. The validator refuses a `tier2-triage` that has any other tool, an
+`allowed_tools` list or an engine other than claude, and a `triage:` entry that
+carries any task not on such a tier, tickets, an image or a container runtime.
+Its `name` must differ from every `repos:` and `community:` name.
+
+**When it runs.** On the host, with your `gh` login. Like every queue entry it
+takes its turn in the round-robin: it goes first only while the daily cursor is
+unset or after the rotation wraps, and a staged plan takes precedence. To run it
+now without moving the daily cursor:
+
+```sh
+./bin/meute drain daily --source manifest --repo github --max 1
+```
+
+**Its findings.** Dismiss or resolve them; they cannot be promoted (there is no
+checkout to draft a ticket against) and `findings verify` answers `unknown`. A
+finding is identified by its `owner/repo#N` alone, so a dismissed item stays
+dismissed in later reports even if what is said about it changes. The runner
+records `coverage: complete` or `partial` in each report; only a complete run
+supersedes earlier findings it no longer raises.
+
+Reports name your private repos' issues and PRs. `reports/*/` is gitignored;
+never force-add `reports/github/`.
 
 ## Triage
 

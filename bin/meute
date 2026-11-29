@@ -395,15 +395,21 @@ cmd_promote() {
   require_report "$id"
   [[ "$number" =~ ^[0-9]+$ ]] || die "promote: -f <n> is required (see: meute show ${id})"
 
+  # lib/report.py is_triage, asked of the front matter.
+  local path meta
+  path="$(report_path "$id")"
+  meta="$(python3 "$REPORT_PY" meta "$path")"
+  if jq -e '.collect == "github" or .task == "gh-triage"' <<< "$meta" >/dev/null; then
+    die "promote: ${id} is a GitHub triage report - its findings name issues and PRs, not a checkout, so no ticket can be drafted from them. Act on the item, then: meute resolve ${id} -f ${number} -m <what you did> (or meute dismiss)"
+  fi
+
   fleet_load_policy || die "could not read policy from ${MANIFEST}"
   fleet_load_scope  || die "could not read the fleet from ${MANIFEST}"
   local in_flight; in_flight="$(tier3_in_flight)"
   (( in_flight < TIER3_CAP )) \
     || die "promote: ${in_flight} tier-3 drafts already in flight (cap ${TIER3_CAP}); merge or drop one first"
 
-  local path meta repo finding
-  path="$(report_path "$id")"
-  meta="$(python3 "$REPORT_PY" meta "$path")"
+  local repo finding
   repo="$(jq -r '.repo' <<< "$meta")"
   finding="$(python3 "$REPORT_PY" findings "$path" | jq -c --argjson n "$number" '.[] | select(.n == $n)')"
   [[ -n "$finding" ]] || die "promote: no finding ${number} in ${id}"

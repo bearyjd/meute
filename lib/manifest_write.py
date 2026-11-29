@@ -156,13 +156,14 @@ def cmd_add_repo(args: list) -> int:
 
     data = load(manifest)
     new_path = expand(str(fields["path"]))
-    for key in ("repos", "community"):
+    for key in ("triage", "repos", "community"):
         for project in data.get(key) or []:
             if not isinstance(project, dict):
                 continue
             if project.get("name") == name:
                 raise ManifestError(f"add-repo: name {name!r} is already configured under {key}")
-            if project.get("path") and expand(str(project["path"])) == new_path:
+            # A triage entry's path is only a working directory, not an enrollment.
+            if key != "triage" and project.get("path") and expand(str(project["path"])) == new_path:
                 raise ManifestError(
                     f"add-repo: path {new_path!r} is already configured as "
                     f"{project.get('name')!r} under {key}")

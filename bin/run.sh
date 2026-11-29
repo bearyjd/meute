@@ -63,7 +63,7 @@ source "${MEUTE_ROOT}/lib/container.sh"
 source "${MEUTE_ROOT}/lib/scratch.sh"
 source "${MEUTE_ROOT}/lib/preflight.sh"
 source "${MEUTE_ROOT}/lib/runlock.sh"; source "${MEUTE_ROOT}/lib/plan_queue_lock.sh"
-source "${MEUTE_ROOT}/lib/tmp.sh"; source "${MEUTE_ROOT}/lib/select.sh"
+source "${MEUTE_ROOT}/lib/tmp.sh"; source "${MEUTE_ROOT}/lib/select.sh"; source "${MEUTE_ROOT}/lib/collect.sh"
 readonly MANIFEST_PY="${MEUTE_ROOT}/lib/manifest.py"
 # The harness is public; a real fleet config names private projects and says what
 # they do. repos.local.yaml is gitignored and wins when present, so you never have
@@ -105,6 +105,7 @@ remaining_at_start="?"
 BUDGET_LEFT="-"
 SCRUBBED=""
 AUTH_MODE=""
+TRIAGE_COVERAGE=""
 ENGINE_OVERRIDE=""
 RUNTIME_OVERRIDE=""
 FORCE_REPO=""
@@ -388,6 +389,11 @@ run_entry() {
   fi
   engine="${ENGINE_OVERRIDE:-$(jq -r '.engine' <<< "$entry")}"
   local kind; kind="$(jq -r '.kind' <<< "$entry")"
+  local collect; collect="$(jq -r '.collect // ""' <<< "$entry")"
+  # The tier's tool list is what keeps untrusted text harmless, and only claude
+  # is handed it: the manifest pins the engine, and --engine cannot undo that.
+  [[ -z "$collect" || "$engine" == "claude" ]] \
+    || abort_precondition "$entry" "this task runs on claude only: codex ignores the tier's tool list"
 
   # PRP-004 Phase 1 built the stage machine's schema and nothing that runs a
   # stage -- Phase 4 does. Until then a state/stages row must never reach an
@@ -585,6 +591,7 @@ run_entry() {
     git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q -b "$BRANCH" "$WORKTREE" "$BASE_SHA" 9>&- \
       || abort_entry "$entry" "worktree-add-failed"
   fi
+  if [[ -n "$collect" ]]; then collect_input "$entry"; fi
   if [[ -z "$audit_claims" ]]; then
     copy_worktree_files "$entry"
   elif jq -e '.worktree_files | length > 0' <<< "$entry" >/dev/null; then
@@ -735,7 +742,7 @@ run_entry() {
     [[ -z "$PRODUCT_TASK" ]] || evidence_fields+=("product_task=$PRODUCT_TASK")
   fi
   log_run "$ENGINE_STATUS" "kind=${kind}" "repo=${repo}" "task=${task}" "tier=${tier}" \
-          "lens=${lens}" "engine=${engine}" "auth=${AUTH_MODE}" "branch=${BRANCH}" "quota=${remaining_at_start}:${QUOTA_SOURCE}" "quota_age=${QUOTA_AGE}" "budget=${BUDGET_LEFT}" \
+          ${TRIAGE_COVERAGE:+"coverage=${TRIAGE_COVERAGE}"} "lens=${lens}" "engine=${engine}" "auth=${AUTH_MODE}" "branch=${BRANCH}" "quota=${remaining_at_start}:${QUOTA_SOURCE}" "quota_age=${QUOTA_AGE}" "budget=${BUDGET_LEFT}" \
           ${SCRUBBED:+"scrubbed=${SCRUBBED// /,}"} "commit=${committed}" "report=${report_rel}" "cost=${COST}" "turns=${TURNS}" \
           ${evidence_fields[@]+"${evidence_fields[@]}"} \
           ${ENGINE_DETAIL:+"detail=${ENGINE_DETAIL}"}
@@ -903,6 +910,9 @@ write_report() {
     printf 'status: %s\n'  "$ENGINE_STATUS"
     printf 'cost_usd: %s\n' "$COST"
     printf 'turns: %s\n'   "$TURNS"
+    if [[ -n "$TRIAGE_COVERAGE" ]]; then
+      printf 'collect: github\ncoverage: %s\n' "$TRIAGE_COVERAGE"
+    fi
     if [[ -n "$audit_claim_ids" ]]; then
       printf 'audit_claim_ids: %s\n' "$audit_claim_ids"
       [[ -z "$audit_claim_digest" ]] || printf 'audit_claim_list_sha256: %s\n' "$audit_claim_digest"
@@ -918,6 +928,11 @@ write_report() {
     else
       printf '# Run produced no report\n\n**Status:** %s — %s\n\n' "$ENGINE_STATUS" "${ENGINE_DETAIL:-no detail}"
       printf 'Last 40 lines of engine stderr:\n\n```\n%s\n```\n' "$(tail -n 40 "$err")"
+    fi
+    # What was actually read, in the runner's words rather than the model's.
+    if [[ -n "$TRIAGE_COVERAGE" ]]; then
+      printf '\n## Collection (recorded by the runner)\n\n'
+      cat "${WORKTREE}/triage-data/coverage.md"
     fi
   } | python3 "${MEUTE_ROOT}/lib/redact.py" > "$output" || write_rc=$?
   if (( write_rc )); then

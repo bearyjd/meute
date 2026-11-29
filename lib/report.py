@@ -28,6 +28,8 @@ ABBREV = {"CRITICAL": "CRIT", "HIGH": "HIGH", "MEDIUM": "MED", "LOW": "LOW"}
 FINDING_RE = re.compile(r"^###\s+\[(CRITICAL|HIGH|MEDIUM|LOW)\]\s*(.*)$", re.M)
 TEST_RE = re.compile(r"^###\s+\d+\.\s*(.*)$", re.M)
 LOCATION_RE = re.compile(r"^-\s+\*\*Location:\*\*\s*(.*)$", re.M)
+# A GitHub issue or PR as gh-triage names it: owner/repo#N.
+ITEM_RE = re.compile(r"(?<![\w./-])[A-Za-z0-9][\w-]*/[\w.-]+#\d+")
 FAILED_MARKER = "# Run produced no report"
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 
@@ -122,9 +124,21 @@ def _norm_path(location: str) -> str:
     return path
 
 
-def fingerprint(repo: str, location: str, title: str) -> str:
+def is_triage(meta: dict) -> bool:
+    """An account-wide GitHub triage report: its findings name items, not files.
+    The task name covers reports written before the runner recorded `collect:`."""
+    return meta.get("collect") == "github" or meta.get("task") == "gh-triage"
+
+
+def fingerprint(repo: str, location: str, title: str, triage: bool = False) -> str:
     """A finding's identity across reports (P1.7): the same defect raised by a
-    later audit, with its line moved or its title re-punctuated, hashes the same."""
+    later audit, with its line moved or its title re-punctuated, hashes the same.
+
+    A triage finding is its owner/repo#N alone: the title is the model's to
+    reword from one run to the next, and a dismissal must outlive that."""
+    item = ITEM_RE.search(location) if triage else None
+    if item:
+        return hashlib.sha1(f"{repo}|item|{item.group(0).lower()}".encode("utf-8")).hexdigest()
     title_words = " ".join(re.findall(r"[a-z0-9]+", title.lower()))
     key = f"{repo}|{_norm_path(location)}|{title_words}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()
@@ -189,7 +203,8 @@ def cmd_findings(args: list) -> int:
     if not has_findings_section(body):
         raise ReportError("findings: this report has no Findings section")
     repo = report_repo(meta, args[0])
-    print(json.dumps([{**f, "fingerprint": fingerprint(repo, f["location"], f["title"])}
+    triage = is_triage(meta)
+    print(json.dumps([{**f, "fingerprint": fingerprint(repo, f["location"], f["title"], triage)}
                       for f in parse_findings(body)]))
     return 0
 

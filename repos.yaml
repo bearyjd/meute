@@ -189,6 +189,18 @@ tiers:
     allowed_tools: *gh_read
     writes_code: false
     network: proxied
+  tier2-triage:
+    description: Reads GitHub issue and PR text the runner collected. No shell, no network.
+    tools: "Read,Grep,Glob"
+    permission_mode: dontAsk
+    writes_code: false
+    # Before the engine starts, the runner collects its input with fixed,
+    # read-only gh calls (lib/gh_triage.py). Issue and PR text is untrusted, so
+    # the model that reads it gets nothing to act with: the validator refuses a
+    # collecting tier that has any other tool, allowed_tools or writes_code.
+    collect: github
+    # gh is authenticated from the host's keyring, which no container has.
+    runtime: host
   tier3:
     description: Drafts behind a human gate. Specced tickets only, capped in flight.
     tools: "Read,Grep,Glob,Edit,Write,Bash,TodoWrite"
@@ -253,6 +265,17 @@ tasks:
     slots: [weekly]
     model: opus
     lenses: [unfinished, promised, friction, adjacent]
+
+  # Early triage: one run reads the open issues and PRs of the source repos the
+  # account and its orgs own, and files findings into the inbox. The `triage:`
+  # entry below puts it at the head of the queue. Runs only under `triage:`.
+  gh-triage:
+    tier: tier2-triage
+    template: tasks/gh-triage.md
+    slots: [daily]
+    engine: claude         # codex ignores the tier's tool list
+    model: sonnet
+    portfolio: false       # never staged by `plan`, never offered by `discover`
 
   # Tier 3. Only touches tickets marked `specced: true` — either hand-written
   # below, or promoted from a report by `meute promote`. Capped in flight by
@@ -330,6 +353,15 @@ tasks:
 # My repos. First claim on every slot.
 # Uncomment and fill in real paths — the fleet is inert until you do.
 # ---------------------------------------------------------------------------
+# Early triage: one account-wide run over the open issues and PRs of the source
+# repos you and your orgs own (forks and archived repos skipped), filed as
+# findings in the inbox. Sits ahead of `repos:` in the queue. Opt in by
+# uncommenting. The report names private repos: reports/*/ is gitignored, so
+# never force-add it (see README).
+# triage:
+#   - name: github
+#     tasks: [gh-triage]
+
 repos: []
 
 # - name: netlens-android              # [a-z0-9._-]; used in branch and report paths
