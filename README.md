@@ -1154,3 +1154,12 @@ that clone.
 read-only tiers map to `-s read-only`, write tiers to `-s workspace-write`, and
 the final message is read from `-o` rather than a JSON envelope. Set
 `MEUTE_CODEX_MODEL` to pin a model.
+
+The two differ in who can read the prompt. `claude` gets it on stdin, on the
+host and in a container (`podman run -i`), so it is not on the engine's or
+podman's command line. `codex` still gets it as an argument: while a codex run
+is live, any local user can read the whole prompt, including the repository's
+`spec`, ticket notes and issue text, in `ps` or `/proc/<pid>/cmdline` (unless
+`/proc` is mounted with `hidepid`). Under `runtime: container` it is on the
+`podman run` command line too. For either engine, the short-lived step that
+renders the template still takes those values as arguments.

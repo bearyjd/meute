@@ -47,7 +47,8 @@ COMMENTS_SHOWN = 15
 # The body's cap is in bytes, so a long one cannot take the whole prompt.
 TICKET_BODY_BYTES = 24 * 1024
 TICKET_COMMENT_CHARS = 4000
-# The whole prompt is one argv element, which Linux caps at 128 KiB.
+# Bounds how much of the prompt one thread can take. codex also gets the whole
+# prompt as one argv element, which Linux caps at 128 KiB.
 TICKET_BYTES = 48 * 1024
 # Anyone can open a pull request naming any number of issues, so every list of
 # them is capped: none may crowd the issue out or fail the run.

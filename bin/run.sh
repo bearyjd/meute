@@ -548,7 +548,8 @@ run_entry() {
       cat "$audit_claims"
       printf '```\n'
     } >> "$prompt_file"
-    # Both native engines take the entire prompt as one argv element.
+    # codex takes the entire prompt as one argv element, which Linux caps at
+    # 128 KiB. claude reads it on stdin; the cap is applied to both engines.
     local prompt_bytes
     prompt_bytes="$(wc -c < "$prompt_file")"
     (( prompt_bytes <= 96 * 1024 )) \
@@ -636,24 +637,28 @@ run_entry() {
   # -- cwd or --cd -- is unverified (PRP-004 §8), and moving the process
   # would change the sandbox's shape on a guess.
   local -a engine_cd=()
+  # claude reads its prompt on stdin. codex takes it as an argument and would
+  # append anything on stdin to it, so it gets an empty one -- never the
+  # runner's, which from a terminal would hold the run until its timeout.
+  local engine_stdin=/dev/null
   if (( CONTAINER_MODE )); then
     # The paths the engine is told about are the container's, and podman
     # enforces the timeout, so neither cd nor `timeout` belongs here.
     case "$engine" in
-      claude) engine_argv_claude "$prompt_file" ;;
+      claude) engine_argv_claude; engine_stdin="$prompt_file" ;;
       codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container ;;
       *) die "unknown engine: $engine" ;;
     esac
     container_run "$entry" build "$engine" "$WORKTREE" "$OUT_DIR" -- \
-      "${ENGINE_ARGV[@]}" 9>&- > "$out" 2> "$err" || rc=$?
+      "${ENGINE_ARGV[@]}" 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
   else
     case "$engine" in
-      claude) engine_argv_claude "$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;
+      claude) engine_argv_claude; engine_stdin="$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;
       codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host; engine_cd=( : ) ;;
       *) die "unknown engine: $engine" ;;
     esac
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \
-        "${ENGINE_ENV[@]}" "${ENGINE_ARGV[@]}" ) 9>&- > "$out" 2> "$err" || rc=$?
+        "${ENGINE_ENV[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
   fi
   case "$engine" in
     claude) extract_claude "$out" || true ;;

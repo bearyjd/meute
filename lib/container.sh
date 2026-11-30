@@ -151,9 +151,11 @@ podman_available() {
   command -v "${podman[0]}" >/dev/null 2>&1
 }
 
+# Queries only, so no stdin: container_run makes some of them while the
+# engine's prompt is waiting on it.
 podman_run() {
   local -a podman; read -ra podman <<< "$(podman_cmd)"
-  timeout "$PODMAN_TIMEOUT" "${podman[@]}" "$@" 9>&-
+  timeout "$PODMAN_TIMEOUT" "${podman[@]}" "$@" 9>&- < /dev/null
 }
 
 # What the tag points at right now: "<digest> <id>", from ONE inspect.
@@ -385,6 +387,10 @@ container_argv() {
     fi
     local var
     for var in "${ENGINE_BILLING_VARS[@]}"; do CONTAINER_ARGV+=( "--unsetenv=${var}" ); done
+    # claude reads its prompt on stdin, and without -i podman gives the
+    # container an empty one. Not the preflight: it takes no prompt, and must
+    # not read the caller's terminal.
+    [[ "$stage" == "preflight" ]] || CONTAINER_ARGV+=( -i )
   fi
   local -a profile=()
   container_network_argv "$stage" "$network" || return 1
@@ -456,7 +462,8 @@ container_outer_bound() {
 
 # Assemble and execute. Writes nothing to stdout of its own -- the command's
 # output is the caller's to redirect, exactly as the host path's is -- and
-# returns the command's exit status.
+# returns the command's exit status. Its stdin reaches the command only for the
+# stages container_argv gives -i.
 #
 # Sets CONTAINER_STARTED to 1 only if the container process existed. The exit
 # status cannot say so: podman forwards the contained process's own, so a

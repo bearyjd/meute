@@ -229,7 +229,7 @@ if [[ "$*" == "auth status --json" ]]; then
   echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'
   exit 0
 fi
-shift 2
+shift
 printf '%s\n' "$*" >> "$CLAUDE_LOG"
 cat triage-data/coverage.md > "$CLAUDE_SAW"
 printf '%s\n' '{"result":"## Summary\nFixture.\n\n## Findings\n\n### [HIGH] me/app#2 — Failing\n\n- **Location:** me/app#2 (pr), url"}'
