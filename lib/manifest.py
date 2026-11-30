@@ -89,6 +89,10 @@ GIT_RULE = re.compile(
 # owner/name on github.com, the same shape lib/gh_triage.py accepts: no host,
 # URL or leading "-".
 UPSTREAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
+# A GitHub login, for a triage entry's `account:`. It cannot start with "-", so
+# it is never read as a flag, and 39 characters is GitHub's limit, which a pasted
+# token exceeds. Underscores are for managed-user logins.
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
 # Atelier's immutable tag for this repo's overlay image, or the shared base
 # image when the repo has no overlay. Anything else -- `latest`, a registry
 # prefix, another project's overlay -- is not a pin.
@@ -400,6 +404,8 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
             checked_ticket(f"{key}.{name}.tickets[{ticket['id']}]", ticket)
         if key == "triage":
             checked_triage_fields(name, project)
+        if "account" in project:
+            checked_account(key, name, project["account"])
         checked_container_fields(key, name, project, defaults)
         files = project.get("worktree_files") or []
         if not isinstance(files, list):
@@ -422,6 +428,20 @@ def checked_triage_fields(name: str, project: dict) -> None:
             raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
     if project["runtime"] != "host":
         raise ManifestError(f"triage.{name}.runtime: a triage entry runs on the host only")
+
+
+def checked_account(key: str, name: str, account) -> None:
+    """The gh login account-wide triage is pinned to (lib/gh_triage.py).
+
+    Present but empty is refused: whoever wrote it meant to pin an account. The
+    value is never echoed, since it may be a token pasted in the wrong place.
+    """
+    if key != "triage":
+        raise ManifestError(f"{key}.{name}.account: allowed on a triage entry only")
+    if not isinstance(account, str) or not LOGIN.fullmatch(account):
+        raise ManifestError(
+            f"triage.{name}.account: must be a GitHub login, as `gh auth status` shows it "
+            "(quote one that is all digits)")
 
 
 def checked_triage_names(sections: dict) -> None:
@@ -650,6 +670,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         # Only on a collecting tier, so every other entry reads as before.
         **({"collect": tier["collect"]} if tier.get("collect") else {}),
         **({"ticket_collect": task["collect"]} if task.get("collect") else {}),
+        **({"account": project["account"]} if "account" in project else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),

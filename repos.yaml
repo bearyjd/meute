@@ -358,9 +358,16 @@ tasks:
 # findings in the inbox. Sits ahead of `repos:` in the queue. Opt in by
 # uncommenting. The report names private repos: reports/*/ is gitignored, so
 # never force-add it (see README).
+#
+# Set `account:` (recommended; triage: entries only) to the login to triage, as
+# `gh auth status` shows it. Collection then runs as that account whichever one
+# is active, ignoring GH_TOKEN, GITHUB_TOKEN and GH_HOST, and starts no engine if
+# the token authenticates as anyone else. Without it, whatever gh resolves when
+# the run fires is triaged.
 # triage:
 #   - name: github
 #     tasks: [gh-triage]
+#     account: your-github-login
 
 repos: []
 
