@@ -212,6 +212,7 @@ not seen at all.
 triage:
   - name: github
     tasks: [gh-triage]
+    account: your-github-login   # recommended: the account to triage
 ```
 
 `repos.local.yaml` and `MEUTE_MANIFEST` select standalone manifests. If your
@@ -243,18 +244,63 @@ Then under its `tasks:` mapping:
 Run `./bin/run.sh --validate` after editing. A manifest that fails validation
 stops every daily and weekly run, not only triage.
 
+**Which account.** Set `account:` to the login to triage; it is recommended.
+Without it the run triages whatever `gh` resolves when it fires, which changes
+after `gh auth switch` or with `GH_TOKEN`, `GITHUB_TOKEN` or `GH_HOST` in the
+runner's environment. With it, the collector reads that account's token with
+`gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
+calls, in place of those three variables. The token stays in the collector process
+and those calls: meute does not put it in the runner's shell, the engine's
+environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
+`GITHUB_TOKEN` and their enterprise forms from the engine's environment. Only
+those names: a copy of the token you export under another one is still inherited
+by the engine. The `gh`
+calls that carry the token get only `PATH`, locale, time zone and `TMPDIR` from
+your shell, and an empty folder as home and `gh` config: no proxy, certificate
+override, pager or `gh` setting of yours applies to them, so a host that needs one
+to reach GitHub cannot use a pin. While collection runs the token is in memory and in
+the environment of the `gh` processes, readable by your own user. Core files are
+switched off for them, but a system crash handler may not honour that. The collector then asks GitHub who the
+token belongs to, and unless that is the pinned login (compared without regard to
+case) no engine starts. The same happens when `gh` holds no token for the login.
+`gh`'s active account is never switched.
+
+Sign the account in first (`gh auth login --hostname github.com`) and write the
+login exactly as `gh auth status` shows it, capitals included, because `gh`'s own
+token lookup is case-sensitive. This needs `gh` 2.40 or later, and `github.com`
+accounts only. `account:` is allowed on a `triage:` entry only; the validator
+refuses it on a `repos:` or `community:` entry, whose `gh` calls are unchanged. A
+`triage:` entry takes known keys only, so a misspelt `acount:` fails, and an
+entry that pins an account takes no `worktree_files`.
+
+Limits of the pin, worth knowing:
+
+- An `account:` written outside the entry (under `defaults:`, say), or lost to a
+  key written twice in YAML, is ignored without an error. Check the `Authenticated
+  user` line of a report after changing the manifest.
+- Do not repin an existing triage entry to another account. A complete run
+  supersedes earlier findings under the same entry name whoever collected them,
+  so use a new `name:` for another account.
+- The engine's environment is filtered by variable name, as above.
+- A failed organization list that prints nothing reads as no organizations, and
+  an item opened while collection runs can be missed; both runs still say
+  `complete`.
+
 **What the model can do.** Issue and PR text is written by other people, so the
-model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
-network, no edits. Before the engine starts, the runner makes every GitHub call
-itself with a fixed script (`lib/gh_triage.py`: `gh api user` for your login,
-`org list`, `repo list`, `issue list`, `pr list` and `search`, all reads) and
-writes the result into the run's worktree. Collection gets up to half the task's
-timeout. The validator refuses a `tier2-triage` that has any other tool, an
+model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell,
+no network, no edits. Before the engine starts, the runner makes every GitHub
+call itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when
+`account:` is set, `gh api user` for your login, `org list`, `repo list`, `issue
+list`, `pr list` and `search`, all reads) and writes the result into the run's
+worktree. The collector's GitHub calls are budgeted at half the task's timeout;
+the watchdog around it allows 60 seconds more and a 30-second grace before
+killing it. The validator refuses a `tier2-triage` that has any other tool, an
 `allowed_tools` list or an engine other than claude, and a `triage:` entry that
 carries any task not on such a tier, tickets, an image or a container runtime.
 Its `name` must differ from every `repos:` and `community:` name.
 
-**When it runs.** On the host, with your `gh` login. Like every queue entry it
+**When it runs.** On the host, with your `gh` login (the pinned one when
+`account:` is set). Like every queue entry it
 takes its turn in the round-robin: it goes first only while the daily cursor is
 unset or after the rotation wraps, and a staged plan takes precedence. To run it
 now without moving the daily cursor:

@@ -40,7 +40,10 @@ collect_input() {
   case "$kind" in
     github)
       COLLECT_DIR="${WORKTREE}/triage-data"
-      run_collector "$entry" gh_triage.py collect "$COLLECT_DIR" ;;
+      # The login only: the collector fetches its token and keeps it.
+      local account; account="$(jq -r '.account // ""' <<< "$entry")"
+      run_collector "$entry" gh_triage.py collect "$COLLECT_DIR" \
+        ${account:+"--account=${account}"} ;;
     github-project)
       COLLECT_DIR="${WORKTREE}/meute-github-data"
       run_collector "$entry" gh_community.py project "$COLLECT_DIR" \

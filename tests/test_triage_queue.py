@@ -166,6 +166,69 @@ class TriageQueueTest(unittest.TestCase):
                          "enrollment")
 
 
+class PinnedAccountFieldTest(unittest.TestCase):
+    """`account:` names the gh login account-wide triage runs as."""
+
+    def refusal(self, data):
+        with self.assertRaises(manifest.ManifestError) as caught:
+            queue(data)
+        return str(caught.exception)
+
+    def test_a_pinned_entry_carries_the_login_as_written(self):
+        for login in ("me", "Me-Too", "123", "name_corp", "a" * 39):
+            with self.subTest(login):
+                self.assertEqual(queue(enabled(account=login))[0]["account"], login)
+
+    def test_an_entry_without_the_field_reads_as_before(self):
+        data = enabled()
+        data["repos"] = [repo()]
+        for entry in queue(data):
+            self.assertNotIn("account", entry)
+
+    def test_a_value_that_is_not_a_login_is_refused(self):
+        for value in (None, "", 123, True, ["me"], {"login": "me"}, "-me", "--user", "a b",
+                      "owner/name", "me@github.com", "me\n", "name[bot]", "a" * 40):
+            with self.subTest(value=value):
+                self.assertIn("triage.github.account: must be a GitHub login",
+                              self.refusal(enabled(account=value)))
+
+    def test_a_pasted_token_is_refused_and_not_echoed(self):
+        # The length of a classic token: one more than a login may have.
+        pasted = "gho_" + "Z" * 36
+        self.assertNotIn(pasted, self.refusal(enabled(account=pasted)))
+
+    def test_refused_on_repos_and_community_entries(self):
+        data = enabled()
+        data["repos"] = [{**repo(), "account": "me"}]
+        self.assertIn("repos.demo.account: allowed on a triage entry only", self.refusal(data))
+        data = enabled()
+        data["community"] = [{**repo("oss", ["scout"]), "repo": "o/r", "account": "me",
+                              "etiquette": "etiquette/example-project.yaml"}]
+        self.assertIn("community.oss.account: allowed on a triage entry only",
+                      self.refusal(data))
+
+    def test_a_misspelt_pin_and_worktree_files_are_refused(self):
+        for field in ("acount", "accounts", "Account", "push"):
+            self.assertIn(f"triage.github.{field}: unknown field on a triage entry",
+                          self.refusal(enabled(**{field: "me"})))
+        self.assertIn("triage.github.worktree_files: not allowed on an entry that pins",
+                      self.refusal(enabled(account="me", worktree_files=[".gh/hosts.yml"])))
+
+    def test_worktree_files_stay_allowed_without_a_pin_or_when_empty(self):
+        for entry in ({"worktree_files": []}, {"worktree_files": ["local.properties"]},
+                      {"account": "me", "worktree_files": []}):
+            with self.subTest(entry=entry):
+                self.assertTrue(queue(enabled(**entry)))
+
+    def test_the_commented_example_pins_an_account_and_validates(self):
+        text = (ROOT / "repos.yaml").read_text()
+        (block,) = re.findall(r"^# triage:\n(?:#   .*\n)+", text, re.M)
+        example = yaml.safe_load("".join(line[2:] for line in block.splitlines(True)))
+        data = load()
+        data["triage"] = example["triage"]
+        self.assertEqual(queue(data)[0]["account"], example["triage"][0]["account"])
+
+
 class ReadmeEnrollmentTest(unittest.TestCase):
     """A private manifest is standalone, so the README has to carry every declaration."""
 
@@ -193,6 +256,8 @@ class ReadmeEnrollmentTest(unittest.TestCase):
         for slot in manifest.VALID_SLOTS:
             queue(merged, slot)
         self.assertEqual(queue(merged)[0]["key"], "github/gh-triage")
+        # The example pins an account, which the README recommends.
+        self.assertIn("account", queue(merged)[0])
         # And they say what the shipped manifest says, prose aside.
         shipped = load()
         shipped["tiers"]["tier2-triage"].pop("description")

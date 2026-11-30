@@ -3,11 +3,16 @@
 
 The engine that reads issue and PR text holds no shell and no network. This
 script, run by the runner before the engine starts, is the only thing that
-calls gh. Every argv is built here from constants plus the owner and repository
-names gh itself returned, each matched against a strict pattern first: no
-model, issue or pull request chooses anything on a command line.
+calls gh. Every argv is built here from constants, the owner and repository
+names gh itself returned and the manifest's `account:`, each matched against a
+strict pattern first: no model, issue or pull request chooses anything on a
+command line.
 
-Usage: gh_triage.py collect <outdir> [--budget SECONDS]
+Usage: gh_triage.py collect <outdir> [--account LOGIN] [--budget SECONDS]
+
+With --account, every GitHub call runs as that login on github.com: its token is
+read with `gh auth token`, held by this process and its gh children only, and the
+login it authenticates as must match. gh's active account is left as it is.
 
 Writes into <outdir>:
     summary.md   the Coverage lines, exact totals and one line per repository
@@ -15,7 +20,8 @@ Writes into <outdir>:
     items.md     one line per listed issue or pull request, flagged ones first
     items/<owner>__<repo>__<number>.md   body, last comments and reviews
 
-Prints `complete` or `partial`. Exit 1: nothing usable could be collected.
+Prints `complete` or `partial`. Exit 1: nothing usable could be collected, or
+not as the pinned account.
 """
 
 from __future__ import annotations
@@ -24,8 +30,10 @@ import argparse
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -49,6 +57,24 @@ PR_FIELDS = ("number,title,author,labels,updatedAt,url,body,comments,isDraft,"
              "reviewDecision,reviewRequests,latestReviews,statusCheckRollup")
 SEARCH_FIELDS = "repository,number"
 
+# Removed before pinning an account: the first three would choose the credential
+# or the host instead, and the debug switches have gh log its requests.
+# A pinned run's gh gets an allow-list, never the shell's environment: anything
+# else could route the token elsewhere, hand it to a pager, or record it. These
+# are all a token-bearing call keeps; its HOME and config are an empty folder.
+PINNED_KEEPS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
+# What `gh auth token`, which carries no token, needs to find the stored login:
+# gh's own config and the system keyring.
+LOOKUP_KEEPS = (*PINNED_KEEPS, "HOME", "USER", "LOGNAME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS")
+QUIET = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
+# The validator's login grammar (lib/manifest.py). Its length cap keeps a pasted
+# token from being taken for a login and repeated in an error.
+LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
+# One printable word; anything else is not a token.
+TOKEN_RE = re.compile(r"[!-~]+")
+
 FAILING = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
                      "STARTUP_FAILURE"})
 PENDING = frozenset({"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"})
@@ -62,6 +88,10 @@ class GhError(Exception):
 
 class Fatal(Exception):
     """Nothing worth handing to the engine."""
+
+
+def kept(names: tuple) -> dict:
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def one_line(value, limit: int = TITLE_CHARS) -> str:
@@ -83,8 +113,50 @@ def block(value, limit: int) -> str:
 class Gh:
     def __init__(self, budget: float):
         self.deadline = time.monotonic() + budget
-        self.env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
-                    "NO_COLOR": "1"}
+        self.env = {**os.environ, **QUIET}
+        self.token = ""
+        self.private = None
+
+    def pin(self, account: str) -> None:
+        """Run every later call as `account`, whatever this shell exports."""
+        if not LOGIN_RE.fullmatch(account):
+            raise Fatal("--account is not a GitHub login")
+        self.env = {**kept(LOOKUP_KEEPS), **QUIET}
+        # No core file from this process or a gh it starts: either would hold
+        # the token. A system crash handler may not honour this (see README).
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+        try:
+            token = self.run("auth", "token", "--hostname", "github.com",
+                             "--user", account).strip()
+        except GhError:
+            # Nothing gh said is repeated: there is no token yet to hide in it.
+            token = ""
+        if not TOKEN_RE.fullmatch(token):
+            raise Fatal(f"gh gave no usable token for the pinned account {account}: check "
+                        "`gh auth status` lists it for github.com, spelled the same "
+                        "(needs gh 2.40 or later)")
+        self.token = token
+        # Removed when this object goes; the runner's TMPDIR is cleared anyway.
+        self.private = tempfile.TemporaryDirectory(prefix="meute-gh-")
+        home = self.private.name
+        self.env = {**kept(PINNED_KEEPS), **QUIET, "GH_TOKEN": token, "GH_HOST": "github.com",
+                    **dict.fromkeys(("HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                     "XDG_STATE_HOME", "XDG_CACHE_HOME"), home)}
+
+    def hide(self, text: str) -> str:
+        """Whatever gh printed, without the pinned token."""
+        return text.replace(self.token, "[REDACTED]") if self.token else text
+
+    def scrub(self, value):
+        """hide() over decoded JSON: an escaped token only matches once decoded."""
+        if isinstance(value, str):
+            return self.hide(value)
+        if isinstance(value, list):
+            return [self.scrub(item) for item in value]
+        if isinstance(value, dict):
+            return {self.scrub(key): self.scrub(item) for key, item in value.items()}
+        return value
 
     def run(self, *args: str) -> str:
         remaining = self.deadline - time.monotonic()
@@ -100,9 +172,9 @@ class Gh:
         except OSError as exc:
             raise GhError(f"could not run gh: {exc.strerror}") from exc
         if done.returncode != 0:
-            lines = done.stderr.strip().splitlines()
+            lines = self.hide(done.stderr).strip().splitlines()
             raise GhError(one_line(lines[0] if lines else f"gh exited {done.returncode}"))
-        return done.stdout
+        return self.hide(done.stdout)
 
     @staticmethod
     def parse_object(raw: str) -> dict:
@@ -114,14 +186,21 @@ class Gh:
             raise GhError("gh returned an unexpected shape")
         return data
 
-    def rows(self, *args: str) -> list:
+    def rows(self, *args: str, empty_ok: bool = False) -> list:
+        """A `--json` list. gh prints `[]` for none, so no output is a failed read,
+        except where `empty_ok` says that command prints nothing for none."""
+        out = self.run(*args)
+        if not out.strip():
+            if empty_ok:
+                return []
+            raise GhError("gh returned nothing")
         try:
-            data = json.loads(self.run(*args) or "[]")
+            data = json.loads(out)
         except ValueError as exc:
             raise GhError("gh did not return JSON") from exc
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise GhError("gh returned an unexpected shape")
-        return data
+        return self.scrub(data)
 
 
 class Coverage:
@@ -142,7 +221,8 @@ class Coverage:
         return "partial" if self.unread or self.limited else "complete"
 
 
-def enumerate_repos(gh: Gh, cov: Coverage) -> tuple[str, list[str], dict[str, bool], str]:
+def enumerate_repos(gh: Gh, cov: Coverage,
+                    account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
     """(login, owners, {owner/repo: private}, org list status)."""
     try:
         # A fixed GET; the one thing no `gh ... list` command says.
@@ -151,6 +231,8 @@ def enumerate_repos(gh: Gh, cov: Coverage) -> tuple[str, list[str], dict[str, bo
         raise Fatal(f"gh could not identify the authenticated user: {exc}") from exc
     if not OWNER_RE.fullmatch(login):
         raise Fatal("gh returned no usable login")
+    if account is not None and login.casefold() != account.casefold():
+        raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
     orgs, org_status = [], "ok"
     try:
         lines = gh.run("org", "list", "--limit", str(LIMIT)).split()
@@ -342,10 +424,12 @@ def write(path: str, text: str) -> None:
         handle.write(text)
 
 
-def collect(outdir: str, budget: float) -> str:
+def collect(outdir: str, budget: float, account: str | None = None) -> str:
     gh, cov = Gh(budget), Coverage()
+    if account is not None:
+        gh.pin(account)
     now = datetime.now(timezone.utc)
-    login, owners, repos, org_status = enumerate_repos(gh, cov)
+    login, owners, repos, org_status = enumerate_repos(gh, cov, account)
     raw = {(repo, kind): list_items(gh, cov, repo, kind)
            for repo in sorted(repos) for kind in ("issue", "pr")}
     if repos and not cov.counts["issue"] and not cov.counts["pr"]:
@@ -425,12 +509,13 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="verb", required=True)
     one = sub.add_parser("collect", allow_abbrev=False)
     one.add_argument("outdir")
+    one.add_argument("--account")
     one.add_argument("--budget", type=float, default=DEFAULT_BUDGET)
     args = parser.parse_args(argv)
     try:
         # Refuses an existing directory: nothing the checkout carries is mixed in.
         os.mkdir(args.outdir)
-        print(collect(args.outdir, args.budget))
+        print(collect(args.outdir, args.budget, args.account))
     except Fatal as exc:
         sys.stderr.write(f"{exc}\n")
         return 1
