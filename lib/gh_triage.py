@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 import time
@@ -57,7 +58,13 @@ SEARCH_FIELDS = "repository,number"
 
 # Removed before pinning an account: the first three would choose the credential
 # or the host instead, and the debug switches have gh log its requests.
-PIN_CLEARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_DEBUG", "DEBUG")
+# A pinned run's gh gets none of these: another credential or host, tracing, and
+# whatever could route the token through, or make it trust, somewhere else.
+PIN_CLEARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+              "GH_HOST", "GH_DEBUG", "DEBUG", "GODEBUG", "GOTRACEBACK",
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+              "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+              "SSL_CERT_FILE", "SSL_CERT_DIR")
 # One printable word; anything else is not a token.
 TOKEN_RE = re.compile(r"[!-~]+")
 
@@ -105,6 +112,10 @@ class Gh:
             raise Fatal("--account is not a GitHub login")
         for name in PIN_CLEARS:
             self.env.pop(name, None)
+        # No core file from this process or a gh it starts: either would hold
+        # the token. A system crash handler may not honour this (see README).
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
         try:
             token = self.run("auth", "token", "--hostname", "github.com",
                              "--user", account).strip()
@@ -121,6 +132,16 @@ class Gh:
     def hide(self, text: str) -> str:
         """Whatever gh printed, without the pinned token."""
         return text.replace(self.token, "[REDACTED]") if self.token else text
+
+    def scrub(self, value):
+        """hide() over decoded JSON: an escaped token only matches once decoded."""
+        if isinstance(value, str):
+            return self.hide(value)
+        if isinstance(value, list):
+            return [self.scrub(item) for item in value]
+        if isinstance(value, dict):
+            return {self.scrub(key): self.scrub(item) for key, item in value.items()}
+        return value
 
     def run(self, *args: str) -> str:
         remaining = self.deadline - time.monotonic()
@@ -150,14 +171,21 @@ class Gh:
             raise GhError("gh returned an unexpected shape")
         return data
 
-    def rows(self, *args: str) -> list:
+    def rows(self, *args: str, empty_ok: bool = False) -> list:
+        """A `--json` list. gh prints `[]` for none, so no output is a failed read,
+        except where `empty_ok` says that command prints nothing for none."""
+        out = self.run(*args)
+        if not out.strip():
+            if empty_ok:
+                return []
+            raise GhError("gh returned nothing")
         try:
-            data = json.loads(self.run(*args) or "[]")
+            data = json.loads(out)
         except ValueError as exc:
             raise GhError("gh did not return JSON") from exc
         if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
             raise GhError("gh returned an unexpected shape")
-        return data
+        return self.scrub(data)
 
 
 class Coverage:

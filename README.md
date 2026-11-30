@@ -251,7 +251,12 @@ runner's environment. With it, the collector reads that account's token with
 `gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
 calls, in place of those three variables. The token stays in the collector process
 and those calls: meute does not put it in the runner's shell, the engine's
-environment, a log, a report or an error. The collector then asks GitHub who the
+environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
+`GITHUB_TOKEN` and their enterprise forms from the engine's environment, and gives
+`gh` no proxy or certificate-override variables, so a host that needs those to
+reach GitHub cannot use a pin. While collection runs the token is in memory and in
+the environment of the `gh` processes, readable by your own user. Core files are
+switched off for them, but a system crash handler may not honour that. The collector then asks GitHub who the
 token belongs to, and unless that is the pinned login (compared without regard to
 case) no engine starts. The same happens when `gh` holds no token for the login.
 `gh`'s active account is never switched.
@@ -260,7 +265,9 @@ Sign the account in first (`gh auth login --hostname github.com`) and write the
 login exactly as `gh auth status` shows it, capitals included, because `gh`'s own
 token lookup is case-sensitive. This needs `gh` 2.40 or later, and `github.com`
 accounts only. `account:` is allowed on a `triage:` entry only; the validator
-refuses it on a `repos:` or `community:` entry, whose `gh` calls are unchanged.
+refuses it anywhere else (`repos:` and `community:` entries, whose `gh` calls are
+unchanged, tiers, tasks, tickets, `defaults:`), refuses it written twice, and
+refuses `worktree_files` on a triage entry.
 
 **What the model can do.** Issue and PR text is written by other people, so the
 model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no

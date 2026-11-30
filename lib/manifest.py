@@ -144,11 +144,23 @@ def repo_root(manifest: str) -> str:
     return os.environ.get("MEUTE_ROOT") or os.path.dirname(os.path.abspath(manifest))
 
 
+class ManifestLoader(yaml.SafeLoader):
+    """safe_load, except that a second `account:` in one mapping is an error:
+    YAML keeps the last, which could pin a different login than the one read."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = [key for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
+        if sum(key.value == "account" for key in keys) > 1:
+            raise ManifestError(
+                f"account: set more than once (line {node.start_mark.line + 1})")
+        return super().construct_mapping(node, deep=deep)
+
+
 def load(path: str) -> dict:
     if not os.path.isfile(path):
         raise ManifestError(f"manifest not found: {path}")
     with open(path, "r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
+        data = yaml.load(handle, Loader=ManifestLoader)
     if data is None:
         raise ManifestError(f"manifest is empty: {path}")
     if not isinstance(data, dict):
@@ -423,9 +435,14 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
 
 def checked_triage_fields(name: str, project: dict) -> None:
     """What a repos: entry may say and a triage: entry may not."""
-    for field in ("tickets", "allowed_tools", "image"):
+    # worktree_files too: it copies files from the checkout to where the model
+    # reads, and gh's own config could be one of them.
+    for field in ("tickets", "allowed_tools", "image", "worktree_files"):
         if field in project:
             raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
+    for field in project:
+        if str(field).lower().startswith("account") and field != "account":
+            raise ManifestError(f"triage.{name}.{field}: unknown field - did you mean account:?")
     if project["runtime"] != "host":
         raise ManifestError(f"triage.{name}.runtime: a triage entry runs on the host only")
 
@@ -442,6 +459,12 @@ def checked_account(key: str, name: str, account) -> None:
         raise ManifestError(
             f"triage.{name}.account: must be a GitHub login, as `gh auth status` shows it "
             "(quote one that is all digits)")
+
+
+def checked_no_account(where: str, source) -> None:
+    """A pin written anywhere else is read by nothing, so the run would be unpinned."""
+    if isinstance(source, dict) and "account" in source:
+        raise ManifestError(f"{where}account: allowed on a triage entry only")
 
 
 def checked_triage_names(sections: dict) -> None:
@@ -508,6 +531,7 @@ def checked_ticket(where: str, ticket: dict) -> None:
     a branch reviewed by the engine that wrote it is not a review. A field
     for it would be a way to make that happen.
     """
+    checked_no_account(f"{where}.", ticket)
     if "network" in ticket:
         raise ManifestError(f"{where}.network: network is a tier key only")
     if "review_engine" in ticket:
@@ -711,9 +735,14 @@ def resolved_runtime(project: dict, tier: dict, defaults: dict) -> str:
 
 def build_queue(data: dict, slot: str, root: str) -> list:
     """Personal repos first, community second - the 80/20 ordering is structural."""
+    checked_no_account("", data)
+    checked_no_account("defaults.", data.get("defaults"))
     defaults = merged_defaults(data)
     tiers = checked_tiers(data)
     tasks = checked_tasks(data, tiers, root)
+    for section, items in (("tiers", tiers), ("tasks", tasks)):
+        for name, item in items.items():
+            checked_no_account(f"{section}.{name}.", item)
     entries = []
     machine = load_machine_tickets(root)
     stages = load_stages(root)

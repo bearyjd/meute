@@ -207,6 +207,36 @@ class PinnedAccountFieldTest(unittest.TestCase):
         self.assertIn("community.oss.account: allowed on a triage entry only",
                       self.refusal(data))
 
+    def test_a_pin_anywhere_else_is_refused(self):
+        places = {
+            "account": lambda d: d,
+            "defaults.account": lambda d: d.setdefault("defaults", {}),
+            "tiers.tier2-triage.account": lambda d: d["tiers"]["tier2-triage"],
+            "tasks.gh-triage.account": lambda d: d["tasks"]["gh-triage"],
+        }
+        for where, place in places.items():
+            with self.subTest(where):
+                data = enabled()
+                place(data)["account"] = "me"
+                self.assertIn(f"{where}: allowed on a triage entry only", self.refusal(data))
+        data = enabled()
+        data["repos"] = [{**repo(), "tickets": [{"id": 1, "account": "me"}]}]
+        self.assertIn("account: allowed on a triage entry only", self.refusal(data))
+
+    def test_a_misspelt_pin_and_worktree_files_are_refused(self):
+        for field in ("accounts", "Account", "account_name"):
+            self.assertIn("did you mean account:?", self.refusal(enabled(**{field: "me"})))
+        self.assertIn("triage.github.worktree_files: not allowed",
+                      self.refusal(enabled(worktree_files=[".gh/hosts.yml"])))
+
+    def test_a_pin_written_twice_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "repos.yaml"
+            path.write_text("version: 1\ntriage:\n  - name: github\n"
+                            "    account: me\n    account: someone-else\n")
+            with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
+                manifest.load(str(path))
+
     def test_the_commented_example_pins_an_account_and_validates(self):
         text = (ROOT / "repos.yaml").read_text()
         (block,) = re.findall(r"^# triage:\n(?:#   .*\n)+", text, re.M)

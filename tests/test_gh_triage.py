@@ -27,7 +27,8 @@ argv = sys.argv[1:]
 with open(os.environ["GH_LOG"], "a") as log:
     log.write(json.dumps(argv) + "\n")
 seen = {name: os.environ[name] for name in
-        ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_DEBUG", "DEBUG") if name in os.environ}
+        ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_DEBUG", "DEBUG", "HTTPS_PROXY",
+         "SSL_CERT_FILE") if name in os.environ}
 with open(os.environ["GH_LOG"] + ".env", "a") as log:
     log.write(json.dumps(seen) + "\n")
 world = json.load(open(os.environ["GH_WORLD"]))
@@ -64,7 +65,8 @@ print(value if isinstance(value, str) else json.dumps(value))
 # these out of a file.
 PINNED = "fixture-pinned-credential-0123456789abcdefghij"
 AMBIENT = {"GH_TOKEN": "fixture-ambient-gh", "GITHUB_TOKEN": "fixture-ambient-github",
-           "GH_HOST": "ghe.example.invalid", "GH_DEBUG": "api", "DEBUG": "1"}
+           "GH_HOST": "ghe.example.invalid", "GH_DEBUG": "api", "DEBUG": "1",
+           "HTTPS_PROXY": "http://proxy.example.invalid:1", "SSL_CERT_FILE": "/nonexistent.pem"}
 
 
 def item(number, title="A title", author="someone", **extra):
@@ -368,6 +370,32 @@ printf '%s\n' '{"result":"## Summary\nFixture.\n\n## Findings\n\n### [HIGH] me/a
 '''
 
 
+class DecodedOutputTest(unittest.TestCase):
+    def setUp(self):
+        self.stubs = Stubs(self)
+
+    def gh(self, output):
+        gh = gh_triage.Gh(60)
+        gh.token = PINNED
+        gh.run = lambda *args: gh.hide(output)
+        return gh
+
+    def test_an_escaped_token_is_hidden_after_decoding(self):
+        escaped = "\\u%04x" % ord(PINNED[0]) + PINNED[1:]
+        output = '[{"title": "%s", "labels": [{"%s": 1}]}]' % (escaped, escaped)
+        self.assertNotIn(PINNED, output)
+        rows = self.gh(output).rows("issue", "list")
+        self.assertNotIn(PINNED, json.dumps(rows))
+        self.assertEqual(rows[0]["title"], "[REDACTED]")
+
+    def test_no_output_is_a_failed_read_unless_the_command_prints_none_that_way(self):
+        for output in ("", "\n"):
+            with self.assertRaisesRegex(gh_triage.GhError, "gh returned nothing"):
+                self.gh(output).rows("issue", "list")
+            self.assertEqual(self.gh(output).rows("label", "list", empty_ok=True), [])
+        self.assertEqual(self.gh("[]\n").rows("issue", "list"), [])
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.stubs = Stubs(self)
@@ -499,6 +527,20 @@ class RunnerTest(unittest.TestCase):
                       self.log())
         self.assertFalse(self.claude_log.exists())
         self.assertEqual(len(self.stubs.calls()), 1)
+
+    def test_a_pinned_run_gives_the_engine_no_github_credential(self):
+        self.pin()
+        exported = {"GH_TOKEN": PINNED, "GITHUB_TOKEN": PINNED,
+                    "GH_ENTERPRISE_TOKEN": "fixture-enterprise",
+                    "GITHUB_ENTERPRISE_TOKEN": "fixture-enterprise"}
+        with mock.patch.dict(os.environ, exported):
+            done = self.run_cmd("run.sh", "daily")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        engine_env = self.engine_env.read_text()
+        self.assertIn("CLAUDE_LOG=", engine_env)
+        self.assertNotIn(PINNED, engine_env)
+        for name in exported:
+            self.assertNotIn(f"\n{name}=", engine_env)
 
     def test_a_pinned_token_in_a_failed_call_is_not_logged(self):
         self.pin()

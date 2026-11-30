@@ -230,8 +230,10 @@ def collect_project(outdir: str, repo: str, budget: float) -> str:
     pulls, pull_lines = pulls_of(gh, cov, repo)
     labels, labels_read = [], True
     try:
+        # `gh label list` prints nothing at all for a project with no labels.
         labels = cov.listed(gh.rows("label", "list", "-R", repo, "--limit", str(LIMIT),
-                                    "--json", LABEL_FIELDS), f"{repo} label list")
+                                    "--json", LABEL_FIELDS, empty_ok=True),
+                            f"{repo} label list")
     except GhError as exc:
         labels_read = False
         cov.unread.append(f"{repo} label list ({exc})")

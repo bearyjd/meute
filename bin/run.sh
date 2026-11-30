@@ -390,6 +390,12 @@ run_entry() {
   engine="${ENGINE_OVERRIDE:-$(jq -r '.engine' <<< "$entry")}"
   local kind; kind="$(jq -r '.kind' <<< "$entry")"
   local collect; collect="$(jq -r '.collect // ""' <<< "$entry")"
+  # A pinned run's token must not reach the engine by another door: the same
+  # value may be exported here. Dropped from the login probe, the collector
+  # (which asks gh's own store) and the engine alike.
+  if [[ -n "$(jq -r '.account // ""' <<< "$entry")" ]]; then
+    ENGINE_ENV+=( -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN )
+  fi
   # The tier's tool list is what keeps untrusted text harmless, and only claude
   # is handed it: the manifest pins the engine, and --engine cannot undo that.
   [[ -z "$collect" || "$engine" == "claude" ]] \
