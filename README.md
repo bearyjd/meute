@@ -735,8 +735,8 @@ Write tiers additionally get an `allowed_tools` allowlist of pre-approved comman
 prefixes, because `acceptEdits` alone denies shell execution — without it a
 "self-verifying" task cannot run the suite it just wrote. Treat the allowlist as
 a blast-radius reducer, not a sandbox: `pytest` runs test code the agent wrote
-seconds ago. What it buys you is no network, no installs, no `git push`, and no
-writes outside the worktree.
+seconds ago, and on the host that code can do what you can. Only
+`runtime: container` confines it.
 
 ## Output
 
@@ -1064,9 +1064,36 @@ Three stages, each refusing work the previous one did not clear:
 | `draft` | tickets you marked `specced: true` | a minimal fix on a local branch, plus a draft PR body |
 
 `draft` **never pushes and never opens a PR** — it stops at the local branch and
-you submit by hand. The `gh` allowlist excludes bare `gh` and `gh api` (which can
-POST); the permission layer parses compound commands, so an allowlisted prefix
-cannot smuggle a chained `gh pr create` past the gate.
+you submit by hand.
+
+**No stage runs `gh`.** An allowlist is a command prefix and cannot constrain
+`gh`'s arguments, so the runner makes the GitHub calls itself, with a fixed
+script (`lib/gh_community.py`) and your host `gh` login, before the engine starts:
+
+- `scout` gets the project's open issues, open and closed pull requests (newest
+  500 closed) and labels as files in its worktree, and only `Read`, `Grep` and
+  `Glob`. Its report records what was collected. Pull requests are linked to
+  issues by `#N` in their titles and bodies only.
+- `reproduce` and `draft` get the ticket's issue, and the pull requests that
+  mention it, quoted in the prompt. A ticket whose `id` is not an issue number
+  (one made by `meute promote`, say), or an entry with no `repo:`, runs on the
+  ticket's title and notes alone; the prompt and the journal say so. An id that
+  looks like a mistyped issue number (`#7`, a URL) fails instead.
+
+If a `gh` call needed for this fails, no engine starts. The validator refuses
+`allowed_tools` rules for `gh` and unrestricted `Bash`. That check catches the
+plain spellings and old manifests; it does not detect another pattern or a
+script that ends up calling `gh`.
+
+A private manifest is standalone, so one made before this change fails
+validation until you copy the current definitions from `repos.yaml`: the
+`verify_and_install` list, the `tier2-scout` tier, and the `reproduce` and
+`draft` tasks. A `repos:` entry that lists `scout` also needs `repo: owner/name`
+now, or drop the task; `meute discover` no longer offers it. Run `./bin/run.sh --validate`, then re-run
+`./bin/meute install-timers` if you use timers.
+
+`reproduce` and `draft` run the project's own code. On the host that code can do
+anything you can, including running `gh`; only `runtime: container` confines it.
 
 Flipping a ticket to `specced: true` after reading the reproduce report is a
 deliberate manual step. Contributing to someone else's project should not be

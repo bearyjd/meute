@@ -104,6 +104,16 @@ class Gh:
             raise GhError(one_line(lines[0] if lines else f"gh exited {done.returncode}"))
         return done.stdout
 
+    @staticmethod
+    def parse_object(raw: str) -> dict:
+        try:
+            data = json.loads(raw or "null")
+        except ValueError as exc:
+            raise GhError("gh did not return JSON") from exc
+        if not isinstance(data, dict):
+            raise GhError("gh returned an unexpected shape")
+        return data
+
     def rows(self, *args: str) -> list:
         try:
             data = json.loads(self.run(*args) or "[]")

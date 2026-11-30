@@ -100,24 +100,15 @@ verify_commands: &verify_commands >-
   Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(ls:*) Bash(cat:*)
   Bash(command -v:*) Bash(which:*)
 
-# Read-only GitHub access for the community track. Deliberately excludes bare
-# `gh` and `gh api` -- `gh api` can POST, and the community track's hardest rule
-# is that nothing it does reaches the project. Verified: the permission layer
-# parses compound commands, so an allowlisted prefix cannot smuggle a chained
-# `gh pr create` past the gate.
-gh_read_commands: &gh_read >-
-  Bash(gh issue list:*) Bash(gh issue view:*) Bash(gh pr list:*)
-  Bash(gh pr view:*) Bash(gh label list:*) Bash(gh search issues:*)
-  Bash(gh repo view:*) Bash(git log:*) Bash(ls:*) Bash(cat:*)
-  Bash(command -v:*) Bash(which:*)
-
-# Verify commands plus read-only gh, for the stages that both build and read issues.
-verify_and_gh: &verify_and_gh >-
+# Verify commands plus dependency installs, for the community stages that build.
+# No list here or anywhere may name gh: a prefix rule cannot constrain its
+# arguments, so the runner collects GitHub data itself and the validator refuses
+# a gh rule.
+verify_and_install: &verify_and_install >-
   Bash(pytest:*) Bash(python3 -m pytest:*) Bash(python -m pytest:*)
   Bash(npm test:*) Bash(npm run test:*) Bash(npm ci:*) Bash(npm install:*)
   Bash(cargo test:*) Bash(cargo build:*) Bash(go test:*) Bash(make test:*)
   Bash(./gradlew test:*) Bash(pip install:*) Bash(ruff:*) Bash(eslint:*)
-  Bash(gh issue view:*) Bash(gh issue list:*) Bash(gh pr list:*)
   Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(ls:*) Bash(cat:*)
   Bash(command -v:*) Bash(which:*)
 
@@ -183,11 +174,15 @@ tiers:
     # wildcard, and a CONNECT allow-list cannot express one.
     runtime: host
   tier2-scout:
-    description: Reads GitHub through gh. Never modifies a repo, never writes to a project.
-    tools: "Read,Grep,Glob,Bash"
+    description: >-
+      Reads one project's issues, collected by the runner, and its clone. No
+      shell. Never modifies a repo, never writes to a project.
+    tools: "Read,Grep,Glob"
     permission_mode: dontAsk
-    allowed_tools: *gh_read
     writes_code: false
+    # Before the engine starts, the runner collects the project's issues, pull
+    # requests and labels with fixed gh calls (lib/gh_community.py).
+    collect: github-project
     network: proxied
   tier2-triage:
     description: Reads GitHub issue and PR text the runner collected. No shell, no network.
@@ -324,7 +319,8 @@ tasks:
     template: tasks/reproduce.md
     slots: [weekly]
     requires_candidate_ticket: true
-    allowed_tools: *verify_and_gh
+    collect: github-ticket   # the runner puts the ticket's issue in the prompt
+    allowed_tools: *verify_and_install
 
   # Specced tickets only. A human flips specced: true after reading the
   # reproduce report -- contributing to someone else's project is never automatic.
@@ -333,8 +329,9 @@ tasks:
     template: tasks/draft.md
     slots: [weekly]
     requires_specced_ticket: true
+    collect: github-ticket
     model: opus
-    allowed_tools: *verify_and_gh
+    allowed_tools: *verify_and_install
 
   audit-intent:
     tier: tier2
