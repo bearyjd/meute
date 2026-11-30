@@ -256,9 +256,10 @@ def count_new_reports() -> int:
 
 
 def findings_tsv(only_new: bool) -> list[str]:
-    """`repo rank severity report#n STATE title` rows, tab separated, unsorted:
+    """`repo rank severity report#n STATE title kind` rows, tab separated, unsorted:
     the shape bin/meute's cmd_findings sorts and lays out. One process for every
-    report, where the shell version spawned several per finding."""
+    report, where the shell version spawned several per finding. kind is
+    `triage` (promote refuses it) or `code`; it words the footer."""
     rows = _state_rows()
     found: list[tuple] = []
     occurrences: list[tuple[str, str, tuple]] = []
@@ -273,18 +274,18 @@ def findings_tsv(only_new: bool) -> list[str]:
             continue
         repo = meta.get("repo") or ("" if meta.get("repo") == "" else "?")
         fp_repo = report_lib.report_repo(meta, report_path(rid))
+        triage = report_lib.is_triage(meta)
         keyfps: list[tuple[str, str]] = []
         for f in report_lib.parse_findings(body):
             key = f"{rid}#{f['n']}"
-            fp = report_lib.fingerprint(fp_repo, f["location"], f["title"],
-                                        report_lib.is_triage(meta))
+            fp = report_lib.fingerprint(fp_repo, f["location"], f["title"], triage)
             occurrences.append((key, fp, _order(meta, rid)))
             keyfps.append((key, fp))
-            found.append((repo, f, key))
+            found.append((repo, f, key, "triage" if triage else "code"))
         groups.append(_group(meta, rid, fp_repo, keyfps))
     joins = _joins(occurrences, groups, rows)
     out: list[str] = []
-    for repo, f, key in found:
+    for repo, f, key, kind in found:
         derived = _derive(key, rows, joins)
         if only_new and derived["hidden"]:
             continue
@@ -292,7 +293,7 @@ def findings_tsv(only_new: bool) -> list[str]:
         out.append("\t".join((
             repo, str(SEVERITY_RANK[f["severity"]]), f["severity"],
             key, "NEW" if state == "new" else state,
-            f["title"].split("\t")[0])))
+            f["title"].split("\t")[0], kind)))
     return out
 
 

@@ -1,15 +1,5 @@
 # Scratch checkouts; created and removed within a single run.
 .worktrees/
-# Lock and temp files. Only state/.gitkeep and reports/.gitkeep are tracked;
-# the fleet's own state/cursor, state/log and reports/ are ignored below.
-state/.lock
-state/lock-info
-state/.kv.*
-# lib/state.sh's write lock, one per store: state/reports.lock and so on.
-state/*.lock
-# Each fire's own temp directory (lib/tmp.sh), removed on exit.
-state/tmp/
-state/dry-run-prompt.md
 .omc/
 # Your real fleet config: names your projects and describes what they do.
 # The harness is public; that list is yours. Anchored on the prefix, because
@@ -27,34 +17,13 @@ repos.local.yaml*
 # Everything about YOUR fleet stays local. The harness is public; what it
 # found in your private code, and which repos it even looks at, is not.
 # reports/ carries verbatim file paths, config values and unfixed vulnerability
-# detail. state/ names your repos and their tasks.
+# detail. state/ names your repos, their tasks and their paths, and holds the
+# switches only this machine's owner may set (state/fleet-writes.enabled).
 reports/*/
-state/log
-state/cursor
-state/reports
-state/tickets.yaml*
-state/quota-override
-state/policy-override
-# A staged portfolio plan lists every unconfigured repo on the machine by
-# absolute path; its archives and mktemp leftovers carry the same list.
-state/plan-queue.json
-state/plan-complete
-state/plan-cache
-state/plan-queue.completed-*
-state/.plan-*
-# The subscription windows, snapshotted by contrib/statusline-capture.sh.
-state/rate-limits.json
-state/hold
-# Which health problems were already alerted (lib/health.sh).
-state/health-alerted
-# Where each in-flight tier-3 ticket stands (PRP-004 §4.3): one row per
-# <repo>/<ticket> naming its stage, branch, base SHA and build report.
-state/stages
-# Verify verdicts and claims (P1.7 b): one row per <repo>/<report>#n, with PR URLs.
-state/finding-status
-state/finding-status.lock
-# Durable decision receipts (lib/decisions.py): one JSON file per operator+operation+key.
-state/receipts/
+# The whole of state/, not a list of its files: the list missed one every time
+# a command learnt to write something new. Only the .gitkeep is tracked.
+state/*
+!state/.gitkeep
 
 # The triage UI's own venv (uv-managed). The runner never touches it.
 tui/.venv/
