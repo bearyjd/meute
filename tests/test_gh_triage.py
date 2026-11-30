@@ -24,14 +24,23 @@ import report  # noqa: E402
 GH_STUB = r'''#!/usr/bin/env python3
 import json, os, sys
 argv = sys.argv[1:]
-with open(os.environ["GH_LOG"], "a") as log:
+# Found beside the stub, not through the environment: a pinned call has an allow-list.
+base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GH_LOG, GH_WORLD = os.path.join(base, "gh.log"), os.path.join(base, "world.json")
+config = os.environ.get("GH_CONFIG_DIR")
+with open(GH_LOG + ".full", "a") as log:
+    log.write(json.dumps({"keys": sorted(os.environ), "home": os.environ.get("HOME"),
+                          "config": config,
+                          "config_holds": os.listdir(config) if config and os.path.isdir(config)
+                          else None}) + "\n")
+with open(GH_LOG, "a") as log:
     log.write(json.dumps(argv) + "\n")
 seen = {name: os.environ[name] for name in
         ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_DEBUG", "DEBUG", "HTTPS_PROXY",
-         "SSL_CERT_FILE") if name in os.environ}
-with open(os.environ["GH_LOG"] + ".env", "a") as log:
+         "SSL_CERT_FILE", "GH_PAGER", "GH_FORCE_TTY") if name in os.environ}
+with open(GH_LOG + ".env", "a") as log:
     log.write(json.dumps(seen) + "\n")
-world = json.load(open(os.environ["GH_WORLD"]))
+world = json.load(open(GH_WORLD))
 if argv[:2] == ["auth", "token"]:
     token = world.get("tokens", {}).get(argv[-1])
     if token is None:
@@ -43,7 +52,7 @@ if argv[:2] == ["api", "user"]:
     # As on GitHub, the token in use decides who is asking.
     token = os.environ.get("GH_TOKEN")
     key = "login of " + token if "login of " + str(token) in world else "login"
-elif argv[:2] == ["org", "list"]:
+elif argv[:2] == ["api", "graphql"]:
     key = "orgs"
 elif argv[:2] == ["repo", "list"]:
     key = "repos " + argv[2]
@@ -57,6 +66,13 @@ value = world.get(key, "" if key.startswith("login") or key == "orgs" else [])
 if isinstance(value, dict) and "error" in value:
     sys.stderr.write(value["error"] + "\n")
     sys.exit(1)
+if key == "orgs" and "orgs raw" in world:
+    value = world["orgs raw"]
+elif key == "orgs" and isinstance(value, str):
+    names = value.split("\n")
+    value = {"data": {"viewer": {"organizations": {
+        "totalCount": len([n for n in names if n]),
+        "nodes": [{"login": n} for n in names if n]}}}}
 print(value if isinstance(value, str) else json.dumps(value))
 '''
 
@@ -64,7 +80,8 @@ print(value if isinstance(value, str) else json.dumps(value))
 # Deliberately no shape lib/redact.py knows: only the collector's own care keeps
 # these out of a file.
 PINNED = "fixture-pinned-credential-0123456789abcdefghij"
-AMBIENT = {"GH_TOKEN": "fixture-ambient-gh", "GITHUB_TOKEN": "fixture-ambient-github",
+AMBIENT = {"GH_PAGER": "/bin/false", "GH_FORCE_TTY": "1",
+           "GH_TOKEN": "fixture-ambient-gh", "GITHUB_TOKEN": "fixture-ambient-github",
            "GH_HOST": "ghe.example.invalid", "GH_DEBUG": "api", "DEBUG": "1",
            "HTTPS_PROXY": "http://proxy.example.invalid:1", "SSL_CERT_FILE": "/nonexistent.pem"}
 
@@ -133,6 +150,10 @@ class Stubs:
             return []
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def full(self):
+        log = Path(f"{self.log}.full")
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
     def envs(self):
         """The auth-related variables each call in calls() ran with."""
         log = Path(f"{self.log}.env")
@@ -200,13 +221,16 @@ class CollectTest(unittest.TestCase):
 
     def test_every_gh_call_is_a_fixed_read(self):
         self.collect()
-        allowed = {("api", "user"), ("org", "list"), ("repo", "list"), ("issue", "list"),
+        allowed = {("api", "user"), ("api", "graphql"), ("repo", "list"), ("issue", "list"),
                    ("pr", "list"), ("search", "issues"), ("search", "prs")}
         calls = self.stubs.calls()
         self.assertEqual({tuple(call[:2]) for call in calls}, allowed)
         for call in calls:
             self.assertFalse({"--web", "-w", "--template", "-t"} & set(call), call)
-            if call[0] == "api":
+            if call[:2] == ["api", "graphql"]:
+                self.assertEqual(call, ["api", "graphql", "-f", f"query={gh_triage.ORG_QUERY}"])
+                self.assertTrue(gh_triage.ORG_QUERY.startswith("query{"))
+            elif call[0] == "api":
                 self.assertEqual(call, ["api", "user", "--jq", ".login"])
             else:
                 self.assertNotIn("--jq", call)
@@ -294,6 +318,36 @@ class PinnedAccountTest(unittest.TestCase):
         self.assertEqual([call[:2] for call in calls if call[0] == "auth"], [["auth", "token"]])
         self.assertNotIn(PINNED, json.dumps(calls))
         self.assertIn("- Authenticated user: me\n", (self.out / "coverage.md").read_text())
+
+    def test_a_token_call_gets_an_allow_list_and_an_empty_config(self):
+        users = {"HOME": "/home/someone", "GH_CONFIG_DIR": "/home/someone/gh",
+                 "XDG_CONFIG_HOME": "/home/someone/.config", "ANYTHING_ELSE": "1",
+                 "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nowhere"}
+        self.assertEqual(self.collect("--account", "me", ambient={**AMBIENT, **users})[:2],
+                         (0, "complete"))
+        calls = self.stubs.full()
+        # The lookup carries no token and reads the user's own store.
+        self.assertEqual(calls[0]["config"], "/home/someone/gh")
+        self.assertNotIn("ANYTHING_ELSE", calls[0]["keys"])
+        allowed = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "HOME", "GH_TOKEN",
+                   "GH_HOST", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                   "XDG_STATE_HOME", "XDG_CACHE_HOME", "GH_PROMPT_DISABLED",
+                   "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"}
+        for call in calls[1:]:
+            self.assertLessEqual(set(call["keys"]), allowed)
+            self.assertEqual(call["home"], call["config"])
+            self.assertNotIn("someone", call["config"])
+            self.assertEqual(call["config_holds"], [])
+        self.assertEqual(len({call["config"] for call in calls[1:]}), 1)
+
+    def test_a_pasted_token_is_neither_used_nor_repeated(self):
+        for pasted in ("ghp_" + "a" * 36, "github_pat_" + "b" * 60):
+            with self.subTest(pasted[:6]):
+                self.setUp()
+                code, _, stderr = self.collect(f"--account={pasted}")
+                self.assertEqual(code, 1)
+                self.assertNotIn(pasted, stderr)
+                self.assertEqual(self.stubs.calls(), [])
 
     def test_the_login_is_compared_without_regard_to_case(self):
         self.stubs.pin(account="Me", login="mE")
@@ -394,6 +448,43 @@ class DecodedOutputTest(unittest.TestCase):
                 self.gh(output).rows("issue", "list")
             self.assertEqual(self.gh(output).rows("label", "list", empty_ok=True), [])
         self.assertEqual(self.gh("[]\n").rows("issue", "list"), [])
+
+
+class OrgListTest(unittest.TestCase):
+    def setUp(self):
+        self.stubs = Stubs(self)
+        self.out = self.stubs.dir / "data"
+
+    def collect(self):
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, self.stubs.env()), contextlib.redirect_stdout(stdout):
+            self.assertEqual(gh_triage.main(["collect", str(self.out)]), 0)
+        return stdout.getvalue().strip(), (self.out / "coverage.md").read_text()
+
+    def answer(self, total, *logins):
+        return json.dumps({"data": {"viewer": {"organizations": {
+            "totalCount": total, "nodes": [{"login": name} for name in logins]}}}})
+
+    def test_an_explicit_empty_answer_is_complete(self):
+        self.stubs.world["orgs raw"] = self.answer(0)
+        verdict, coverage = self.collect()
+        self.assertEqual(verdict, "complete")
+        self.assertIn("(org list: ok)", coverage)
+
+    def test_no_or_unusable_output_is_not_no_organizations(self):
+        for raw in ("", "[]", "{}", '{"data": null}'):
+            with self.subTest(raw=raw):
+                self.setUp()
+                self.stubs.world["orgs raw"] = raw
+                verdict, coverage = self.collect()
+                self.assertEqual(verdict, "partial")
+                self.assertIn("(org list: failed)", coverage)
+
+    def test_more_organizations_than_one_page_is_partial(self):
+        self.stubs.world["orgs raw"] = self.answer(101, "acme")
+        verdict, coverage = self.collect()
+        self.assertEqual(verdict, "partial")
+        self.assertIn("org list (first 1 of 101)", coverage)
 
 
 class RunnerTest(unittest.TestCase):

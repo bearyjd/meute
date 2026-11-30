@@ -145,14 +145,18 @@ def repo_root(manifest: str) -> str:
 
 
 class ManifestLoader(yaml.SafeLoader):
-    """safe_load, except that a second `account:` in one mapping is an error:
-    YAML keeps the last, which could pin a different login than the one read."""
+    """safe_load, except that `account` or `triage` twice in one mapping, merge
+    keys included, is an error: YAML keeps one of them silently, which could pin
+    a different login than the one read, or none."""
 
     def construct_mapping(self, node, deep=False):
-        keys = [key for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
-        if sum(key.value == "account" for key in keys) > 1:
-            raise ManifestError(
-                f"account: set more than once (line {node.start_mark.line + 1})")
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+            keys = [key.value for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
+            for once in ("account", "triage"):
+                if keys.count(once) > 1:
+                    raise ManifestError(
+                        f"{once}: set more than once (line {node.start_mark.line + 1})")
         return super().construct_mapping(node, deep=deep)
 
 
@@ -467,6 +471,24 @@ def checked_no_account(where: str, source) -> None:
         raise ManifestError(f"{where}account: allowed on a triage entry only")
 
 
+def checked_account_placement(value, path: tuple = (), above: frozenset = frozenset()) -> None:
+    """`account:` is read directly off a triage entry. Found anywhere else in the
+    manifest it is refused, since the run it was meant for would be unpinned."""
+    if id(value) in above:
+        return
+    above = above | {id(value)}
+    if isinstance(value, dict):
+        if "account" in value and not (len(path) == 2 and path[0] == "triage"):
+            raise ManifestError(
+                f"{'.'.join((*path, 'account'))}: allowed on a triage entry only")
+        for key, item in value.items():
+            checked_account_placement(item, (*path, str(key)), above)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            name = item.get("name") if isinstance(item, dict) else None
+            checked_account_placement(item, (*path, str(name or index)), above)
+
+
 def checked_triage_names(sections: dict) -> None:
     """Queue keys, reports/<name>/ and tickets are all keyed by name alone."""
     taken = {project["name"] for key in ("repos", "community") for project in sections[key]}
@@ -735,14 +757,10 @@ def resolved_runtime(project: dict, tier: dict, defaults: dict) -> str:
 
 def build_queue(data: dict, slot: str, root: str) -> list:
     """Personal repos first, community second - the 80/20 ordering is structural."""
-    checked_no_account("", data)
-    checked_no_account("defaults.", data.get("defaults"))
+    checked_account_placement(data)
     defaults = merged_defaults(data)
     tiers = checked_tiers(data)
     tasks = checked_tasks(data, tiers, root)
-    for section, items in (("tiers", tiers), ("tasks", tasks)):
-        for name, item in items.items():
-            checked_no_account(f"{section}.{name}.", item)
     entries = []
     machine = load_machine_tickets(root)
     stages = load_stages(root)

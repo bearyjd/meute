@@ -223,6 +223,30 @@ class PinnedAccountFieldTest(unittest.TestCase):
         data["repos"] = [{**repo(), "tickets": [{"id": 1, "account": "me"}]}]
         self.assertIn("account: allowed on a triage entry only", self.refusal(data))
 
+    def test_a_pin_hidden_deeper_is_refused(self):
+        for where, change in (
+                ("policy.account", lambda d: d["policy"].update(account="me")),
+                ("x-note.account", lambda d: d.update({"x-note": {"account": "me"}}))):
+            with self.subTest(where):
+                data = enabled()
+                change(data)
+                self.assertIn(f"{where}: allowed on a triage entry only", self.refusal(data))
+
+    def test_yaml_cannot_silently_replace_or_drop_a_pin(self):
+        texts = (
+            "version: 1\ntriage:\n  - name: github\n    account: me\ntriage: []\n",
+            "version: 1\nx: &a {account: one}\ntriage:\n  - name: github\n"
+            "    <<: *a\n    account: two\n",
+            "version: 1\nx: &a {account: one}\ny: &b {account: two}\ntriage:\n"
+            "  - name: github\n    <<: [*a, *b]\n",
+        )
+        for text in texts:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "repos.yaml"
+                path.write_text(text)
+                with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
+                    manifest.load(str(path))
+
     def test_a_misspelt_pin_and_worktree_files_are_refused(self):
         for field in ("accounts", "Account", "account_name"):
             self.assertIn("did you mean account:?", self.refusal(enabled(**{field: "me"})))

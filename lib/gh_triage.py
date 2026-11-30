@@ -33,6 +33,7 @@ import re
 import resource
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -58,13 +59,22 @@ SEARCH_FIELDS = "repository,number"
 
 # Removed before pinning an account: the first three would choose the credential
 # or the host instead, and the debug switches have gh log its requests.
-# A pinned run's gh gets none of these: another credential or host, tracing, and
-# whatever could route the token through, or make it trust, somewhere else.
-PIN_CLEARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-              "GH_HOST", "GH_DEBUG", "DEBUG", "GODEBUG", "GOTRACEBACK",
-              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-              "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-              "SSL_CERT_FILE", "SSL_CERT_DIR")
+# A pinned run's gh gets an allow-list, never the shell's environment: anything
+# else could route the token elsewhere, hand it to a pager, or record it. These
+# are all a token-bearing call keeps; its HOME and config are an empty folder.
+PINNED_KEEPS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
+# What `gh auth token`, which carries no token, needs to find the stored login:
+# gh's own config and the system keyring.
+LOOKUP_KEEPS = (*PINNED_KEEPS, "HOME", "USER", "LOGNAME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS")
+QUIET = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
+# The validator's login grammar (lib/manifest.py). Its length cap keeps a pasted
+# token from being taken for a login and repeated in an error.
+LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
+# Answers with an explicit empty list when there are no organizations, so that no
+# output is never mistaken for none.
+ORG_QUERY = "query{viewer{organizations(first:100){totalCount nodes{login}}}}"
 # One printable word; anything else is not a token.
 TOKEN_RE = re.compile(r"[!-~]+")
 
@@ -81,6 +91,10 @@ class GhError(Exception):
 
 class Fatal(Exception):
     """Nothing worth handing to the engine."""
+
+
+def kept(names: tuple) -> dict:
+    return {name: os.environ[name] for name in names if name in os.environ}
 
 
 def one_line(value, limit: int = TITLE_CHARS) -> str:
@@ -102,16 +116,15 @@ def block(value, limit: int) -> str:
 class Gh:
     def __init__(self, budget: float):
         self.deadline = time.monotonic() + budget
-        self.env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
-                    "NO_COLOR": "1"}
+        self.env = {**os.environ, **QUIET}
         self.token = ""
+        self.private = None
 
     def pin(self, account: str) -> None:
         """Run every later call as `account`, whatever this shell exports."""
-        if not OWNER_RE.fullmatch(account):
+        if not LOGIN_RE.fullmatch(account):
             raise Fatal("--account is not a GitHub login")
-        for name in PIN_CLEARS:
-            self.env.pop(name, None)
+        self.env = {**kept(LOOKUP_KEEPS), **QUIET}
         # No core file from this process or a gh it starts: either would hold
         # the token. A system crash handler may not honour this (see README).
         _, hard = resource.getrlimit(resource.RLIMIT_CORE)
@@ -127,7 +140,12 @@ class Gh:
                         "`gh auth status` lists it for github.com, spelled the same "
                         "(needs gh 2.40 or later)")
         self.token = token
-        self.env.update(GH_TOKEN=token, GH_HOST="github.com")
+        # Removed when this object goes; the runner's TMPDIR is cleared anyway.
+        self.private = tempfile.TemporaryDirectory(prefix="meute-gh-")
+        home = self.private.name
+        self.env = {**kept(PINNED_KEEPS), **QUIET, "GH_TOKEN": token, "GH_HOST": "github.com",
+                    **dict.fromkeys(("HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                     "XDG_STATE_HOME", "XDG_CACHE_HOME"), home)}
 
     def hide(self, text: str) -> str:
         """Whatever gh printed, without the pinned token."""
@@ -206,6 +224,19 @@ class Coverage:
         return "partial" if self.unread or self.limited else "complete"
 
 
+def list_orgs(gh: Gh, cov: Coverage) -> list[str]:
+    found = Gh.parse_object(gh.run("api", "graphql", "-f", f"query={ORG_QUERY}"))
+    try:
+        found = found["data"]["viewer"]["organizations"]
+        total, nodes = found["totalCount"], found["nodes"]
+        names = [gh.hide(str(node["login"])) for node in nodes]
+        if total > len(names):
+            cov.limited.append(f"org list (first {len(names)} of {total})")
+    except (KeyError, TypeError) as exc:
+        raise GhError("gh returned an unexpected shape") from exc
+    return [name for name in names if OWNER_RE.fullmatch(name)]
+
+
 def enumerate_repos(gh: Gh, cov: Coverage,
                     account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
     """(login, owners, {owner/repo: private}, org list status)."""
@@ -220,8 +251,7 @@ def enumerate_repos(gh: Gh, cov: Coverage,
         raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
     orgs, org_status = [], "ok"
     try:
-        lines = gh.run("org", "list", "--limit", str(LIMIT)).split()
-        orgs = cov.listed([name for name in lines if OWNER_RE.fullmatch(name)], "org list")
+        orgs = list_orgs(gh, cov)
     except GhError as exc:
         org_status = "failed"
         cov.unread.append(f"org list ({exc})")
