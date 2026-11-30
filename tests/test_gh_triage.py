@@ -522,6 +522,44 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.stubs.calls(), [])
         self.assertFalse(self.claude_log.exists())
 
+    def footer(self, *args):
+        done = self.run_cmd("meute", "findings", *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stderr
+
+    def code_report(self):
+        path = self.root / "reports" / "alpha" / "audit-security-2026-01-01.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nrepo: alpha\ntask: audit-security\nstatus: ok\n---\n\n"
+                        "## Findings\n\n### [LOW] Unchecked input\n- **Anchor:** `src/a.py:1`\n")
+
+    def test_findings_footer_never_offers_promote_for_triage_findings_alone(self):
+        self.assertEqual(self.run_cmd("run.sh", "daily").returncode, 0)
+        for flag in ("--new", "--all"):
+            said = self.footer(flag)
+            self.assertIn("act with: meute resolve <id> -f <n> -m <what you did>   |   "
+                          "meute dismiss <id> -f <n> -r <reason>", said)
+            self.assertNotIn("promote", said)
+
+    def test_findings_footer_says_which_findings_cannot_be_promoted(self):
+        self.assertEqual(self.run_cmd("run.sh", "daily").returncode, 0)
+        self.code_report()
+        said = self.footer()
+        self.assertIn("act with: meute promote <id> -f <n>", said)
+        self.assertIn("GitHub triage findings cannot be promoted: act on the item, then "
+                      "meute resolve <id> -f <n> -m <what you did> (or meute dismiss)", said)
+
+    def test_findings_footer_follows_what_is_listed(self):
+        self.assertEqual(self.run_cmd("run.sh", "daily").returncode, 0)
+        self.code_report()
+        rid = f"github/{self.only_report().stem}"
+        done = self.run_cmd("meute", "dismiss", rid, "-f", "1", "-r", "other")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = self.footer("--new")
+        self.assertIn("act with: meute promote <id> -f <n>", said)
+        self.assertNotIn("triage", said)
+        self.assertIn("GitHub triage findings cannot be promoted", self.footer("--all"))
+
     def test_promote_refuses_a_triage_report(self):
         self.assertEqual(self.run_cmd("run.sh", "daily").returncode, 0)
         rid = f"github/{self.only_report().stem}"
