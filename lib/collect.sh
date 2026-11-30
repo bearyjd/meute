@@ -53,6 +53,12 @@ collect_input() {
   [[ "$COLLECTED" =~ ^(complete|partial)$ ]] \
     || abort_precondition "$entry" "collect: the collector reported no coverage"
   TRIAGE_COVERAGE="$COLLECTED"
+  # Read now, before an engine runs, for the report's `account:` line.
+  if [[ "$kind" == "github" ]]; then
+    TRIAGE_LOGIN="$(cat "${COLLECT_DIR}/login" 2>/dev/null)"
+    [[ "$TRIAGE_LOGIN" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] \
+      || abort_precondition "$entry" "collect: the collector reported no login"
+  fi
 }
 
 # collect_ticket <entry>: set TICKET_CONTENT to the ticket's issue as quoted text.

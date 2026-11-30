@@ -232,6 +232,25 @@ class PinnedAccountFieldTest(unittest.TestCase):
                 change(data)
                 self.assertIn(f"{where}: allowed on a triage entry only", self.refusal(data))
 
+    def test_any_key_written_twice_is_refused_and_a_merge_override_is_not(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "repos.yaml"
+            for text in ("version: 1\ndefaults: {account: work}\ndefaults: {model: x}\n",
+                         "version: 1\npolicy:\n  a: 1\n  a: 2\n"):
+                path.write_text(text)
+                with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
+                    manifest.load(str(path))
+            path.write_text("version: 1\nx: &a {model: one, engine: claude}\n"
+                            "y: &b {<<: *a, model: two}\nz: {<<: *b, model: three}\n")
+            self.assertEqual(manifest.load(str(path))["z"],
+                             {"model": "three", "engine": "claude"})
+
+    def test_an_unknown_triage_key_is_refused(self):
+        self.assertIn("triage.github.acount: unknown field - did you mean account:?",
+                      self.refusal(enabled(acount="me")))
+        self.assertIn("triage.github.push: unknown field on a triage entry",
+                      self.refusal(enabled(push=True)))
+
     def test_yaml_cannot_silently_replace_or_drop_a_pin(self):
         texts = (
             "version: 1\ntriage:\n  - name: github\n    account: me\ntriage: []\n",

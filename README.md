@@ -268,9 +268,10 @@ login exactly as `gh auth status` shows it, capitals included, because `gh`'s ow
 token lookup is case-sensitive. This needs `gh` 2.40 or later, and `github.com`
 accounts only. `account:` is allowed on a `triage:` entry only; the validator
 refuses it anywhere else in the manifest (`repos:` and `community:` entries, whose
-`gh` calls are unchanged, tiers, tasks, tickets, `defaults:`, `policy:`), refuses
-`account` or `triage` written twice in one mapping, merge keys included, and
-refuses `worktree_files` on a triage entry.
+`gh` calls are unchanged, tiers, tasks, tickets, `defaults:`, `policy:`) and
+refuses `worktree_files` and any unknown key on a triage entry, so a misspelt pin
+cannot pass. Anywhere in the manifest, a key written twice in one mapping is an
+error, as is `account` or `triage` arriving twice through merge keys.
 
 **What the model can do.** Issue and PR text is written by other people, so the
 model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
@@ -301,8 +302,11 @@ line under `meute findings` says so: it offers `resolve` in place of `promote`
 when only triage findings are listed, and adds the exception when both kinds
 are. A finding is identified by its `owner/repo#N` alone, so a dismissed item
 stays dismissed in later reports even if what is said about it changes. The
-runner records `coverage: complete` or `partial` in each report; only a complete
-run supersedes earlier findings it no longer raises.
+runner records `coverage: complete` or `partial` and the `account:` it collected
+as in each report; only a complete run supersedes earlier findings it no longer
+raises, and only those of the same account. A report that records no account, as
+ones written before this did, is never superseded: dismiss or resolve its
+findings.
 
 Reports name your private repos' issues and PRs. `reports/*/` is gitignored;
 never force-add `reports/github/`.

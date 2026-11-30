@@ -35,6 +35,7 @@ command that writes repos.local.yaml or state/tickets.yaml.
 
 from __future__ import annotations
 
+import difflib
 import json
 import math
 import os
@@ -145,9 +146,22 @@ def repo_root(manifest: str) -> str:
 
 
 class ManifestLoader(yaml.SafeLoader):
-    """safe_load, except that `account` or `triage` twice in one mapping, merge
-    keys included, is an error: YAML keeps one of them silently, which could pin
-    a different login than the one read, or none."""
+    """safe_load, except that a key written twice in one mapping is an error, as
+    is `account` or `triage` arriving twice through merge keys: YAML keeps one
+    silently, which could pin a different login than the one read, or none."""
+
+    def compose_mapping_node(self, anchor):
+        # As written, before merge keys are expanded: overriding a merged key is
+        # ordinary YAML, writing one key twice is not.
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _ in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if (key.tag, key.value) in seen:
+                    raise ManifestError(
+                        f"{key.value}: set more than once (line {key.start_mark.line + 1})")
+                seen.add((key.tag, key.value))
+        return node
 
     def construct_mapping(self, node, deep=False):
         if isinstance(node, yaml.MappingNode):
@@ -437,6 +451,10 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
     return projects
 
 
+TRIAGE_FIELDS = ("name", "path", "spec", "tasks", "account", "runtime", "default_branch",
+                 "engine", "model", "file_budget", "timeout_seconds")
+
+
 def checked_triage_fields(name: str, project: dict) -> None:
     """What a repos: entry may say and a triage: entry may not."""
     # worktree_files too: it copies files from the checkout to where the model
@@ -444,9 +462,15 @@ def checked_triage_fields(name: str, project: dict) -> None:
     for field in ("tickets", "allowed_tools", "image", "worktree_files"):
         if field in project:
             raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
+    # An unread key here is usually a misspelt account:, and the run unpinned.
     for field in project:
-        if str(field).lower().startswith("account") and field != "account":
-            raise ManifestError(f"triage.{name}.{field}: unknown field - did you mean account:?")
+        if field not in TRIAGE_FIELDS:
+            near = str(field).lower().startswith("acc") \
+                or difflib.get_close_matches(str(field).lower(), ["account"])
+            raise ManifestError(
+                f"triage.{name}.{field}: unknown field"
+                + (" - did you mean account:?" if near else " on a triage entry "
+                   f"(known: {', '.join(TRIAGE_FIELDS)})"))
     if project["runtime"] != "host":
         raise ManifestError(f"triage.{name}.runtime: a triage entry runs on the host only")
 

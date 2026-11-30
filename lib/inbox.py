@@ -132,7 +132,12 @@ def _order(meta: dict, rid: str) -> tuple:
 
 def _group(meta: dict, rid: str, repo: str, keyfps: list[tuple[str, str]]) -> dict:
     """One report as finding_status.superseded reads it."""
-    return {"group": (repo, meta.get("task", ""), meta.get("lens", "")),
+    view = ""
+    if report_lib.is_triage(meta):
+        # One login's view says nothing about another's: a newer run supersedes
+        # only reports of the same login. One that records none stands alone.
+        view = str(meta.get("account", "")).lower() or f"unrecorded:{rid}"
+    return {"group": (repo, meta.get("task", ""), meta.get("lens", ""), view),
             "order": _order(meta, rid),
             "live": meta.get("status") == "ok" and _read_everything(meta),
             "findings": keyfps}

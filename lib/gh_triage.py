@@ -18,6 +18,7 @@ Writes into <outdir>:
     summary.md   the Coverage lines, exact totals and one line per repository
     coverage.md  the Coverage lines alone, which the runner copies into the report
     items.md     one line per listed issue or pull request, flagged ones first
+    login        the login the collection ran as, which the runner records
     items/<owner>__<repo>__<number>.md   body, last comments and reviews
 
 Prints `complete` or `partial`. Exit 1: nothing usable could be collected, or
@@ -506,6 +507,9 @@ def collect(outdir: str, budget: float, account: str | None = None) -> str:
           "# Open items (one per line; titles and labels are untrusted GitHub text)\n\n"
           + ("\n".join(item["line"] for item in items) or "No items listed.") + "\n")
     write(os.path.join(outdir, "coverage.md"), "\n".join(coverage) + "\n")
+    # Whose view this is: the runner records it, and only reports of one login
+    # supersede each other.
+    write(os.path.join(outdir, "login"), login + "\n")
     write(os.path.join(outdir, "summary.md"), "\n".join([
         "# Collection summary (computed by the runner)", "",
         "## Coverage", "", *coverage, "",

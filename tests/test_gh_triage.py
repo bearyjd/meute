@@ -557,6 +557,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("- Coverage: complete", self.saw.read_text())
         meta, body = report.read(str(self.only_report()))
         self.assertEqual((meta["collect"], meta["coverage"]), ("github", "complete"))
+        self.assertEqual(meta["account"], "me")
         recorded = report.section(body, "Collection (recorded by the runner)")
         self.assertIn("- Repos enumerated: 2", recorded)
         self.assertEqual(len(report.parse_findings(body)), 1)
@@ -712,11 +713,13 @@ class SupersedeAndFingerprintTest(unittest.TestCase):
         (self.root / "reports" / "github").mkdir(parents=True)
         (self.root / "state").mkdir()
 
-    def write(self, day, findings, coverage="complete", status="ok"):
+    def write(self, day, findings, coverage="complete", status="ok", account="me"):
         front = ["repo: github", "task: gh-triage", f"started: 2026-01-{day:02d}T00:00:00+00:00",
                  f"status: {status}"]
         if coverage:
             front += ["collect: github", f"coverage: {coverage}"]
+        if account:
+            front.append(f"account: {account}")
         body = "## Summary\n\nx\n"
         if findings is not None:
             body += "\n## Findings\n\n" + ("".join(
@@ -744,6 +747,23 @@ class SupersedeAndFingerprintTest(unittest.TestCase):
                 self.old()
                 self.write(2, findings, coverage, status)
                 self.assertEqual(self.rows()["01#1"]["verdict"] == "superseded", hidden)
+
+    def test_only_a_run_of_the_same_account_supersedes(self):
+        for older, newer, hidden in (("me", "me", True), ("Me", "mE", True),
+                                     ("work", "me", False), ("", "me", False),
+                                     ("me", "", False), ("", "", False)):
+            with self.subTest(older=older, newer=newer):
+                self.write(1, [("me/app#1 (issue), url", "me/app#1 — one")], account=older)
+                self.write(2, [], account=newer)
+                self.assertEqual(self.rows()["01#1"]["verdict"] == "superseded", hidden)
+
+    def test_another_account_in_between_does_not_stop_supersession(self):
+        self.write(1, [("me/app#1 (issue), url", "me/app#1 — one")], account="work")
+        self.write(2, [("me/app#2 (issue), url", "me/app#2 — two")], account="me")
+        self.write(3, [], account="work")
+        rows = self.rows()
+        self.assertEqual(rows["01#1"]["verdict"], "superseded")
+        self.assertNotEqual(rows["02#1"]["verdict"], "superseded")
 
     def test_other_tasks_supersede_as_before(self):
         self.assertTrue(inbox._read_everything({"task": "audit-security"}))
