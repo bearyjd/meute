@@ -97,7 +97,7 @@ verify_commands: &verify_commands >-
   Bash(make test:*) Bash(make lint:*)
   Bash(ruff:*) Bash(eslint:*) Bash(prettier:*) Bash(black:*)
   Bash(rustfmt:*) Bash(ktlint:*) Bash(shfmt:*) Bash(pre-commit run:*)
-  Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(ls:*) Bash(cat:*)
+  Bash(ls:*) Bash(cat:*)
   Bash(command -v:*) Bash(which:*)
 
 # Verify commands plus dependency installs, for the community stages that build.
@@ -109,7 +109,7 @@ verify_and_install: &verify_and_install >-
   Bash(npm test:*) Bash(npm run test:*) Bash(npm ci:*) Bash(npm install:*)
   Bash(cargo test:*) Bash(cargo build:*) Bash(go test:*) Bash(make test:*)
   Bash(./gradlew test:*) Bash(pip install:*) Bash(ruff:*) Bash(eslint:*)
-  Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(ls:*) Bash(cat:*)
+  Bash(ls:*) Bash(cat:*)
   Bash(command -v:*) Bash(which:*)
 
 # Dependency scanners. Read-only by construction: each of these reports, and
@@ -123,7 +123,7 @@ audit_commands: &audit_commands >-
   Bash(cargo audit:*) Bash(cargo outdated:*) Bash(cargo tree:*)
   Bash(go list:*) Bash(govulncheck:*)
   Bash(osv-scanner:*) Bash(grype:*)
-  Bash(git log:*) Bash(ls:*) Bash(cat:*)
+  Bash(ls:*) Bash(cat:*)
   Bash(command -v:*) Bash(which:*)
 
 # ---------------------------------------------------------------------------
@@ -140,6 +140,9 @@ audit_commands: &audit_commands >-
 # has the host's network — a tier pinned there says so and states no network.
 # ---------------------------------------------------------------------------
 tiers:
+  # No list anywhere names git diff, log or show. A rule for them also permits
+  # `--output=<any path>`; without one, claude runs their read-only forms and
+  # refuses the rest. The validator refuses such rules.
   tier1:
     description: Autonomous and self-verifying. Commits to a scratch branch.
     tools: "Read,Grep,Glob,Edit,Write,Bash,TodoWrite"
@@ -212,7 +215,7 @@ tiers:
     description: Reads a tier-3 branch and renders a verdict. Never edits.
     tools: "Read,Grep,Glob,Bash"
     permission_mode: dontAsk
-    allowed_tools: "Bash(git diff:*) Bash(git log:*) Bash(git show:*)"
+    # No allow-list: claude runs read-only git diff, log and show by itself.
     writes_code: false                            # codex gets -s read-only
     network: proxied
 

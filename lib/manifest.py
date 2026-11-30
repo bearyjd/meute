@@ -79,6 +79,13 @@ VALID_TASK_COLLECTORS = ("github-ticket",)
 # spellings and stale manifests, not proof against a wrapper that calls gh.
 GH_RULE = re.compile(
     r"Bash(?:\(\s*(?:\)|\*|g\*|(?:\S*/)?gh(?=[\s:)*]))|(?![(\w]))")
+# Many git subcommands take `--output=<path>` or run a command, so a rule for one
+# approves writing anywhere. Only the three that do neither may be listed; any
+# other git rule, and any wildcard that could widen into one, is refused. A guard
+# against plain spellings: a wrapper such as `env git ...` is not detected.
+GIT_RULE = re.compile(
+    r"Bash\(\s*(?:[^\s()]*/)?(?:gi\*|git(?=[\s:)*])"
+    r"(?!\s+(?:status|ls-files|rev-parse)(?=[\s:)])))")
 # owner/name on github.com, the same shape lib/gh_triage.py accepts: no host,
 # URL or leading "-".
 UPSTREAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
@@ -241,7 +248,7 @@ def checked_tiers(data: dict) -> dict:
             raise ManifestError(f"tiers.{name}.tools: must be a comma-separated string")
         checked_tier_network(name, tier)
         checked_tier_collect(name, tier)
-        checked_no_gh(f"tiers.{name}", tier)
+        checked_rules(f"tiers.{name}", tier)
     return tiers
 
 
@@ -267,12 +274,17 @@ def checked_tier_collect(name: str, tier: dict) -> None:
             f"tiers.{name}.collect: an account-wide tier needs runtime host")
 
 
-def checked_no_gh(where: str, source: dict) -> None:
+def checked_rules(where: str, source: dict) -> None:
     if GH_RULE.search(str(source.get("allowed_tools") or "")):
         raise ManifestError(
             f"{where}.allowed_tools: gh and unrestricted Bash rules are not allowed - the "
             "runner collects GitHub data itself (see tier2-scout and the reproduce task "
             "in repos.yaml)")
+    if GIT_RULE.search(str(source.get("allowed_tools") or "")):
+        raise ManifestError(
+            f"{where}.allowed_tools: git rules other than status, ls-files and rev-parse are "
+            "not allowed - others can write to any path (--output) or run commands; claude "
+            "runs read-only git without a rule, so delete them")
 
 
 def checked_tier_network(name: str, tier: dict) -> None:
@@ -328,7 +340,7 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
             raise ManifestError(
                 f"tasks.{name}.allowed_tools: tier {task['tier']} collects its input; "
                 "its tools cannot be widened")
-        checked_no_gh(f"tasks.{name}", task)
+        checked_rules(f"tasks.{name}", task)
         if "collect" in task:
             if task["collect"] not in VALID_TASK_COLLECTORS:
                 raise ManifestError(f"tasks.{name}.collect: must be 'github-ticket'")
@@ -361,7 +373,7 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
         if name in seen:
             raise ManifestError(f"{key}: duplicate entry name {name!r}")
         seen.add(name)
-        checked_no_gh(f"{key}.{name}", project)
+        checked_rules(f"{key}.{name}", project)
         if not project.get("path"):
             raise ManifestError(f"{key}.{name}.path: required")
         if not project.get("spec"):
