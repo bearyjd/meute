@@ -93,8 +93,9 @@ cmd_discover() {
   local -a task_names=() task_writes=() preselected=()
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
-    # An account-wide task runs under triage: only; no repository can take it.
-    jq -e '.account_wide' <<< "$line" >/dev/null && continue
+    # An account-wide task runs under triage: only, and a project-collecting one
+    # needs an upstream repo: discover does not ask for. Neither is offered.
+    jq -e '.account_wide or .needs_upstream' <<< "$line" >/dev/null && continue
     task_names+=( "$(jq -r '.name' <<< "$line")" )
     task_writes+=( "$(jq -r '.writes_code' <<< "$line")" )
     if jq -e '.writes_code == false and .plan_class != "enrollment"' <<< "$line" >/dev/null; then

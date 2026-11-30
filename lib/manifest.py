@@ -64,10 +64,24 @@ VALID_RUNTIMES = ("host", "container")
 VALID_NETWORKS = ("none", "proxied")
 VALID_ENGINES = ("claude", "codex")
 # A tier with `collect:` has the runner gather its input before the engine
-# starts (lib/gh_triage.py for `github`). That input is third-party text, so
+# starts: `github` the whole account (lib/gh_triage.py), `github-project` one
+# upstream project (lib/gh_community.py). That input is third-party text, so
 # the model reading it gets file reads and nothing else.
-VALID_COLLECTORS = ("github",)
+VALID_COLLECTORS = ("github", "github-project")
 COLLECT_TOOLS = frozenset({"Read", "Grep", "Glob"})
+# A task with `collect:` has the runner put its ticket's issue in the prompt,
+# for the stages that edit code and so cannot be collecting tiers.
+VALID_TASK_COLLECTORS = ("github-ticket",)
+# An allow-list rule is a command prefix, which cannot constrain gh's
+# arguments: any gh rule reaches arbitrary hosts and prints the environment.
+# Matches a gh rule (a `g*` wildcard covers gh) and every spelling of an
+# unrestricted Bash: bare, `Bash()` and `Bash(*)`. A guard against the obvious
+# spellings and stale manifests, not proof against a wrapper that calls gh.
+GH_RULE = re.compile(
+    r"Bash(?:\(\s*(?:\)|\*|g\*|(?:\S*/)?gh(?=[\s:)*]))|(?![(\w]))")
+# owner/name on github.com, the same shape lib/gh_triage.py accepts: no host,
+# URL or leading "-".
+UPSTREAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
 # Atelier's immutable tag for this repo's overlay image, or the shared base
 # image when the repo has no overlay. Anything else -- `latest`, a registry
 # prefix, another project's overlay -- is not a pin.
@@ -227,6 +241,7 @@ def checked_tiers(data: dict) -> dict:
             raise ManifestError(f"tiers.{name}.tools: must be a comma-separated string")
         checked_tier_network(name, tier)
         checked_tier_collect(name, tier)
+        checked_no_gh(f"tiers.{name}", tier)
     return tiers
 
 
@@ -239,14 +254,25 @@ def checked_tier_collect(name: str, tier: dict) -> None:
     if "collect" not in tier:
         return
     if tier["collect"] not in VALID_COLLECTORS:
-        raise ManifestError(f"tiers.{name}.collect: must be 'github'")
+        raise ManifestError(f"tiers.{name}.collect: must be 'github' or 'github-project'")
     tools = {tool.strip() for tool in tier["tools"].split(",") if tool.strip()}
-    if (not tools <= COLLECT_TOOLS or tier["writes_code"] or tier.get("runtime") != "host"
+    if (not tools <= COLLECT_TOOLS or tier["writes_code"]
             or tier["permission_mode"] != "dontAsk" or "allowed_tools" in tier):
         raise ManifestError(
             f"tiers.{name}.collect: a collecting tier reads untrusted text - it takes tools "
-            "from Read,Grep,Glob only, permission_mode dontAsk, writes_code false, "
-            "runtime host and no allowed_tools")
+            "from Read,Grep,Glob only, permission_mode dontAsk, writes_code false "
+            "and no allowed_tools")
+    if tier["collect"] == "github" and tier.get("runtime") != "host":
+        raise ManifestError(
+            f"tiers.{name}.collect: an account-wide tier needs runtime host")
+
+
+def checked_no_gh(where: str, source: dict) -> None:
+    if GH_RULE.search(str(source.get("allowed_tools") or "")):
+        raise ManifestError(
+            f"{where}.allowed_tools: gh and unrestricted Bash rules are not allowed - the "
+            "runner collects GitHub data itself (see tier2-scout and the reproduce task "
+            "in repos.yaml)")
 
 
 def checked_tier_network(name: str, tier: dict) -> None:
@@ -302,6 +328,13 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
             raise ManifestError(
                 f"tasks.{name}.allowed_tools: tier {task['tier']} collects its input; "
                 "its tools cannot be widened")
+        checked_no_gh(f"tasks.{name}", task)
+        if "collect" in task:
+            if task["collect"] not in VALID_TASK_COLLECTORS:
+                raise ManifestError(f"tasks.{name}.collect: must be 'github-ticket'")
+            if not (task.get("requires_candidate_ticket") or task.get("requires_specced_ticket")):
+                raise ManifestError(
+                    f"tasks.{name}.collect: github-ticket needs a task that takes a ticket")
     return tasks
 
 
@@ -328,6 +361,7 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
         if name in seen:
             raise ManifestError(f"{key}: duplicate entry name {name!r}")
         seen.add(name)
+        checked_no_gh(f"{key}.{name}", project)
         if not project.get("path"):
             raise ManifestError(f"{key}.{name}.path: required")
         if not project.get("spec"):
@@ -388,22 +422,51 @@ def checked_triage_names(sections: dict) -> None:
 
 
 def checked_collect_task(key: str, project: dict, task_name: str, task: dict, tier: dict,
-                         defaults: dict) -> None:
+                         defaults: dict, root: str) -> None:
     """triage: takes collecting tasks and nothing else; they run nowhere else."""
     where = f"{key}.{project['name']}.tasks"
-    collects = bool(tier.get("collect"))
-    if key == "triage" and not collects:
+    collects = tier.get("collect")
+    if key == "triage" and collects != "github":
         raise ManifestError(
             f"{where}: {task_name!r} is not account-wide - its tier {task['tier']!r} "
             "does not declare collect: github (see tier2-triage in repos.yaml)")
-    if key != "triage" and collects:
+    if key != "triage" and collects == "github":
         raise ManifestError(f"{where}: {task_name!r} is account-wide and runs only under triage:")
+    if collects == "github-project" and not UPSTREAM.fullmatch(str(project.get("repo") or "")):
+        raise ManifestError(
+            f"{key}.{project['name']}.repo: required (owner/name) by task {task_name!r} - "
+            "add it or drop the task from this entry")
+    # A ticket stage may have no upstream, but a malformed one would fail every run.
+    if task.get("collect") and project.get("repo") \
+            and not UPSTREAM.fullmatch(str(project["repo"])):
+        raise ManifestError(
+            f"{key}.{project['name']}.repo: must be owner/name for task {task_name!r}")
+    checked_template_inputs(task_name, task, collects, root)
     engine = next((source["engine"] for source in (task, project, defaults)
                    if source.get("engine") is not None), None)
     if collects and engine != "claude":
         raise ManifestError(
             f"{where}: {task_name!r} must run on engine: claude - codex ignores the tier's "
             "tool list (set engine: claude on the task)")
+
+
+def checked_template_inputs(task_name: str, task: dict, collects, root: str) -> None:
+    """A template that reads collected data needs a definition that collects it.
+
+    Without this a half-updated manifest runs and wastes the run on files that
+    do not exist or an empty issue.
+    """
+    with open(os.path.join(root, task["template"]), "r", encoding="utf-8",
+              errors="replace") as handle:
+        body = handle.read()
+    if "{{ISSUE_CONTENT}}" in body and task.get("collect") != "github-ticket":
+        raise ManifestError(
+            f"tasks.{task_name}.collect: its template needs collect: github-ticket "
+            "(copy the task from repos.yaml)")
+    if "meute-github-data" in body and collects != "github-project":
+        raise ManifestError(
+            f"tasks.{task_name}.tier: its template needs a tier with collect: github-project "
+            "(copy tier2-scout from repos.yaml)")
 
 
 def checked_ticket(where: str, ticket: dict) -> None:
@@ -561,6 +624,10 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         return None
 
     def allowlist():
+        # A collecting tier takes none, whatever the project lists for the
+        # stages that build and test.
+        if tier.get("collect"):
+            return ""
         for source in (task, project, tier):
             if source.get("allowed_tools"):
                 return source["allowed_tools"]
@@ -570,6 +637,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
     return {
         # Only on a collecting tier, so every other entry reads as before.
         **({"collect": tier["collect"]} if tier.get("collect") else {}),
+        **({"ticket_collect": task["collect"]} if task.get("collect") else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),
@@ -630,7 +698,8 @@ def build_queue(data: dict, slot: str, root: str) -> list:
                     "(check state/tickets.yaml)")
             for task_name in project.get("tasks") or []:
                 task = tasks[task_name]
-                checked_collect_task(key, project, task_name, task, tiers[task["tier"]], defaults)
+                checked_collect_task(key, project, task_name, task, tiers[task["tier"]], defaults,
+                                     root)
             etiquette = load_etiquette(root, project) if kind == "community" else {}
             # A ticket mid-pipeline goes ahead of the repo's new work: its
             # branch is already one of the counted ones, and finishing it is
@@ -757,7 +826,8 @@ def cmd_list_tasks(args: list) -> int:
             "writes_code": bool(tier["writes_code"]) if tier else None,
             "tools": tier.get("tools") if tier else None,
             "plan_class": plan_task_class(task, tier) if tier else None,
-            "account_wide": bool(tier and tier.get("collect")),
+            "account_wide": bool(tier and tier.get("collect") == "github"),
+            "needs_upstream": bool(tier and tier.get("collect") == "github-project"),
         }))
     return 0
 

@@ -507,6 +507,19 @@ run_entry() {
   # reach would fail every Read the template asks for.
   local agent_path="$WORKTREE"
   (( CONTAINER_MODE )) && agent_path="/work"
+  # A ticket stage's issue, fetched by the runner because the stage has no gh.
+  # A dry run calls nothing outside this machine.
+  local ticket_collect issue_content=""
+  ticket_collect="$(jq -r '.ticket_collect // ""' <<< "$entry")"
+  if [[ -n "$ticket_collect" ]]; then
+    if (( DRY_RUN )); then
+      issue_content="(the runner collects the issue here at run time)"
+    else
+      collect_ticket "$entry"
+      issue_content="$TICKET_CONTENT"
+    fi
+  fi
+
   local dry_prompt="${STATE_DIR}/dry-run-prompt.md" prompt_file
   prompt_file="$dry_prompt"
   if (( ! DRY_RUN )) || [[ -n "$audit_claims" ]]; then prompt_file="$(mktemp)"; fi
@@ -521,6 +534,7 @@ run_entry() {
     "TICKET_ID=$(jq -r '.ticket_id' <<< "$entry")" \
     "TICKET_TITLE=$(jq -r '.ticket_title' <<< "$entry")" \
     "TICKET_NOTES=$(jq -r '.ticket_notes' <<< "$entry")" \
+    "ISSUE_CONTENT=${issue_content}" \
     > "$prompt_file" || die "prompt render failed for ${template}"
   if [[ -n "$audit_claims" ]]; then
     {
@@ -591,7 +605,7 @@ run_entry() {
     git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q -b "$BRANCH" "$WORKTREE" "$BASE_SHA" 9>&- \
       || abort_entry "$entry" "worktree-add-failed"
   fi
-  if [[ -n "$collect" ]]; then collect_input "$entry"; fi
+  if [[ -n "$collect" ]]; then collect_input "$entry" "$collect"; fi
   if [[ -z "$audit_claims" ]]; then
     copy_worktree_files "$entry"
   elif jq -e '.worktree_files | length > 0' <<< "$entry" >/dev/null; then
@@ -911,7 +925,7 @@ write_report() {
     printf 'cost_usd: %s\n' "$COST"
     printf 'turns: %s\n'   "$TURNS"
     if [[ -n "$TRIAGE_COVERAGE" ]]; then
-      printf 'collect: github\ncoverage: %s\n' "$TRIAGE_COVERAGE"
+      printf 'collect: %s\ncoverage: %s\n' "$(jq -r '.collect' <<< "$entry")" "$TRIAGE_COVERAGE"
     fi
     if [[ -n "$audit_claim_ids" ]]; then
       printf 'audit_claim_ids: %s\n' "$audit_claim_ids"
@@ -932,7 +946,7 @@ write_report() {
     # What was actually read, in the runner's words rather than the model's.
     if [[ -n "$TRIAGE_COVERAGE" ]]; then
       printf '\n## Collection (recorded by the runner)\n\n'
-      cat "${WORKTREE}/triage-data/coverage.md"
+      cat "${COLLECT_DIR}/coverage.md"
     fi
   } | python3 "${MEUTE_ROOT}/lib/redact.py" > "$output" || write_rc=$?
   if (( write_rc )); then

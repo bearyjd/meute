@@ -98,6 +98,8 @@ class TriageQueueTest(unittest.TestCase):
         data["tiers"]["tier2-triage"] = {
             "tools": "Read,Grep,Glob,Bash", "permission_mode": "dontAsk", "writes_code": False,
             "allowed_tools": "Bash(gh repo view:*)", "runtime": "host"}
+        self.refused(data, r"tiers\.tier2-triage\.allowed_tools: gh and unrestricted Bash")
+        data["tiers"]["tier2-triage"]["allowed_tools"] = "Bash(git log:*)"
         self.refused(data, "does not declare collect: github")
 
     def test_triage_rejects_undeclared_task(self):

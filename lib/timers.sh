@@ -108,7 +108,15 @@ for key in ('repos', 'community'):
     for project in (d.get(key) or []):
         if isinstance(project, dict):
             scan(project.get('allowed_tools'))
-# A triage: entry names no command in any allowlist: the runner calls gh itself.
+# No allowlist names gh: the runner calls it, for any enrolled task whose own
+# or tier's definition says collect:.
+tasks, tiers = d.get('tasks') or {}, d.get('tiers') or {}
+for key in ('triage', 'repos', 'community'):
+    for project in (d.get(key) or []):
+        for name in (project.get('tasks') or []) if isinstance(project, dict) else []:
+            task = tasks.get(name) or {}
+            if task.get('collect') or (tiers.get(task.get('tier')) or {}).get('collect'):
+                seen.add('gh')
 if d.get('triage'):
     seen.add('gh')
 print('\n'.join(sorted(seen)))
