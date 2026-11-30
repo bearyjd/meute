@@ -881,12 +881,14 @@ copy_worktree_files() {
 # is unreachable to it by construction. The policy that governs a contribution
 # has to travel in the prompt, not as a filename.
 etiquette_content() {
-  local rel; rel="$(jq -r '.etiquette' <<< "$1")"
-  if [[ -z "$rel" || ! -f "${MEUTE_ROOT}/${rel}" ]]; then
+  local rel path; rel="$(jq -r '.etiquette' <<< "$1")"
+  # Absolute, or relative to MEUTE_ROOT: what the validator's os.path.join reads.
+  path="$rel"; [[ "$path" == /* ]] || path="${MEUTE_ROOT}/${path}"
+  if [[ -z "$rel" || ! -f "$path" ]]; then
     printf '(no etiquette file — this project must not receive a contribution)\n'
     return 0
   fi
-  cat "${MEUTE_ROOT}/${rel}"
+  cat -- "$path"
 }
 
 check_audit_claim_results() {

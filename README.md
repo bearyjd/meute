@@ -24,8 +24,9 @@ never have to choose between committing your project list and using the tool.
 MEUTE_MANIFEST  >  repos.local.yaml  >  repos.yaml
 ```
 
-`reports/*/` and the fleet's files under `state/` are gitignored too: reports
-name your repos and carry unfixed findings, so never force-add them (see
+`reports/*/` and everything under `state/` except its tracked `.gitkeep` are
+gitignored too: reports name your repos and carry unfixed findings, and `state/`
+names your repos and holds this machine's switches, so never force-add them (see
 *Output*).
 
 ## Quick start
@@ -263,11 +264,13 @@ now without moving the daily cursor:
 ```
 
 **Its findings.** Dismiss or resolve them; they cannot be promoted (there is no
-checkout to draft a ticket against) and `findings verify` answers `unknown`. A
-finding is identified by its `owner/repo#N` alone, so a dismissed item stays
-dismissed in later reports even if what is said about it changes. The runner
-records `coverage: complete` or `partial` in each report; only a complete run
-supersedes earlier findings it no longer raises.
+checkout to draft a ticket against) and `findings verify` answers `unknown`. The
+line under `meute findings` says so: it offers `resolve` in place of `promote`
+when only triage findings are listed, and adds the exception when both kinds
+are. A finding is identified by its `owner/repo#N` alone, so a dismissed item
+stays dismissed in later reports even if what is said about it changes. The
+runner records `coverage: complete` or `partial` in each report; only a complete
+run supersedes earlier findings it no longer raises.
 
 Reports name your private repos' issues and PRs. `reports/*/` is gitignored;
 never force-add `reports/github/`.
@@ -1062,7 +1065,8 @@ the file itself. That is what lets a read-only tier produce a report at all.
 Each allowlisted project needs `etiquette/<project>.yaml`
 (see [`etiquette/example-project.yaml`](etiquette/example-project.yaml)):
 `ai_policy`, `cla`, `pr_size_preference`, `comment_before_pr`. No etiquette file,
-no contribution.
+no contribution. The entry's `etiquette:` path is relative to the meute checkout,
+or absolute if you keep the file elsewhere; `~` and `$VARS` are not expanded.
 
 Three stages, each refusing work the previous one did not clear:
 
