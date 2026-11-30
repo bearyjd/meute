@@ -1101,7 +1101,7 @@ yaml.safe_dump({
               "tier2-web": {"tools": "Read,Grep,Glob,WebSearch,WebFetch", "permission_mode": "dontAsk",
                             "writes_code": False, "network": "proxied"},
               "tier2-scout": {"tools": "Read,Grep,Glob,Bash", "permission_mode": "dontAsk",
-                              "allowed_tools": "Bash(git log:*)", "writes_code": False, "network": "proxied"}},
+                              "allowed_tools": "Bash(git status:*)", "writes_code": False, "network": "proxied"}},
     "tasks": {
         "audit-security": {"tier": "tier2", "template": "tasks/audit-security.md", "slots": ["daily"]},
         "architecture-review": {"tier": "tier2", "template": "tasks/architecture-review.md", "slots": ["weekly"]},
@@ -1320,7 +1320,7 @@ yaml.safe_dump({
               "tier2-web": {"tools": "Read,Grep,Glob,WebSearch,WebFetch", "permission_mode": "dontAsk",
                             "writes_code": False, "network": "proxied"},
               "tier2-scout": {"tools": "Read,Grep,Glob,Bash", "permission_mode": "dontAsk",
-                              "allowed_tools": "Bash(git log:*)", "writes_code": False, "network": "proxied"}},
+                              "allowed_tools": "Bash(git status:*)", "writes_code": False, "network": "proxied"}},
     "tasks": {
         "audit-security": {"tier": "tier2", "template": "tasks/audit-security.md", "slots": ["daily"]},
         "architecture-review": {"tier": "tier2", "template": "tasks/architecture-review.md", "slots": ["weekly"]},
@@ -3788,7 +3788,7 @@ yaml.safe_dump({
         "tier3": {"tools": "Read,Edit,Bash", "permission_mode": "acceptEdits",
                   "writes_code": True, "network": "proxied"},
         "tier3-review": {"tools": "Read,Grep,Glob,Bash", "permission_mode": "dontAsk",
-                         "allowed_tools": "Bash(git diff:*) Bash(git log:*) Bash(git show:*)",
+                         "allowed_tools": "Bash(ls:*) Bash(cat:*)",
                          "writes_code": False, "network": "proxied"},
     },
     "tasks": {
@@ -4078,7 +4078,7 @@ test_p4_rule7_stage_entries() {
   is "rule 7: review permission mode too"           "$(jq -r '.permission_mode' <<< "$stage")" "dontAsk"
   is "rule 7: a review never writes code"           "$(jq -r '.writes_code' <<< "$stage")"     "false"
   is "rule 7: review network is the tier's"         "$(jq -r '.network' <<< "$stage")"         "proxied"
-  is "rule 7: review allowlist is the tier's alone" "$(jq -r '.allowed_tools' <<< "$stage")"   "Bash(git diff:*) Bash(git log:*) Bash(git show:*)"
+  is "rule 7: review allowlist is the tier's alone" "$(jq -r '.allowed_tools' <<< "$stage")"   "Bash(ls:*) Bash(cat:*)"
   hasnt "rule 7: the build allowlist does not leak into the review" "$(jq -r '.allowed_tools' <<< "$stage")" "gradlew"
   is "rule 7: the stage entry leads its repo" "$(jq -r '.key' <<< "$q" | head -1)" "netlens/draft-ticket/NL-14/review"
   is "rule 7: the other ticket still builds" "$(jq -r 'select(.ticket_id=="NL-15") | .stage_entry' <<< "$q")" "false"

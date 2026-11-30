@@ -523,11 +523,17 @@ run_entry() {
   local dry_prompt="${STATE_DIR}/dry-run-prompt.md" prompt_file
   prompt_file="$dry_prompt"
   if (( ! DRY_RUN )) || [[ -n "$audit_claims" ]]; then prompt_file="$(mktemp)"; fi
+  # Said here, once, for every template that quotes the list: no rule names
+  # these, and a model told "those prefixes exactly" would not try them.
+  local allowed_note="${ALLOWED_TOOLS:-<none: no shell command is pre-approved>}"
+  if [[ ",${TOOLS}," == *,Bash,* ]]; then
+    allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
+  fi
   python3 "$MANIFEST_PY" render "$template" \
     "REPO_NAME=${repo}" "REPO_SPEC=${spec}" "REPO_PATH=${agent_path}" \
     "TASK=${task}" "TIER=${tier}" "DATE=${DATE}" "BRANCH=${BRANCH}" \
     "FILE_BUDGET=${file_budget}" "LENS=${lens}" "REPORT_PATH=${report_rel}" \
-    "ALLOWED_COMMANDS=${ALLOWED_TOOLS:-<none: no shell command is pre-approved>}" \
+    "ALLOWED_COMMANDS=${allowed_note}" \
     "DEFAULT_BRANCH=${base_ref}" "BASE_SHA=${BASE_SHA}" "UPSTREAM=$(jq -r '.upstream' <<< "$entry")" \
     "ETIQUETTE=$(jq -r '.etiquette' <<< "$entry")" \
     "ETIQUETTE_CONTENT=$(etiquette_content "$entry")" \

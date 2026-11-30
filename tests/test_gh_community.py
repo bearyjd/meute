@@ -318,7 +318,7 @@ class ManifestTest(unittest.TestCase):
     def test_other_rules_are_not_mistaken_for_gh(self):
         data = stock()
         data["tasks"]["reproduce"]["allowed_tools"] = (
-            "Bash(ghc:*) Bash(ghq list:*) Bash(git log:*) Bash(./gh-pages.sh:*) BashOutput "
+            "Bash(ghc:*) Bash(ghq list:*) Bash(git status:*) Bash(./gh-pages.sh:*) BashOutput "
             "Bash(go test:*) Bash(gofmt:*) Bash(grype:*)")
         self.assertIn("reproduce", self.queue(data))
 

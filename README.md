@@ -738,6 +738,15 @@ a blast-radius reducer, not a sandbox: `pytest` runs test code the agent wrote
 seconds ago, and on the host that code can do what you can. Only
 `runtime: container` confines it.
 
+No list names `git diff`, `git log` or `git show`. A rule for them also approves
+`--output=<path>`, which writes anywhere, even from a tier that may not edit.
+Claude runs their read-only forms without a rule and refuses that option
+(observed with Claude Code 2.1.332; not checked on the container image's
+version). The validator refuses every git rule except `git status`, `git
+ls-files` and `git rev-parse`, so delete the others from a private manifest made
+earlier. It reads plain spellings only, and other commands on a list (test
+runners, linters, scanners) may have output options of their own.
+
 ## Output
 
 - `reports/<repo>/<task>-<date>.md` — the report, with a metadata header
