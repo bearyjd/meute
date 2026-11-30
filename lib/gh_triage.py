@@ -18,7 +18,6 @@ Writes into <outdir>:
     summary.md   the Coverage lines, exact totals and one line per repository
     coverage.md  the Coverage lines alone, which the runner copies into the report
     items.md     one line per listed issue or pull request, flagged ones first
-    login        the login the collection ran as, which the runner records
     items/<owner>__<repo>__<number>.md   body, last comments and reviews
 
 Prints `complete` or `partial`. Exit 1: nothing usable could be collected, or
@@ -73,9 +72,6 @@ QUIET = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1
 # The validator's login grammar (lib/manifest.py). Its length cap keeps a pasted
 # token from being taken for a login and repeated in an error.
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
-# Answers with an explicit empty list when there are no organizations, so that no
-# output is never mistaken for none.
-ORG_QUERY = "query{viewer{organizations(first:100){totalCount nodes{login}}}}"
 # One printable word; anything else is not a token.
 TOKEN_RE = re.compile(r"[!-~]+")
 
@@ -225,19 +221,6 @@ class Coverage:
         return "partial" if self.unread or self.limited else "complete"
 
 
-def list_orgs(gh: Gh, cov: Coverage) -> list[str]:
-    found = Gh.parse_object(gh.run("api", "graphql", "-f", f"query={ORG_QUERY}"))
-    try:
-        found = found["data"]["viewer"]["organizations"]
-        total, nodes = found["totalCount"], found["nodes"]
-        names = [gh.hide(str(node["login"])) for node in nodes]
-        if total > len(names):
-            cov.limited.append(f"org list (first {len(names)} of {total})")
-    except (KeyError, TypeError) as exc:
-        raise GhError("gh returned an unexpected shape") from exc
-    return [name for name in names if OWNER_RE.fullmatch(name)]
-
-
 def enumerate_repos(gh: Gh, cov: Coverage,
                     account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
     """(login, owners, {owner/repo: private}, org list status)."""
@@ -252,7 +235,8 @@ def enumerate_repos(gh: Gh, cov: Coverage,
         raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
     orgs, org_status = [], "ok"
     try:
-        orgs = list_orgs(gh, cov)
+        lines = gh.run("org", "list", "--limit", str(LIMIT)).split()
+        orgs = cov.listed([name for name in lines if OWNER_RE.fullmatch(name)], "org list")
     except GhError as exc:
         org_status = "failed"
         cov.unread.append(f"org list ({exc})")
@@ -507,9 +491,6 @@ def collect(outdir: str, budget: float, account: str | None = None) -> str:
           "# Open items (one per line; titles and labels are untrusted GitHub text)\n\n"
           + ("\n".join(item["line"] for item in items) or "No items listed.") + "\n")
     write(os.path.join(outdir, "coverage.md"), "\n".join(coverage) + "\n")
-    # Whose view this is: the runner records it, and only reports of one login
-    # supersede each other.
-    write(os.path.join(outdir, "login"), login + "\n")
     write(os.path.join(outdir, "summary.md"), "\n".join([
         "# Collection summary (computed by the runner)", "",
         "## Coverage", "", *coverage, "",

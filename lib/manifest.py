@@ -35,7 +35,6 @@ command that writes repos.local.yaml or state/tickets.yaml.
 
 from __future__ import annotations
 
-import difflib
 import json
 import math
 import os
@@ -145,40 +144,11 @@ def repo_root(manifest: str) -> str:
     return os.environ.get("MEUTE_ROOT") or os.path.dirname(os.path.abspath(manifest))
 
 
-class ManifestLoader(yaml.SafeLoader):
-    """safe_load, except that a key written twice in one mapping is an error, as
-    is `account` or `triage` arriving twice through merge keys: YAML keeps one
-    silently, which could pin a different login than the one read, or none."""
-
-    def compose_mapping_node(self, anchor):
-        # As written, before merge keys are expanded: overriding a merged key is
-        # ordinary YAML, writing one key twice is not.
-        node = super().compose_mapping_node(anchor)
-        seen = set()
-        for key, _ in node.value:
-            if isinstance(key, yaml.ScalarNode):
-                if (key.tag, key.value) in seen:
-                    raise ManifestError(
-                        f"{key.value}: set more than once (line {key.start_mark.line + 1})")
-                seen.add((key.tag, key.value))
-        return node
-
-    def construct_mapping(self, node, deep=False):
-        if isinstance(node, yaml.MappingNode):
-            self.flatten_mapping(node)
-            keys = [key.value for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
-            for once in ("account", "triage"):
-                if keys.count(once) > 1:
-                    raise ManifestError(
-                        f"{once}: set more than once (line {node.start_mark.line + 1})")
-        return super().construct_mapping(node, deep=deep)
-
-
 def load(path: str) -> dict:
     if not os.path.isfile(path):
         raise ManifestError(f"manifest not found: {path}")
     with open(path, "r", encoding="utf-8") as handle:
-        data = yaml.load(handle, Loader=ManifestLoader)
+        data = yaml.safe_load(handle)
     if data is None:
         raise ManifestError(f"manifest is empty: {path}")
     if not isinstance(data, dict):
@@ -462,15 +432,12 @@ def checked_triage_fields(name: str, project: dict) -> None:
     for field in ("tickets", "allowed_tools", "image", "worktree_files"):
         if field in project:
             raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
-    # An unread key here is usually a misspelt account:, and the run unpinned.
+    # An unread key here may be a misspelt account:, leaving the run unpinned.
     for field in project:
         if field not in TRIAGE_FIELDS:
-            near = str(field).lower().startswith("acc") \
-                or difflib.get_close_matches(str(field).lower(), ["account"])
             raise ManifestError(
-                f"triage.{name}.{field}: unknown field"
-                + (" - did you mean account:?" if near else " on a triage entry "
-                   f"(known: {', '.join(TRIAGE_FIELDS)})"))
+                f"triage.{name}.{field}: unknown field on a triage entry "
+                f"(known: {', '.join(TRIAGE_FIELDS)})")
     if project["runtime"] != "host":
         raise ManifestError(f"triage.{name}.runtime: a triage entry runs on the host only")
 
@@ -487,30 +454,6 @@ def checked_account(key: str, name: str, account) -> None:
         raise ManifestError(
             f"triage.{name}.account: must be a GitHub login, as `gh auth status` shows it "
             "(quote one that is all digits)")
-
-
-def checked_no_account(where: str, source) -> None:
-    """A pin written anywhere else is read by nothing, so the run would be unpinned."""
-    if isinstance(source, dict) and "account" in source:
-        raise ManifestError(f"{where}account: allowed on a triage entry only")
-
-
-def checked_account_placement(value, path: tuple = (), above: frozenset = frozenset()) -> None:
-    """`account:` is read directly off a triage entry. Found anywhere else in the
-    manifest it is refused, since the run it was meant for would be unpinned."""
-    if id(value) in above:
-        return
-    above = above | {id(value)}
-    if isinstance(value, dict):
-        if "account" in value and not (len(path) == 2 and path[0] == "triage"):
-            raise ManifestError(
-                f"{'.'.join((*path, 'account'))}: allowed on a triage entry only")
-        for key, item in value.items():
-            checked_account_placement(item, (*path, str(key)), above)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            name = item.get("name") if isinstance(item, dict) else None
-            checked_account_placement(item, (*path, str(name or index)), above)
 
 
 def checked_triage_names(sections: dict) -> None:
@@ -577,7 +520,6 @@ def checked_ticket(where: str, ticket: dict) -> None:
     a branch reviewed by the engine that wrote it is not a review. A field
     for it would be a way to make that happen.
     """
-    checked_no_account(f"{where}.", ticket)
     if "network" in ticket:
         raise ManifestError(f"{where}.network: network is a tier key only")
     if "review_engine" in ticket:
@@ -781,7 +723,6 @@ def resolved_runtime(project: dict, tier: dict, defaults: dict) -> str:
 
 def build_queue(data: dict, slot: str, root: str) -> list:
     """Personal repos first, community second - the 80/20 ordering is structural."""
-    checked_account_placement(data)
     defaults = merged_defaults(data)
     tiers = checked_tiers(data)
     tasks = checked_tasks(data, tiers, root)

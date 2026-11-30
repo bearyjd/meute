@@ -106,7 +106,6 @@ BUDGET_LEFT="-"
 SCRUBBED=""
 AUTH_MODE=""
 TRIAGE_COVERAGE=""
-TRIAGE_LOGIN=""
 ENGINE_OVERRIDE=""
 RUNTIME_OVERRIDE=""
 FORCE_REPO=""
@@ -941,7 +940,6 @@ write_report() {
     printf 'turns: %s\n'   "$TURNS"
     if [[ -n "$TRIAGE_COVERAGE" ]]; then
       printf 'collect: %s\ncoverage: %s\n' "$(jq -r '.collect' <<< "$entry")" "$TRIAGE_COVERAGE"
-      [[ -z "$TRIAGE_LOGIN" ]] || printf 'account: %s\n' "$TRIAGE_LOGIN"
     fi
     if [[ -n "$audit_claim_ids" ]]; then
       printf 'audit_claim_ids: %s\n' "$audit_claim_ids"

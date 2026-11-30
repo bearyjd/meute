@@ -207,78 +207,12 @@ class PinnedAccountFieldTest(unittest.TestCase):
         self.assertIn("community.oss.account: allowed on a triage entry only",
                       self.refusal(data))
 
-    def test_a_pin_anywhere_else_is_refused(self):
-        places = {
-            "account": lambda d: d,
-            "defaults.account": lambda d: d.setdefault("defaults", {}),
-            "tiers.tier2-triage.account": lambda d: d["tiers"]["tier2-triage"],
-            "tasks.gh-triage.account": lambda d: d["tasks"]["gh-triage"],
-        }
-        for where, place in places.items():
-            with self.subTest(where):
-                data = enabled()
-                place(data)["account"] = "me"
-                self.assertIn(f"{where}: allowed on a triage entry only", self.refusal(data))
-        data = enabled()
-        data["repos"] = [{**repo(), "tickets": [{"id": 1, "account": "me"}]}]
-        self.assertIn("account: allowed on a triage entry only", self.refusal(data))
-
-    def test_a_pin_hidden_deeper_is_refused(self):
-        for where, change in (
-                ("policy.account", lambda d: d["policy"].update(account="me")),
-                ("x-note.account", lambda d: d.update({"x-note": {"account": "me"}}))):
-            with self.subTest(where):
-                data = enabled()
-                change(data)
-                self.assertIn(f"{where}: allowed on a triage entry only", self.refusal(data))
-
-    def test_any_key_written_twice_is_refused_and_a_merge_override_is_not(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "repos.yaml"
-            for text in ("version: 1\ndefaults: {account: work}\ndefaults: {model: x}\n",
-                         "version: 1\npolicy:\n  a: 1\n  a: 2\n"):
-                path.write_text(text)
-                with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
-                    manifest.load(str(path))
-            path.write_text("version: 1\nx: &a {model: one, engine: claude}\n"
-                            "y: &b {<<: *a, model: two}\nz: {<<: *b, model: three}\n")
-            self.assertEqual(manifest.load(str(path))["z"],
-                             {"model": "three", "engine": "claude"})
-
-    def test_an_unknown_triage_key_is_refused(self):
-        self.assertIn("triage.github.acount: unknown field - did you mean account:?",
-                      self.refusal(enabled(acount="me")))
-        self.assertIn("triage.github.push: unknown field on a triage entry",
-                      self.refusal(enabled(push=True)))
-
-    def test_yaml_cannot_silently_replace_or_drop_a_pin(self):
-        texts = (
-            "version: 1\ntriage:\n  - name: github\n    account: me\ntriage: []\n",
-            "version: 1\nx: &a {account: one}\ntriage:\n  - name: github\n"
-            "    <<: *a\n    account: two\n",
-            "version: 1\nx: &a {account: one}\ny: &b {account: two}\ntriage:\n"
-            "  - name: github\n    <<: [*a, *b]\n",
-        )
-        for text in texts:
-            with self.subTest(text=text), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "repos.yaml"
-                path.write_text(text)
-                with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
-                    manifest.load(str(path))
-
     def test_a_misspelt_pin_and_worktree_files_are_refused(self):
-        for field in ("accounts", "Account", "account_name"):
-            self.assertIn("did you mean account:?", self.refusal(enabled(**{field: "me"})))
+        for field in ("acount", "accounts", "Account", "push"):
+            self.assertIn(f"triage.github.{field}: unknown field on a triage entry",
+                          self.refusal(enabled(**{field: "me"})))
         self.assertIn("triage.github.worktree_files: not allowed",
                       self.refusal(enabled(worktree_files=[".gh/hosts.yml"])))
-
-    def test_a_pin_written_twice_is_refused(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "repos.yaml"
-            path.write_text("version: 1\ntriage:\n  - name: github\n"
-                            "    account: me\n    account: someone-else\n")
-            with self.assertRaisesRegex(manifest.ManifestError, "set more than once"):
-                manifest.load(str(path))
 
     def test_the_commented_example_pins_an_account_and_validates(self):
         text = (ROOT / "repos.yaml").read_text()

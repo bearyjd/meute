@@ -52,7 +52,7 @@ if argv[:2] == ["api", "user"]:
     # As on GitHub, the token in use decides who is asking.
     token = os.environ.get("GH_TOKEN")
     key = "login of " + token if "login of " + str(token) in world else "login"
-elif argv[:2] == ["api", "graphql"]:
+elif argv[:2] == ["org", "list"]:
     key = "orgs"
 elif argv[:2] == ["repo", "list"]:
     key = "repos " + argv[2]
@@ -66,13 +66,6 @@ value = world.get(key, "" if key.startswith("login") or key == "orgs" else [])
 if isinstance(value, dict) and "error" in value:
     sys.stderr.write(value["error"] + "\n")
     sys.exit(1)
-if key == "orgs" and "orgs raw" in world:
-    value = world["orgs raw"]
-elif key == "orgs" and isinstance(value, str):
-    names = value.split("\n")
-    value = {"data": {"viewer": {"organizations": {
-        "totalCount": len([n for n in names if n]),
-        "nodes": [{"login": n} for n in names if n]}}}}
 print(value if isinstance(value, str) else json.dumps(value))
 '''
 
@@ -221,16 +214,13 @@ class CollectTest(unittest.TestCase):
 
     def test_every_gh_call_is_a_fixed_read(self):
         self.collect()
-        allowed = {("api", "user"), ("api", "graphql"), ("repo", "list"), ("issue", "list"),
+        allowed = {("api", "user"), ("org", "list"), ("repo", "list"), ("issue", "list"),
                    ("pr", "list"), ("search", "issues"), ("search", "prs")}
         calls = self.stubs.calls()
         self.assertEqual({tuple(call[:2]) for call in calls}, allowed)
         for call in calls:
             self.assertFalse({"--web", "-w", "--template", "-t"} & set(call), call)
-            if call[:2] == ["api", "graphql"]:
-                self.assertEqual(call, ["api", "graphql", "-f", f"query={gh_triage.ORG_QUERY}"])
-                self.assertTrue(gh_triage.ORG_QUERY.startswith("query{"))
-            elif call[0] == "api":
+            if call[0] == "api":
                 self.assertEqual(call, ["api", "user", "--jq", ".login"])
             else:
                 self.assertNotIn("--jq", call)
@@ -450,43 +440,6 @@ class DecodedOutputTest(unittest.TestCase):
         self.assertEqual(self.gh("[]\n").rows("issue", "list"), [])
 
 
-class OrgListTest(unittest.TestCase):
-    def setUp(self):
-        self.stubs = Stubs(self)
-        self.out = self.stubs.dir / "data"
-
-    def collect(self):
-        stdout = io.StringIO()
-        with mock.patch.dict(os.environ, self.stubs.env()), contextlib.redirect_stdout(stdout):
-            self.assertEqual(gh_triage.main(["collect", str(self.out)]), 0)
-        return stdout.getvalue().strip(), (self.out / "coverage.md").read_text()
-
-    def answer(self, total, *logins):
-        return json.dumps({"data": {"viewer": {"organizations": {
-            "totalCount": total, "nodes": [{"login": name} for name in logins]}}}})
-
-    def test_an_explicit_empty_answer_is_complete(self):
-        self.stubs.world["orgs raw"] = self.answer(0)
-        verdict, coverage = self.collect()
-        self.assertEqual(verdict, "complete")
-        self.assertIn("(org list: ok)", coverage)
-
-    def test_no_or_unusable_output_is_not_no_organizations(self):
-        for raw in ("", "[]", "{}", '{"data": null}'):
-            with self.subTest(raw=raw):
-                self.setUp()
-                self.stubs.world["orgs raw"] = raw
-                verdict, coverage = self.collect()
-                self.assertEqual(verdict, "partial")
-                self.assertIn("(org list: failed)", coverage)
-
-    def test_more_organizations_than_one_page_is_partial(self):
-        self.stubs.world["orgs raw"] = self.answer(101, "acme")
-        verdict, coverage = self.collect()
-        self.assertEqual(verdict, "partial")
-        self.assertIn("org list (first 1 of 101)", coverage)
-
-
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.stubs = Stubs(self)
@@ -557,7 +510,6 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("- Coverage: complete", self.saw.read_text())
         meta, body = report.read(str(self.only_report()))
         self.assertEqual((meta["collect"], meta["coverage"]), ("github", "complete"))
-        self.assertEqual(meta["account"], "me")
         recorded = report.section(body, "Collection (recorded by the runner)")
         self.assertIn("- Repos enumerated: 2", recorded)
         self.assertEqual(len(report.parse_findings(body)), 1)
@@ -713,13 +665,11 @@ class SupersedeAndFingerprintTest(unittest.TestCase):
         (self.root / "reports" / "github").mkdir(parents=True)
         (self.root / "state").mkdir()
 
-    def write(self, day, findings, coverage="complete", status="ok", account="me"):
+    def write(self, day, findings, coverage="complete", status="ok"):
         front = ["repo: github", "task: gh-triage", f"started: 2026-01-{day:02d}T00:00:00+00:00",
                  f"status: {status}"]
         if coverage:
             front += ["collect: github", f"coverage: {coverage}"]
-        if account:
-            front.append(f"account: {account}")
         body = "## Summary\n\nx\n"
         if findings is not None:
             body += "\n## Findings\n\n" + ("".join(
@@ -747,23 +697,6 @@ class SupersedeAndFingerprintTest(unittest.TestCase):
                 self.old()
                 self.write(2, findings, coverage, status)
                 self.assertEqual(self.rows()["01#1"]["verdict"] == "superseded", hidden)
-
-    def test_only_a_run_of_the_same_account_supersedes(self):
-        for older, newer, hidden in (("me", "me", True), ("Me", "mE", True),
-                                     ("work", "me", False), ("", "me", False),
-                                     ("me", "", False), ("", "", False)):
-            with self.subTest(older=older, newer=newer):
-                self.write(1, [("me/app#1 (issue), url", "me/app#1 — one")], account=older)
-                self.write(2, [], account=newer)
-                self.assertEqual(self.rows()["01#1"]["verdict"] == "superseded", hidden)
-
-    def test_another_account_in_between_does_not_stop_supersession(self):
-        self.write(1, [("me/app#1 (issue), url", "me/app#1 — one")], account="work")
-        self.write(2, [("me/app#2 (issue), url", "me/app#2 — two")], account="me")
-        self.write(3, [], account="work")
-        rows = self.rows()
-        self.assertEqual(rows["01#1"]["verdict"], "superseded")
-        self.assertNotEqual(rows["02#1"]["verdict"], "superseded")
 
     def test_other_tasks_supersede_as_before(self):
         self.assertTrue(inbox._read_everything({"task": "audit-security"}))
