@@ -1954,7 +1954,12 @@ PY
 # could not find told the engine the project had no policy at all.
 test_etiquette_paths() {
   local root="$FIXTURE/etiquette-paths" outside="$FIXTURE/etiquette-outside" form value out prompt
-  mkdir -p "$root"/{etiquette,tasks,state} "$outside" "$root/clone"
+  mkdir -p "$root"/{etiquette,tasks,state,stub} "$outside" "$root/clone"
+  # A dry run still asks the engine whether it is logged in; CI has no claude.
+  printf '#!/bin/sh\necho %s\n' \
+    "'{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}'" \
+    > "$root/stub/claude"
+  chmod +x "$root/stub/claude"
   ln -sfn "$REPO/lib" "$root/lib"; ln -sfn "$REPO/bin" "$root/bin"; ln -sfn "$REPO/contrib" "$root/contrib"
   printf 'POLICY[{{ETIQUETTE}}]\n{{ETIQUETTE_CONTENT}}\n' > "$root/tasks/t.md"
   printf 'ai_policy: required\nmarker: relative-policy\n' > "$root/etiquette/upstream.yaml"
@@ -1989,7 +1994,7 @@ PY
     is "etiquette ${form}: the validator accepts the path" \
        "$(validate "$root/${form}.yaml" "$root")" "ok: $root/${form}.yaml"
     rm -f "$root/state/dry-run-prompt.md"
-    out="$(env MEUTE_MANIFEST="$root/${form}.yaml" MEUTE_QUOTA_STUB=100 \
+    out="$(env PATH="$root/stub:$PATH" MEUTE_MANIFEST="$root/${form}.yaml" MEUTE_QUOTA_STUB=100 \
              "$root/bin/run.sh" daily --dry-run 2>&1)"
     prompt="$(cat "$root/state/dry-run-prompt.md" 2>/dev/null)"
     has   "etiquette ${form}: the runner injects the file the validator accepted" \
