@@ -211,8 +211,14 @@ class PinnedAccountFieldTest(unittest.TestCase):
         for field in ("acount", "accounts", "Account", "push"):
             self.assertIn(f"triage.github.{field}: unknown field on a triage entry",
                           self.refusal(enabled(**{field: "me"})))
-        self.assertIn("triage.github.worktree_files: not allowed",
-                      self.refusal(enabled(worktree_files=[".gh/hosts.yml"])))
+        self.assertIn("triage.github.worktree_files: not allowed on an entry that pins",
+                      self.refusal(enabled(account="me", worktree_files=[".gh/hosts.yml"])))
+
+    def test_worktree_files_stay_allowed_without_a_pin_or_when_empty(self):
+        for entry in ({"worktree_files": []}, {"worktree_files": ["local.properties"]},
+                      {"account": "me", "worktree_files": []}):
+            with self.subTest(entry=entry):
+                self.assertTrue(queue(enabled(**entry)))
 
     def test_the_commented_example_pins_an_account_and_validates(self):
         text = (ROOT / "repos.yaml").read_text()

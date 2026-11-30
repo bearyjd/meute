@@ -252,7 +252,9 @@ runner's environment. With it, the collector reads that account's token with
 calls, in place of those three variables. The token stays in the collector process
 and those calls: meute does not put it in the runner's shell, the engine's
 environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
-`GITHUB_TOKEN` and their enterprise forms from the engine's environment. The `gh`
+`GITHUB_TOKEN` and their enterprise forms from the engine's environment. Only
+those names: a copy of the token you export under another one is still inherited
+by the engine. The `gh`
 calls that carry the token get only `PATH`, locale, time zone and `TMPDIR` from
 your shell, and an empty folder as home and `gh` config: no proxy, certificate
 override, pager or `gh` setting of yours applies to them, so a host that needs one
@@ -268,8 +270,8 @@ login exactly as `gh auth status` shows it, capitals included, because `gh`'s ow
 token lookup is case-sensitive. This needs `gh` 2.40 or later, and `github.com`
 accounts only. `account:` is allowed on a `triage:` entry only; the validator
 refuses it on a `repos:` or `community:` entry, whose `gh` calls are unchanged. A
-`triage:` entry takes known keys only, so a misspelt `acount:` fails, and no
-`worktree_files`.
+`triage:` entry takes known keys only, so a misspelt `acount:` fails, and an
+entry that pins an account takes no `worktree_files`.
 
 Limits of the pin, worth knowing:
 
@@ -279,18 +281,20 @@ Limits of the pin, worth knowing:
 - Do not repin an existing triage entry to another account. A complete run
   supersedes earlier findings under the same entry name whoever collected them,
   so use a new `name:` for another account.
+- The engine's environment is filtered by variable name, as above.
 - A failed organization list that prints nothing reads as no organizations, and
   an item opened while collection runs can be missed; both runs still say
   `complete`.
 
 **What the model can do.** Issue and PR text is written by other people, so the
-model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
-network, no edits. Before the engine starts, the runner makes every GitHub call
-itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when `account:`
-is set, `gh api user` for your login, `org list`, `repo list`, `issue list`,
-`pr list` and `search`, all reads) and
-writes the result into the run's worktree. Collection gets up to half the task's
-timeout. The validator refuses a `tier2-triage` that has any other tool, an
+model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell,
+no network, no edits. Before the engine starts, the runner makes every GitHub
+call itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when
+`account:` is set, `gh api user` for your login, `org list`, `repo list`, `issue
+list`, `pr list` and `search`, all reads) and writes the result into the run's
+worktree. The collector's GitHub calls are budgeted at half the task's timeout;
+the watchdog around it allows 60 seconds more and a 30-second grace before
+killing it. The validator refuses a `tier2-triage` that has any other tool, an
 `allowed_tools` list or an engine other than claude, and a `triage:` entry that
 carries any task not on such a tier, tickets, an image or a container runtime.
 Its `name` must differ from every `repos:` and `community:` name.

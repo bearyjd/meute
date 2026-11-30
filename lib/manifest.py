@@ -422,16 +422,19 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
 
 
 TRIAGE_FIELDS = ("name", "path", "spec", "tasks", "account", "runtime", "default_branch",
-                 "engine", "model", "file_budget", "timeout_seconds")
+                 "engine", "model", "file_budget", "timeout_seconds", "worktree_files")
 
 
 def checked_triage_fields(name: str, project: dict) -> None:
     """What a repos: entry may say and a triage: entry may not."""
-    # worktree_files too: it copies files from the checkout to where the model
-    # reads, and gh's own config could be one of them.
-    for field in ("tickets", "allowed_tools", "image", "worktree_files"):
+    for field in ("tickets", "allowed_tools", "image"):
         if field in project:
             raise ManifestError(f"triage.{name}.{field}: not allowed on a triage entry")
+    # worktree_files copies files from the checkout to where the model reads, and
+    # gh's own config could be one of them: refused where a token is pinned.
+    if "account" in project and project.get("worktree_files"):
+        raise ManifestError(
+            f"triage.{name}.worktree_files: not allowed on an entry that pins account:")
     # An unread key here may be a misspelt account:, leaving the run unpinned.
     for field in project:
         if field not in TRIAGE_FIELDS:
