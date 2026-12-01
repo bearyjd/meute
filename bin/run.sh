@@ -647,16 +647,18 @@ run_entry() {
   # append anything on stdin to it, so it gets an empty one -- never the
   # runner's, which from a terminal would hold the run until its timeout.
   local engine_stdin=/dev/null
+  # container_run's, which reads it by name: set for claude only.
+  local CONTAINER_PROMPT_FILE=""
   if (( CONTAINER_MODE )); then
     # The paths the engine is told about are the container's, and podman
     # enforces the timeout, so neither cd nor `timeout` belongs here.
     case "$engine" in
-      claude) engine_argv_claude; engine_stdin="$prompt_file" ;;
+      claude) engine_argv_claude; CONTAINER_PROMPT_FILE="$prompt_file" ;;
       codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container ;;
       *) die "unknown engine: $engine" ;;
     esac
     container_run "$entry" build "$engine" "$WORKTREE" "$OUT_DIR" -- \
-      "${ENGINE_ARGV[@]}" 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
+      "${ENGINE_ARGV[@]}" 9>&- > "$out" 2> "$err" || rc=$?
   else
     case "$engine" in
       claude) engine_argv_claude; engine_stdin="$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;

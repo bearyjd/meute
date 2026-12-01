@@ -4598,8 +4598,15 @@ STUB
     MEUTE_PODMAN="$root/stub/podman" container_ready "$entry" >/dev/null 2>&1
     ENGINE_ARGV_ENGINE=claude
     container_argv "$entry" build claude "$root/work" "$root/out" -- git status
+    printf '%s\n' "${CONTAINER_ARGV[@]}" > "$root/argv-noprompt"
+    CONTAINER_PROMPT_FILE="$root/prompt"
+    container_argv "$entry" build claude "$root/work" "$root/out" -- git status
     printf '%s\n' "${CONTAINER_ARGV[@]}" ) > "$root/argv-none"
   argv="$(tr '\n' ' ' < "$root/argv-none")"
+  is  "argv: no stdin attached without a prompt file" \
+      "$(grep -cx -- '-i' "$root/argv-noprompt")" "0"
+  is  "argv: detach keys are off when it is" \
+      "$(grep -cx -- '--detach-keys=' "$root/argv-none")" "1"
 
   has "argv: it is a podman run"              "$argv" "run "
   is  "argv: stdin is attached, for the prompt" "$(grep -cx -- '-i' "$root/argv-none")" "1"
@@ -5455,6 +5462,18 @@ STUB
       "$(grep -c 'PROMPT-' "$croot/stub/args" 2>/dev/null)" "0"
   is  "prompt stdin (container): no other podman call reads stdin" \
       "$(wc -c < "$croot/stub/query-stdin" 2>/dev/null)" "0"
+
+  # A caller with no prompt file hands the container nothing, whatever its own
+  # stdin holds: even a stub that reads without -i sees none of it.
+  : > "$croot/stub/leak"
+  ( source "$REPO/lib/container.sh"
+    printf '#!/bin/sh\ncat > "%s"\n' "$croot/stub/leak" > "$croot/stub/reader"
+    chmod +x "$croot/stub/reader"
+    container_argv() { CONTAINER_ARGV=( run image ); }
+    MEUTE_PODMAN="$croot/stub/reader" container_run '{"timeout_seconds":5}' build claude "" "" -- x \
+      <<< 'CALLER-STDIN' ) >/dev/null 2>&1
+  is  "prompt stdin (container): the caller's stdin never reaches podman run" \
+      "$(wc -c < "$croot/stub/leak")" "0"
 
   # codex takes the prompt as an argument and appends anything on stdin to it,
   # so it is given nothing there -- least of all the runner's own stdin.
