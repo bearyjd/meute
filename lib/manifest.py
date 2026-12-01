@@ -130,6 +130,7 @@ SCAN_DEFAULTS = {
     "account": None,
     "include": ["*/*"],
     "exclude": [],
+    "own_logins": [],
     "calendar": "hourly",
     "notify": None,
 }
@@ -260,6 +261,12 @@ def checked_scan(data: dict) -> dict:
     if not scan["include"]:
         raise ManifestError(
             'scan.include: an empty list would scan nothing (leave it out for ["*/*"])')
+    own = scan["own_logins"]
+    if not isinstance(own, list) or not all(
+            isinstance(login, str) and LOGIN.fullmatch(login) for login in own):
+        raise ManifestError(
+            "scan.own_logins: must be a list of GitHub logins, your other accounts "
+            "(quote one that is all digits)")
     calendar = scan["calendar"]
     # Shape only; install-timers runs `systemd-analyze calendar` on it.
     if not isinstance(calendar, str) or not calendar.strip() or "\n" in calendar:

@@ -170,6 +170,8 @@ health_check_scan() {
   local config calendar="hourly" now limit summary last stale short since subject="repositories have"
   if config="$(scan_config 2>/dev/null)"; then
     calendar="$(jq -r '.calendar' <<< "$config")"
+    ! command -v systemd-analyze >/dev/null 2>&1 || calendar_valid "$calendar" \
+      || printf 'scan.calendar is not a valid OnCalendar spec, so install-timers refuses it (see: meute doctor)\n'
   else
     printf 'the scan: section of the manifest is invalid, so the repository scan cannot run (see: meute scan)\n'
   fi

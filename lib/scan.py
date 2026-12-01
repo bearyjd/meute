@@ -9,9 +9,9 @@ strict pattern and gh's own cursors; third-party text reaches neither a command
 line nor, unfiltered, the state or the terminal.
 
 What is new since last time is kept in state/scan.json. An item is called closed
-only when its repository was read completely, and an item number is never
-forgotten, so a read that failed, was rate limited or stopped short cannot lose
-an item or announce it twice.
+only when its repository was read completely and a lookup by its number says it
+is gone, and an item number is never forgotten, so a read that failed, was rate
+limited or stopped short cannot lose an item or mark it new twice.
 
 Usage:
     scan.py run --state-dir DIR --config JSON --out DIR [--new] [--json] [--notify]
@@ -32,6 +32,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -56,6 +57,8 @@ ISSUE_CAP, PR_CAP = 2000, 1000      # open items read per repository
 # two repositories at 100 pull requests each answered 504.
 WEIGHT_LIMIT, UNIT_LIMIT, PR_WEIGHT = 200, 20, 4
 RESERVE = 1000                      # GraphQL points left for everything else
+# Items no longer returned, looked up by number before they are called closed.
+CONFIRM_CAP, CONFIRM_BATCH = 200, 50   # per scan; per query
 FAILURES_IN_A_ROW, FAILURES_IN_ALL = 3, 30
 
 CUTOFF_MARGIN = 300                 # absorbs ordering jitter at a cutoff
@@ -75,6 +78,8 @@ GAVE_UP = "something went wrong while executing your query"
 TOO_LARGE = "RESOURCE_LIMITS_EXCEEDED"
 HTTP_RE = re.compile(r"\bHTTP (\d{3})\b")
 
+STATE_NODE = ("{... on Issue{state repository{databaseId}} "
+              "... on PullRequest{state repository{databaseId}}}")
 ISSUE_NODE = "number title createdAt updatedAt author{__typename login}"
 PR_NODE = (ISSUE_NODE + " isDraft reviewDecision "
            "reviewRequests(first:10){nodes{requestedReviewer{__typename ... on User{login}}}} "
@@ -246,6 +251,17 @@ def parse_response(raw: str) -> tuple[int, dict, str]:
     return int(status.group(1)), headers, body
 
 
+def throttled(status: int, headers: dict) -> bool:
+    """Whether GitHub refused for rate, whatever its message says."""
+    return status == 429 or (status == 403 and (
+        "retry-after" in headers or headers.get("x-ratelimit-remaining") == "0"))
+
+
+def http_said(diagnostics: str) -> int:
+    found = HTTP_RE.search(diagnostics)
+    return int(found.group(1)) if found else 0
+
+
 def alias_of(error: dict) -> str:
     path = error.get("path")
     return path[0] if isinstance(path, list) and path and isinstance(path[0], str) else ""
@@ -347,7 +363,8 @@ class Api:
         said = mapping(body).get("message")
         said = said if isinstance(said, str) else ""
         diagnostics = err if code else ""
-        if RATE_TEXT.search(said) or RATE_TEXT.search(diagnostics):
+        if (RATE_TEXT.search(said) or RATE_TEXT.search(diagnostics)
+                or throttled(status or http_said(diagnostics), headers)):
             self.stop(self.rate_limit())
         elif status == 401 or "(HTTP 401)" in diagnostics:
             self.stop("authentication failed (HTTP 401)")
@@ -356,14 +373,16 @@ class Api:
 
     def graphql(self, query: str, variables: dict) -> Reply:
         # -f only: -F would read a value beginning "@" from a file.
-        args = ["graphql", "--hostname", "github.com", "-f", f"query={query}"]
+        # -i for the status and headers that say a call was throttled.
+        args = ["graphql", "-i", "--hostname", "github.com", "-f", f"query={query}"]
         for name, value in variables.items():
             args += ["-f", f"{name}={value}"]
         try:
             code, out, err = self.call(*args)
         except GhError as exc:
             return Reply(failed=str(exc), split=str(exc) == "timed out")
-        body = mapping(self.gh.scrub(decoded(out)))
+        status, headers, raw = parse_response(out)
+        body = mapping(self.gh.scrub(decoded(raw if status else out)))
         listed = body.get("errors")
         errors = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
         reply = Reply(mapping(body.get("data")), errors)
@@ -379,10 +398,10 @@ class Api:
             self.reset = one_line(limit.get("resetAt"), 30)
             if is_count(limit.get("remaining")):
                 reply.remaining = limit["remaining"]
-        status = HTTP_RE.search(diagnostics)
-        status = int(status.group(1)) if status else 0
+        status = status if status >= 400 else http_said(diagnostics) or status
         if (any(e.get("type") in RATE_TYPES for e in errors)
-                or any(RATE_TEXT.search(text) for text in [*said, diagnostics])):
+                or any(RATE_TEXT.search(text) for text in [*said, diagnostics])
+                or throttled(status, headers)):
             self.stop(self.rate_limit())
         elif status == 401:
             self.stop("authentication failed (HTTP 401)")
@@ -536,10 +555,19 @@ class Target:
         self.counted = False
         self.problem = ""
         self.units: list = []
+        self.gone: set = set()      # known numbers a lookup says are no longer open
+        self.unconfirmed = 0        # known numbers not returned and not looked up
+        self.stopped = ""           # why they could not all be
 
     @property
     def complete(self) -> bool:
+        """Every page was read."""
         return self.counted and all(unit.done and not unit.problem for unit in self.units)
+
+    @property
+    def settled(self) -> bool:
+        """Complete, and every known item that was not returned is accounted for."""
+        return self.complete and not self.unconfirmed
 
     @property
     def items(self) -> dict:
@@ -547,7 +575,10 @@ class Target:
 
     @property
     def why(self) -> str:
-        return self.problem or next((u.problem for u in self.units if u.problem), "")
+        unsure = (f"{plural(self.unconfirmed, 'item')} no longer listed could not be confirmed "
+                  f"closed{': ' if self.stopped else ''}{self.stopped}"
+                  if self.unconfirmed else "")
+        return self.problem or next((u.problem for u in self.units if u.problem), "") or unsure
 
 
 class Unit:
@@ -853,8 +884,9 @@ def packed(units: list) -> list:
 
 
 def read_repositories(api: Api, targets: list, me: str) -> None:
-    # Least recently tried first, never-tried before all: a repository that
-    # always fails, or exceeds a cap, cannot keep the others from being read.
+    # Least recently tried first, never-tried before all, so one not reached goes
+    # ahead of one that was, however often that one fails. A preference, not a
+    # guarantee: listing and counts come first, and a spent budget ends them all.
     ordered = sorted(targets, key=lambda t: (t.tried is not None, t.tried or "",
                                              t.name.casefold()))
     ask(api, [ordered[i:i + COUNTS_BATCH] for i in range(0, len(ordered), COUNTS_BATCH)],
@@ -863,7 +895,78 @@ def read_repositories(api: Api, targets: list, me: str) -> None:
         items_query, lambda *answer: accept_page(api, me, *answer), Unit.shrink)
 
 
+def confirm_query(batch: list) -> tuple[str, dict]:
+    """Each repository's missing items, asked for by number."""
+    selections = [" ".join(f"i{int(n)}:issueOrPullRequest(number:{int(n)}){STATE_NODE}"
+                           for n in numbers) for _, numbers in batch]
+    return query_of([target for target, _ in batch], selections, {})
+
+
+def accept_confirmed(reply: Reply, size: int, index: int, target: Target, numbers: list) -> None:
+    """Take the lookups that answered. Anything unclear leaves the item as it was."""
+    alias = f"r{index}"
+    node, identity = repository_in(reply, alias, target)
+    errors = reply.under(alias)
+    if reply.call_problem(size) or identity or any(len(e["path"]) < 2 for e in errors):
+        return
+    for number in numbers:
+        field = f"i{number}"
+        refused = [e.get("type") for e in errors if e["path"][1] == field]
+        found = mapping(node.get(field))
+        home = mapping(found.get("repository")).get("databaseId")
+        if refused:
+            # Deleted, or moved away: GitHub finds nothing under the number.
+            if node.get(field) is not None or set(refused) != {"NOT_FOUND"}:
+                continue
+            target.gone.add(number)
+        elif is_count(home) and (home != int(target.key)
+                                 or found.get("state") in ("CLOSED", "MERGED")):
+            target.gone.add(number)
+        elif not (is_count(home) and found.get("state") == "OPEN"):
+            continue
+        target.unconfirmed -= 1
+
+
+def confirm_closures(api: Api, state: dict, targets: list) -> None:
+    """Items closing and reopening between two pages can leave a total matching
+    while an open item was never returned: ask for each by number first."""
+    wanted = []
+    for target in sorted(targets, key=lambda t: (t.tried is not None, t.tried or "",
+                                                 t.name.casefold())):
+        if not target.complete:
+            continue
+        returned = target.items
+        missing = sorted(int(number) for number, item in
+                         state["repos"][target.key]["items"].items()
+                         if not item["closed_at"] and int(number) not in returned)
+        target.unconfirmed = len(missing)
+        wanted += [(target, number) for number in missing]
+    wanted = wanted[:CONFIRM_CAP]
+    for start in range(0, len(wanted), CONFIRM_BATCH):
+        if api.stopped:
+            break
+        grouped: dict = {}
+        for target, number in wanted[start:start + CONFIRM_BATCH]:
+            grouped.setdefault(target, []).append(number)
+        batch = list(grouped.items())
+        reply = api.graphql(*confirm_query(batch))
+        for index, (target, numbers) in enumerate(batch):
+            accept_confirmed(reply, len(batch), index, target, numbers)
+        api.tally(reply, len(batch))
+    for target in targets:
+        target.stopped = api.stopped
+
+
 # ----------------------------------------------------------------- merging ---
+
+def own_login(config: dict, author: str) -> bool:
+    return author.casefold() in {login.casefold() for login in config["own_logins"]}
+
+
+def who_of(config: dict, item: dict) -> str:
+    """Applied when read and never stored, so a changed list reaches every item."""
+    return "us" if own_login(config, item["author"]) else item["who"]
+
 
 def matches(pattern: str, name: str) -> bool:
     """An owner/name glob, case aside, each half on its own: * never crosses /."""
@@ -894,21 +997,33 @@ def leave_scope(state: dict, key: str, entry: dict, reason: str) -> None:
     state["outbox"] = [row for row in state["outbox"] if row["repo"] != key]
 
 
-def never_listed(state: dict, previous: dict, sources: set) -> str:
-    """Where sources with no time of their own count from. An organisation not
-    heard of before was not there at the last full organisation check; for
-    anything else there is only the baseline."""
-    new_organisations = all(source.startswith("org:") for source in sources)
-    return (new_organisations and previous.get("organisations")) or state["baseline_at"]
+def counted_from(state: dict, previous: dict, source: str) -> str:
+    """The time a source counts from. One with none of its own: an organisation
+    was not heard of at the last full organisation check; else the baseline."""
+    if source in previous:
+        return previous[source]
+    organisation = source.startswith("org:") and previous.get("organisations")
+    return organisation or state["baseline_at"]
+
+
+def unanswered(listing: Listing, previous: dict, name: str, login: str) -> set:
+    """The sources that did not answer to their end and might have shown this
+    repository: your own listing, its owner's organisation and, while the
+    organisation check fails, any owner but you, who may be one."""
+    owner = name.split("/")[0].casefold()
+    organisation = f"org:{owner}"
+    might = {source for source in listing.failed if source.casefold() == organisation}
+    if "organisations" not in listing.ended and owner != login.casefold():
+        might |= {s for s in previous if s.casefold() == organisation} or {organisation}
+    return might | ({"user"} - listing.ended)
 
 
 def cutoff_of(state: dict, previous: dict, sources: set, server: str, first: bool) -> str:
     """Items older than this, found in a repository just come into scope, are
-    backlog: the earliest earlier listing among the sources that returned it."""
+    backlog: the earliest time any of these sources counts from."""
     if first:
         return server
-    times = [previous[source] for source in sources if source in previous]
-    return min(times) if times else never_listed(state, previous, sources)
+    return min(counted_from(state, previous, source) for source in sources)
 
 
 def note_listing(state: dict, listing: Listing, server: str, now: str) -> None:
@@ -918,7 +1033,7 @@ def note_listing(state: dict, listing: Listing, server: str, now: str) -> None:
     # counted from, so what is filed while it fails is still new when it answers.
     for source in listing.failed:
         if source.startswith("org:"):
-            state["sources"].setdefault(source, never_listed(state, previous, {source}))
+            state["sources"].setdefault(source, counted_from(state, previous, source))
     # Results withheld, or no repo scope: an ended source may still have hidden
     # a repository, so no time moves until nothing is known to be hidden.
     if not listing.short:
@@ -963,7 +1078,9 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
             if entry:
                 leave_scope(state, key, entry, reason)
             continue
-        cutoff = cutoff_of(state, previous, listed["sources"], server, first)
+        sources = listed["sources"] | unanswered(listing, previous, listed["name"],
+                                                 state["account"])
+        cutoff = cutoff_of(state, previous, sources, server, first)
         if entry is None:
             entry = state["repos"][key] = new_entry(listed, cutoff)
         elif entry["out_of_scope"] in BY_CHOICE:
@@ -1061,7 +1178,7 @@ def merge(state: dict, target: Target, config: dict, now: str, first: bool) -> s
         became_new.add((target.key, number))
         queued = any((row["repo"], row["number"]) == (target.key, number)
                      for row in state["outbox"])
-        if config["notify"] and fresh["who"] == "other" and not queued:
+        if config["notify"] and who_of(config, fresh) == "other" and not queued:
             state["outbox"].append({"repo": target.key, "number": number, "kind": fresh["kind"],
                                     "author": fresh["author"], "found": now})
     if not target.complete:
@@ -1069,12 +1186,15 @@ def merge(state: dict, target: Target, config: dict, now: str, first: bool) -> s
                      unread_since=entry["unread_since"] or now)
         return became_new
     # Only now may an item that was not returned be called closed.
-    seen = target.items
     for number, item in entry["items"].items():
-        if not item["closed_at"] and int(number) not in seen:
+        if not item["closed_at"] and int(number) in target.gone:
             item["closed_at"] = now
             bump(state, item)
-    entry.update(baselined=True, read_at=now, unread_since=None, problem=None)
+    entry["baselined"] = True
+    if target.unconfirmed:
+        entry.update(problem=target.why, unread_since=entry["unread_since"] or now)
+    else:
+        entry.update(read_at=now, unread_since=None, problem=None)
     return became_new
 
 
@@ -1098,7 +1218,7 @@ def verdict_of(listing: Listing, targets: list) -> str:
         return "failed"
     if targets and not any(target.complete or target.items for target in targets):
         return "failed"
-    if listing.whole and not listing.unusable and all(t.complete for t in targets) \
+    if listing.whole and not listing.unusable and all(t.settled for t in targets) \
             and all(repo["usable"] for repo in listing.repos.values()):
         return "complete"
     return "partial"
@@ -1109,7 +1229,7 @@ def verdict_of(listing: Listing, targets: list) -> str:
 def coverage_of(state: dict | None, listing: Listing, targets: list, config: dict) -> dict:
     repos = state["repos"] if state else {}
     cover = {"listed": len(listing.repos), "in_scope": len(targets),
-             "read_completely": sum(t.complete for t in targets),
+             "read_completely": sum(t.settled for t in targets),
              "private": sum(listing.repos[t.key]["private"] for t in targets),
              "archived": [], "disabled": [], "excluded": [], "not_included": [], "unread": [],
              "listing_incomplete": listing.incomplete, "no_longer_listed": [],
@@ -1130,7 +1250,7 @@ def coverage_of(state: dict | None, listing: Listing, targets: list, config: dic
         elif reason:
             cover[reason.replace("-", "_")].append(listed["name"])
     for target in sorted(targets, key=lambda t: t.name.casefold()):
-        if not target.complete:
+        if not target.settled:
             unread(target.key, target.name, target.why or "not read completely")
     for key, entry in sorted(repos.items(), key=lambda r: r[1]["name"].casefold()):
         if entry["out_of_scope"] == "unlisted":
@@ -1158,7 +1278,7 @@ def rows_of(state: dict | None, config: dict, seen: set, became_new: set, now: i
                 "repo": name, "private": entry["private"], "fork": entry["fork"],
                 "number": number, "kind": kind, "url": url_of(name, kind, number),
                 "title": one_line(item["title"]), "author": one_line(item["author"], 60),
-                "who": item["who"], "created": item["created"], "updated": item["updated"],
+                "who": who_of(config, item), "created": item["created"], "updated": item["updated"],
                 "age_days": max(0, int((now - epoch_of(item["created"])) // 86400)),
                 "draft": item["draft"], "review": item["review"] if pr else None,
                 "review_requested": item["requested"],
@@ -1167,7 +1287,8 @@ def rows_of(state: dict | None, config: dict, seen: set, became_new: set, now: i
                 "closed_at": item["closed_at"],
                 "as_of": None if item["closed_at"] or (key, number) in seen
                 else item["seen_at"]}
-            rows.append({"section": section, "key": key, "rev": item["rev"], "public": public})
+            rows.append({"section": section, "key": key, "rev": item["rev"],
+                         "generation": state["generation"], "public": public})
     order = [section for section, _ in SECTIONS]
     rows.sort(key=lambda r: (order.index(r["section"]), WHO.get(r["public"]["who"], 0),
                              -epoch_of(r["public"]["created"]), r["public"]["repo"].casefold(),
@@ -1283,7 +1404,8 @@ def report(args, account: str, started: int, verdict: str, rows: list, cover: di
                 continue
             # The full view has now listed a new item as closed too.
             gone = row["section"] == "new" and row["public"]["closed_at"] and not args.new
-            acks.append({"repo": row["key"], "number": row["public"]["number"], "rev": row["rev"],
+            acks.append({"generation": row["generation"], "repo": row["key"],
+                         "number": row["public"]["number"], "rev": row["rev"],
                          "marks": marks[row["section"]] + (["closed"] if gone else [])})
     out = Path(args.out)
     (out / "ack.json").write_text(json.dumps(acks), encoding="utf-8")
@@ -1321,6 +1443,7 @@ def run(args) -> int:
                      "last_ok": None, "last_scan": {}, "repos": {}, "outbox": [], "seq": 0}
         targets = update_scope(state, listing, config, server, first, now)
         read_repositories(api, targets, login)
+        confirm_closures(api, state, targets)
         for target in targets:
             became_new |= merge(state, target, config, now, first)
             seen |= {(target.key, number) for number in target.items}
@@ -1332,6 +1455,9 @@ def run(args) -> int:
     verdict = verdict_of(listing, targets)
     cover = coverage_of(state, listing, targets, config)
     if state is not None:
+        # The account was verified above; so are these settings, from here on.
+        state["bound"] = bound_to(config, login)
+        state.setdefault("generation", secrets.token_hex(16))
         state["last_scan"] = {"started": now, "finished": iso(now_epoch()), "verdict": verdict,
                               "problems": failure_lines(cover)}
         if verdict != "failed":
@@ -1361,7 +1487,8 @@ def clear(args) -> int:
         entry = state["repos"].get(ack["repo"])
         number = str(ack["number"])
         item = entry["items"].get(number) if entry else None
-        if item is None or item["rev"] != ack["rev"]:
+        # Revisions restart with a new ledger: a print from another one says nothing.
+        if item is None or ack["generation"] != state.get("generation") or item["rev"] != ack["rev"]:
             continue
         if "new" in ack["marks"]:
             item["new"] = False
@@ -1373,13 +1500,24 @@ def clear(args) -> int:
     return 0
 
 
+def bound_to(config: dict, account: str) -> dict:
+    """The verified account and the delivery settings a queue may be sent under.
+    `alert` is lib/scan.sh's digest of policy.alert_cmd."""
+    return {"account": account.casefold(), "pin": (config["account"] or "").casefold(),
+            "notify": config["notify"], "alert": config.get("alert")}
+
+
 def next_batch(state: dict, config: dict) -> list:
     """The queued items the next message carries, oldest first. pending and
-    delivered both call this under one lock, so they agree. The patterns are
-    applied again: a scan that failed did not get to drop what is now excluded."""
+    delivered both call this under one lock, so they agree. Nothing goes out
+    under settings no scan has verified the account with; the patterns and own
+    logins are applied again, as a failed scan drops nothing."""
+    if state.get("bound") != bound_to(config, state["account"]):
+        return []
     repos = state["repos"]
     queued = [row for row in state["outbox"] if row["repo"] in repos
-              and not by_pattern(config, repos[row["repo"]]["name"])[0]]
+              and not by_pattern(config, repos[row["repo"]]["name"])[0]
+              and not own_login(config, row["author"])]
     queued.sort(key=lambda r: (r["found"], repos[r["repo"]]["name"].casefold(), r["number"]))
     return queued if config["notify"] == "counts" else queued[:DETAIL_BATCH]
 

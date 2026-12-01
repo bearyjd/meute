@@ -167,6 +167,10 @@ print('\n'.join(sorted(seen)))
   printf '%s\n' "${uniq:+${uniq}:}/usr/bin:/bin"
 }
 
+# Whether systemd takes <calendar> for OnCalendar: what install-timers refuses
+# a scan.calendar by, and what health and doctor report it by.
+calendar_valid() { systemd-analyze calendar "$1" >/dev/null 2>&1; }
+
 cmd_install_timers() {
   command -v systemctl >/dev/null || die "systemd is not available on this machine"
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -178,7 +182,7 @@ cmd_install_timers() {
   scan="$(scan_config)" || die "install-timers: fix the manifest's scan: section; no unit was changed"
   if [[ "$(jq -r '.configured' <<< "$scan")" == true ]]; then
     scan_calendar="$(jq -r '.calendar' <<< "$scan")"
-    systemd-analyze calendar "$scan_calendar" >/dev/null 2>&1 \
+    calendar_valid "$scan_calendar" \
       || die "install-timers: scan.calendar ${scan_calendar@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar ${scan_calendar@Q})"
   fi
   local slot

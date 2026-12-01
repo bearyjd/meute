@@ -378,6 +378,8 @@ tasks:
 #   account: your-github-login    # recommended: the same meaning as under triage:
 #   include: ["*/*"]              # owner/name globs (* and ?), case aside
 #   exclude: ["acme/legacy-*", "*/*-mirror"]   # wins over include
+#   own_logins: [your-second-login]   # your other accounts: counted as you,
+#                                 # never alerted. Does not change who scans.
 #   calendar: hourly              # OnCalendar of meute-scan.timer
 #   notify: counts                # new items from other people, through
 #                                 # policy.alert_cmd: counts names no repository,

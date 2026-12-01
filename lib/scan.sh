@@ -51,14 +51,26 @@ scan_cleanup() {
 
 scan_py() { python3 "${MEUTE_ROOT}/lib/scan.py" "$@" --state-dir "$STATE_DIR"; }
 
+# scan_with_alert <config>: the config plus a digest of policy.alert_cmd as it
+# reads now, part of what the queue is bound to. Only the digest: the command
+# may hold a secret, and the config goes on a command line.
+scan_with_alert() {
+  local digest
+  digest="$(health_alert_cmd | sha256sum)" || return 1
+  jq -c --arg alert "${digest%% *}" '. + {alert: $alert}' <<< "$1"
+}
+
 # scan_deliver <config>: send the queued notifications, under the lock. Items
-# leave the queue only after policy.alert_cmd exits 0.
+# leave the queue only after policy.alert_cmd exits 0. The command is the
+# owner's transport and has no use for a GitHub token, so it gets none of gh's.
 scan_deliver() {
-  local text
-  text="$(scan_py pending --config "$1")" || { note "scan: could not read the queued notifications"; return 0; }
+  local config text
+  config="$(scan_with_alert "$1")" || { note "scan: could not read policy.alert_cmd"; return 0; }
+  text="$(scan_py pending --config "$config")" || { note "scan: could not read the queued notifications"; return 0; }
   [[ -n "$text" ]] || return 0
-  if health_alert "$text" scan 8>&-; then
-    scan_py delivered --config "$1" \
+  if ( unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+       health_alert "$text" scan 8>&- ); then
+    scan_py delivered --config "$config" \
       || note "scan: sent, but that could not be recorded; the message may be sent again"
   else
     note "scan: the notification stays queued for the next run"
@@ -89,7 +101,9 @@ cmd_scan() {
   SCAN_WORK="$(mktemp -d "${TMPDIR:-/tmp}/meute-scan.XXXXXX")" || die "scan: cannot create a temp directory"
   trap scan_cleanup EXIT
   scan_lock || { note "scan: another scan still holds the lock; nothing was done"; exit 11; }
-  scan_py run --config "$config" --out "$SCAN_WORK" ${flags[@]+"${flags[@]}"} || rc=$?
+  local bound
+  bound="$(scan_with_alert "$config")" || die "scan: could not read policy.alert_cmd"
+  scan_py run --config "$bound" --out "$SCAN_WORK" ${flags[@]+"${flags[@]}"} || rc=$?
   # Also after a failed scan, so a GitHub outage cannot hold a message back.
   # Not after 3: that state belongs to someone else, or cannot be read.
   (( ! notify || rc == 3 )) || scan_deliver "$config"

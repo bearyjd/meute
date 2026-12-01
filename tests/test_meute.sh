@@ -2811,6 +2811,14 @@ PY
   has "scan health: an unreadable state" "$out" "state/scan.json cannot be read"
   is  "scan health: ...is left alone" "$(cat "$state/scan.json")" "not json"
   hasnt "scan health: no line names a repository (D4)" "$all" "zorblax"
+  _sstate $(( now - 60 ))
+  _scan_section "$root" badcal '{calendar: "zorblax every other tuesday"}'
+  out="$(_shealth badcal)"; rc=$?; all+="$out"
+  is  "scan health: a calendar install-timers refuses is a problem" "$rc" "1"
+  has "scan health: ...and named by its key" "$out" "scan.calendar is not a valid OnCalendar spec"
+  hasnt "scan health: ...without its value" "$out" "tuesday"
+  hasnt "scan health: a valid calendar is not reported" "$(_shealth daily)" "scan.calendar"
+
   _sstate $(( now - 30 * 86400 )) $(( now - 90000 ))
   out="$(_shealth plain STUB_IDLE=meute-scan.timer)"; rc=$?
   is "scan health: without scan: nothing is checked" "$rc:$out" "0:"
@@ -2836,6 +2844,9 @@ PY
   has "scan doctor: ...and an unarmed one" "$(_ssystemd on STUB_IDLE=meute-scan.timer)" "meute-scan.timer is enabled on disk but NOT armed"
   hasnt "scan doctor: no scan timer without scan:" "$(_ssystemd plain)" "meute-scan"
   has "scan doctor: reports an invalid section" "$(_sdoctor bad)" "scan.exclude"
+  out="$(_sdoctor badcal)"
+  has "scan doctor: reports a calendar install-timers refuses" "$out" "scan.calendar 'zorblax every other tuesday' is not a valid OnCalendar spec"
+  hasnt "scan doctor: ...and does not call that section ok" "$out" "scan: configured"
   _scan_section "$root" unsent '{notify: counts}'
   has "scan doctor: warns of a notification nothing can send" "$(_sdoctor unsent)" "scan.notify is set but policy.alert_cmd is empty"
   out="$(_sdoctor plain)"

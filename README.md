@@ -348,8 +348,8 @@ printed.
 
 The JSON has `version`, `account`, `started`, `verdict`, `coverage` and `items`,
 each with `repo`, `private`, `fork`, `number`, `kind` (`issue` or `pr`), `url`,
-`title`, `author`, `who` (`other`, `bot` or `us`: the login that scanned; your
-other accounts count as other people), `created`, `updated`, `age_days`, `draft`,
+`title`, `author`, `who` (`other`, `bot` or `us`: the login that scanned and any
+in `scan.own_logins`), `created`, `updated`, `age_days`, `draft`,
 `review`, `review_requested` (your login by name; team requests are not
 resolved), `checks`, `new`, `found_this_scan`, `changes`, `closed_at` and `as_of`.
 
@@ -364,6 +364,7 @@ scan:
   account: your-github-login   # recommended: see "Which account" under triage
   include: ["*/*"]             # the default; owner/name globs (* and ?), case aside
   exclude: ["acme/legacy-*", "*/*-mirror"]   # default none; wins over include
+  own_logins: [your-second-login]   # your other accounts; default none
   calendar: hourly             # OnCalendar for the timer; the default
   notify: counts               # counts | detail; leave out to send nothing
 policy:
@@ -384,6 +385,14 @@ belongs to one account: a scan authenticating as another login is refused and th
 state is left as it is (move `state/scan.json` aside to start a new baseline; a
 renamed account needs that too).
 
+`own_logins` lists your other GitHub accounts, compared without regard to case.
+Their items count as yours: ordered and reported as `us`, not notified, and held
+back from a notification already queued (sent after all if you remove the login
+first). It is applied whenever the state is read, so a change reaches items already
+stored; an item first found while its author was listed is never queued. It changes
+nothing about which login or token scans, or which account the state belongs to,
+and a review requested of one of them is not "your review requested".
+
 `include` and `exclude` match the owner and the name separately, so `*` never
 crosses the `/`. Archived repositories and those GitHub has disabled are always
 left out. Belonging to an organisation brings in every repository of it that your
@@ -397,10 +406,11 @@ disables and removes the scan units.
 ### New, activity, no longer open
 
 - **New**: an item filed since its repository's cutoff (below) and not yet shown
-  to you. It stays new until `meute scan` or `meute scan --new` prints it **to a
-  terminal**. The timer, `--json`, a pipe, a redirect and a script never mark
-  anything as seen (a plain run says so on stderr). For the strict "since the
-  previous scan" view, read `found_this_scan` in the JSON.
+  to you. It stays new until `meute scan` or `meute scan --new` prints it with
+  **stdout on a terminal**. That is the whole test: a script that runs either one
+  on a terminal marks what it printed. `--json`, `--notify` (the timer), a pipe and
+  a redirect never mark anything (a plain run says so on stderr). For the strict
+  "since the previous scan" view, read `found_this_scan` in the JSON.
 - **New but closed**: an item closed, merged or gone before you saw it is still
   new. Both views keep it under New, marked
   `NO LONGER OPEN since <time> (new, not shown before)` (in the JSON, `new` with
@@ -415,13 +425,21 @@ disables and removes the scan units.
   most 14 days (new ones as above). An item that comes back is never marked new a
   second time.
 
+An item missing from a complete read is not yet called closed: pages are read one
+after another, and items closing and reopening in between can hide an open one.
+Each is first looked up by its number (at most 200 a scan, 50 a query). Closed,
+merged, or nothing under that number (deleted, moved) records it closed. Open
+leaves it as it was. So does no clear answer, and then Coverage names the
+repository and the scan is `partial` until a later one gets an answer.
+
 ### What counts as new in a repository that comes into view
 
 The first scan is the baseline and announces nothing. A repository first seen
 later, or one you stop excluding or unarchive, announces the items filed since its
-**cutoff** (less 5 minutes); older ones stay silent. The cutoff is taken from the
-listings that now return it (your own, an organisation's; the earlier time where
-both do) and is the last time that listing counted:
+**cutoff** (less 5 minutes); older ones stay silent. The cutoff is the earliest
+time among the listings (your own, an organisation's) that now return it, and
+those that did not answer to their end and might have shown it. Each listing's
+time is the last one it counted:
 
 - **Everything working**: the previous scan. A newly joined organisation or a
   re-included repository brings no backlog.
@@ -434,9 +452,14 @@ both do) and is the last time that listing counted:
   failure, or from the first scan.
 - **The organisation check fails**: an organisation first listed once it works
   again counts from the last check that worked before, or from the first scan.
+- **While a listing is failing**, its older time also covers a repository that
+  appears some other way: your own listing for any repository, an organisation's
+  for the repositories it owns, and the organisation check for any owner but you.
+  So being given a repository directly, while its organisation's listing fails,
+  announces what was filed since that listing last worked.
 
 The scan prefers announcing an old item once to never announcing a new one. After
-a lapse, and for as long as a shortfall lasts, a repository you have only now been
+a lapse, and for as long as a shortfall or a failing listing lasts, a repository you have only now been
 given (a newly joined organisation, say) can therefore announce everything filed in
 it since that cutoff. With a permanent shortfall the cutoff never moves: fix the
 token or authorise single sign-on. A repository that left the listing and returns
@@ -447,7 +470,8 @@ when it first appears, what was filed before the previous scan stays silent.
 
 ### What a failed read does
 
-An item is called closed only when its repository was read completely. A failed,
+An item is called closed only when its repository was read completely and the
+lookup above agrees. A failed,
 rate-limited or truncated read (at most 2,000 open issues and 1,000 open PRs are
 read per repository, newest first) applies what it did read, closes nothing, and
 shows the rest `(as of <date>)`. Item numbers are never forgotten, so nothing is
@@ -473,8 +497,9 @@ scan held the lock for 600 s. A failed scan marks nothing as seen.
 
 ### Notification
 
-With `notify:` set, each new item opened by someone else (not a bot, not you) is
-queued when it is first found, whether or not you have looked at it.
+With `notify:` set, each new item opened by someone else (not a bot, not you or
+one of your `own_logins`) is queued when it is first found, whether or not you
+have looked at it.
 `meute scan --notify` sends the queue to `policy.alert_cmd` on stdin, the same
 command `health` uses, with a 60 s limit:
 
@@ -488,20 +513,30 @@ If the repository list has been incomplete for over 24 h (as `health` counts it,
 below), a message that is being sent says so in a last line. `--notify` sends no
 message for that alone; `meute health --alert` does.
 
+The queue is bound to the account the last scan verified and to `scan.account`,
+`scan.notify` and `policy.alert_cmd` as they were then. After any of them changes,
+nothing is sent until a scan has verified the account under the new settings. With
+them unchanged, a scan that cannot reach GitHub still sends what is queued (without
+`account:`, it cannot tell then whether `gh`'s active account has changed). The
+command runs without `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+`GITHUB_ENTERPRISE_TOKEN`; anything else in the scan's environment it inherits.
+
 Items leave the queue only when the command exits 0, so **make it exit non-zero
 when it fails to send**: `curl -fsS`, not `curl -s`, which exits 0 on an HTTP
-error and would drop the message. A message is never repeated, except that a crash
-or a timeout after the command already sent it can send it once more. Without
-`notify:`, nothing is queued, so enabling it later sends no backlog; removing it
-drops what was queued.
+error and would drop the message. Delivery is **at least once**: a message already
+sent is sent again after a crash or a timeout once the command had sent it, and
+when the state cannot be written afterwards (a full or read-only `state/`), on
+every run until a write succeeds. Without `notify:`, nothing is queued, so
+enabling it later sends no backlog; removing it drops what was queued.
 
 ### Timer and health
 
 `meute-scan.timer` runs `meute scan --notify` on `scan.calendar` (a missed slot
 runs at next boot; start jitter 5 minutes). Its output, which names repositories,
 goes to your journal: `journalctl --user -u meute-scan`. With a `scan:` section,
-`meute health` also reports an invalid section, an unarmed scan timer, no
-successful scan for 24 h (or three times the calendar's longest gap, if that is
+`meute health` also reports an invalid section, a `scan.calendar` that
+`systemd-analyze calendar` refuses (the test `install-timers` applies; `doctor`
+reports it too), an unarmed scan timer, no successful scan for 24 h (or three times the calendar's longest gap, if that is
 more), repositories not read completely for over 24 h (a count, no names), a
 repository list incomplete for over 24 h and an unreadable state. The list counts
 as incomplete when a listing or the organisation check stopped short or failed, the
@@ -518,15 +553,22 @@ your login, 1 for your organisations, 1 per 100 repositories listed, and 1 per
 hour): 1 per 50 repositories to count what is open, then the items. A call
 carries up to 20 lists (one repository's open issues, or its open PRs), weighing
 at most 200 with an issue as 1 and a PR as 4; a list past 100 issues or 50 PRs takes
-a further call per page. For about 100 repositories with a few
+a further call per page. Items to be confirmed gone take 1 call per 50, 200 items
+a scan at most. For about 100 repositories with a few
 hundred open items that is an estimated 15 calls and under 15 points, well under
 1% of either limit hourly. Measured on 79 public repositories with 2,532 open
 items: 37 GraphQL calls, 39 points, 70 to 95 s. A repository at both caps costs
 about 40 calls by itself.
 
-The scan keeps 1,000 GraphQL points in reserve, stops at a rate limit, spends at
-most 600 s, and reads the repositories tried longest ago first, so one that always
-fails cannot starve the others.
+The scan keeps 1,000 GraphQL points in reserve, stops at a rate limit (GitHub's
+message, an HTTP 429, or a 403 carrying `retry-after` or no requests remaining) and
+spends at most 600 s. Two limits follow. Each scan lists from page 1 again and
+follows at most 50 pages (5,000 repositories) of each listing, so any beyond that
+are never seen. And listing, counting, reading items and confirming closures draw
+on the same time and points, in that order: an account large or slow enough to
+spend them every scan can leave some items unread, or closures unconfirmed, scan
+after scan. Repositories tried longest ago go first, so one that was not reached
+goes ahead of those that were; that guarantees none a turn.
 
 ### State, and triage
 

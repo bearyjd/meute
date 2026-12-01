@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pty
+import re
 import stat
 import subprocess
 import sys
@@ -84,6 +85,11 @@ def matching(on, **seen):
 
 
 def fail(rule):
+    if "-i" in argv and "status" in rule:
+        sys.stdout.write("HTTP/2.0 %d Error\r\n" % rule["status"])
+        for name, value in rule.get("headers", {}).items():
+            sys.stdout.write("%s: %s\r\n" % (name, value))
+        sys.stdout.write("\r\n")
     sys.stdout.write(rule.get("stdout", ""))
     sys.stderr.write(rule.get("stderr", "gh: failed") + "\n")
     sys.exit(rule.get("exit", 1))
@@ -135,7 +141,8 @@ if argv[1] == "-i":
     else:
         chunks = [rows[i:i + size] for i in range(0, len(rows), size)] or [[]]
     body = chunks[page - 1] if page <= len(chunks) else []
-    body = [{k: v for k, v in row.items() if k not in ("issues", "prs")} for row in body]
+    body = [{k: v for k, v in row.items() if k not in ("issues", "prs", "closed")}
+            for row in body]
     if page < len(chunks):
         headers["Link"] = ('<https://api.github.com/%s?page=%d>; rel="next", '
                            '<https://api.github.com/%s?page=%d>; rel="last"'
@@ -162,7 +169,7 @@ if argv[1] == "-i":
 assert argv[1] == "graphql", argv
 query = fields["query"]
 found = list(re.finditer(r"(r\d+):repository\(owner:\$(o\d+),name:\$(n\d+)\)\{", query))
-asked = []
+asked, lookups = [], {}
 for index, match in enumerate(found):
     end = found[index + 1].start() if index + 1 < len(found) else query.index("rateLimit")
     segment = query[match.end():end]
@@ -175,7 +182,9 @@ for index, match in enumerate(found):
         connections.append((connection, int(first.group(1)) if first else None,
                             fields[after.group(1)] if after else None))
     asked.append((match.group(1), name, connections))
+    lookups[match.group(1)] = re.findall(r"(i\d+):issueOrPullRequest\(number:(\d+)\)", segment)
 kind = "items" if any(first for _, _, cs in asked for _, first, _ in cs) else "counts"
+kind = "confirm" if any(lookups.values()) else kind
 rules = matching("graphql", type=kind, repos=[name for _, name, _ in asked],
                  firsts=[first or 0 for _, _, cs in asked for _, first, _ in cs],
                  cursor=any(after for _, _, cs in asked for _, _, after in cs))
@@ -222,6 +231,18 @@ for alias, name, connections in asked:
             "totalCount": len(items), "nodes": nodes,
             "pageInfo": {"hasNextPage": end < len(items),
                          "endCursor": base64.b64encode(b"o:%d" % end).decode() if part else None}}
+    for field, number in lookups[alias]:
+        number = int(number)
+        held = {"repository": {"databaseId": row["id"]}}
+        if any(item["number"] == number for item in row["issues"] + row["prs"]):
+            answer[field] = {**held, "state": "OPEN"}
+        elif number in row.get("closed", []):
+            answer[field] = {**held, "state": "CLOSED"}
+        else:
+            answer[field] = None
+            errors.append({"type": "NOT_FOUND", "path": [alias, field],
+                           "message": "Could not resolve to an issue or pull request with "
+                                      "the number of %d." % number})
     data[alias] = answer
 remaining = world.get("remaining", 4999)
 for rule in rules:
@@ -233,10 +254,18 @@ for rule in rules:
         if data.get(alias) is None:
             continue
         data[alias].update(rule.get("set", {}))
+        for field, changed in rule.get("set_lookup", {}).items():
+            if data[alias].get(field):
+                data[alias][field].update(changed)
         for connection in ("issues", "pullRequests"):
             held = data[alias].get(connection)
             if held is None:
                 continue
+            if "omit" in rule and "nodes" in held:
+                # Paging missed an open item, and the total agrees with the pages.
+                kept = [n for n in held["nodes"] if n["number"] not in rule["omit"]]
+                held["totalCount"] -= len(held["nodes"]) - len(kept)
+                held["nodes"] = kept
             held.update(rule.get("set_conn", {}))
             for position in rule.get("null_nodes", []):
                 if position < len(held.get("nodes", [])):
@@ -261,6 +290,8 @@ data["rateLimit"] = {"cost": 1, "remaining": remaining, "resetAt": "2027-01-15T0
 body = {"data": data}
 if errors:
     body["errors"] = errors
+if "-i" in argv:
+    sys.stdout.write("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n")
 print(json.dumps(body))
 if errors:
     sys.stderr.write("gh: " + errors[0].get("message", "error") + "\n")
@@ -320,6 +351,7 @@ class World:
 
     def close(self, name, number):
         row = self.row(name)
+        row.setdefault("closed", []).append(number)
         for kind in ("issues", "prs"):
             row[kind] = [i for i in row[kind] if i["number"] != number]
 
@@ -374,7 +406,7 @@ class Fixture:
         self.world = World()
         self.now = NOW
         self.config = {"configured": True, "account": None, "include": ["*/*"], "exclude": [],
-                       "calendar": "hourly", "notify": None}
+                       "own_logins": [], "calendar": "hourly", "notify": None}
         self.runs = 0
 
     def later(self, seconds=HOUR):
@@ -452,8 +484,9 @@ class Fixture:
             if argv[1] != "graphql":
                 continue
             query = next(a for a in argv if a.startswith("query="))
-            is_items = "first:" in query.split("rateLimit")[0] and "orderBy" in query
-            if kind is None or (kind == "items") == is_items:
+            asks = ("confirm" if "issueOrPullRequest" in query
+                    else "items" if "orderBy" in query else "counts")
+            if kind is None or kind == asks:
                 found.append(argv)
         return found
 
@@ -1445,6 +1478,246 @@ class ShortListingTest(Case):
             self.assertEqual(self.fx.pending(notify=mode), "")
 
 
+class ConfirmTest(Case):
+    """Nothing is called closed on a missing page entry alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.repo("me/a")
+        for number in range(1, 6):
+            self.world.issue("me/a", number)
+        self.world.pr("me/a", 9)
+        self.fx.scan()
+        self.fx.later()
+        self.fx.forget_calls()
+
+    def closed(self, result):
+        return sorted(i["number"] for i in result.items.values() if i["closed_at"])
+
+    def looked_up(self):
+        return [re.findall(r"number:(\d+)", variables(q)["query"])
+                for q in self.fx.queries("confirm")]
+
+    def test_an_open_item_that_paging_missed_stays_open(self):
+        self.world.rule(type="items", omit=[2])
+        result = self.fx.scan()
+        self.assertEqual((self.closed(result), result.doc["verdict"]), ([], "complete"))
+        self.assertEqual(self.looked_up(), [["2"]])
+        self.assertEqual(result.items["me/a#2"]["as_of"], iso(NOW))
+
+    def test_a_closed_item_is_looked_up_by_number_before_it_is_called_closed(self):
+        self.world.close("me/a", 2)
+        self.world.close("me/a", 9)
+        result = self.fx.scan()
+        self.assertEqual((self.closed(result), result.doc["verdict"]), ([2, 9], "complete"))
+        self.assertEqual(self.looked_up(), [["2", "9"]])
+        query = variables(self.fx.queries("confirm")[0])
+        self.assertTrue(query["query"].startswith("query"))
+        self.assertEqual((query["o0"], query["n0"]), ("me", "a"))
+
+    def test_nothing_missing_asks_nothing(self):
+        self.fx.scan()
+        self.assertEqual(self.looked_up(), [])
+
+    def test_a_deleted_item_is_closed(self):
+        row = self.world.row("me/a")
+        row["issues"] = [i for i in row["issues"] if i["number"] != 2]
+        self.assertEqual(self.closed(self.fx.scan()), [2])
+
+    def test_an_item_now_in_another_repository_is_closed(self):
+        self.world.rule(type="items", omit=[2])
+        self.world.rule(type="confirm", set_lookup={"i2": {"repository": {"databaseId": 7}}})
+        self.assertEqual(self.closed(self.fx.scan()), [2])
+
+    def unconfirmed(self, **rule):
+        self.world.close("me/a", 2)
+        self.world.rule(type="confirm", **rule)
+        result = self.fx.scan()
+        self.assertEqual((result.code, result.doc["verdict"]), (0, "partial"), rule)
+        self.assertEqual(self.closed(result), [], rule)
+        self.assertIn("could not be confirmed", result.unread()["me/a"])
+        self.assertEqual(result.coverage["read_completely"], 0)
+        self.assertEqual(self.fx.entry("me/a")["read_at"], iso(NOW))
+        self.world.heal()
+        self.fx.later()
+        after = self.fx.scan()
+        self.assertEqual((self.closed(after), after.doc["verdict"]), ([2], "complete"))
+
+    def test_a_lookup_call_that_fails_keeps_the_item(self):
+        self.unconfirmed(fail=True, stderr="gh: Server Error (HTTP 500)")
+
+    def test_a_lookup_for_another_repository_keeps_the_item(self):
+        self.unconfirmed(set={"databaseId": 1})
+
+    def test_nothing_found_in_another_repository_closes_nothing(self):
+        # A name now used by another repository has nothing under that number.
+        self.world.rule(type="items", omit=[2])
+        self.world.rule(type="confirm", set={"databaseId": 1, "i2": None}, errors=[
+            {"type": "NOT_FOUND", "message": "no", "path": ["{alias}", "i2"]}])
+        result = self.fx.scan()
+        self.assertEqual((self.closed(result), result.doc["verdict"]), ([], "partial"))
+
+    def test_a_lookup_error_without_a_path_keeps_the_item(self):
+        self.unconfirmed(errors=[{"message": "odd"}])
+
+    def test_a_refused_lookup_keeps_that_item_alone(self):
+        self.world.close("me/a", 2)
+        self.world.close("me/a", 3)
+        self.world.rule(type="confirm", set_lookup={"i2": {"state": None}})
+        result = self.fx.scan()
+        self.assertEqual(self.closed(result), [3])
+        self.assertIn("1 item", result.unread()["me/a"])
+
+    def test_a_forbidden_lookup_is_not_a_deleted_item(self):
+        self.world.close("me/a", 2)
+        self.world.rule(type="confirm", set={"i2": None}, errors=[
+            {"type": "FORBIDDEN", "message": "no", "path": ["{alias}", "i2"]}])
+        self.assertEqual(self.closed(self.fx.scan()), [])
+
+    def test_lookups_are_bounded_and_the_rest_follow(self):
+        for number in range(1, 6):
+            self.world.close("me/a", number)
+        with mock.patch.object(scan, "CONFIRM_CAP", 2):
+            for expected in (2, 4, 5):
+                result = self.fx.scan()
+                self.assertEqual(len(self.closed(result)), expected)
+                self.fx.later()
+        self.assertEqual([len(asked) for asked in self.looked_up()], [2, 2, 1])
+
+    def test_lookups_go_fifty_to_a_query(self):
+        self.world.repo("me/b")
+        for number in range(1, 71):
+            self.world.issue("me/b", number)
+        self.fx.scan()
+        for number in range(1, 71):
+            self.world.close("me/b", number)
+        for number in range(1, 6):
+            self.world.close("me/a", number)
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual(len(self.closed(result)), 75)
+        self.assertEqual([len(asked) for asked in self.looked_up()], [50, 25])
+
+    def test_a_rate_limit_among_the_lookups_ends_them(self):
+        for number in range(1, 6):
+            self.world.close("me/a", number)
+        self.world.rule(type="confirm", errors=[{"type": "RATE_LIMITED", "message": "x"}])
+        with mock.patch.object(scan, "CONFIRM_BATCH", 1):
+            result = self.fx.scan()
+        self.assertEqual(len(self.looked_up()), 1)
+        self.assertEqual(self.closed(result), [])
+        self.assertIn("rate limit", result.unread()["me/a"])
+
+    def test_a_repository_read_in_part_asks_nothing(self):
+        self.world.close("me/a", 2)
+        self.world.rule(type="items", set_conn={"totalCount": 99})
+        self.fx.scan()
+        self.assertEqual(self.looked_up(), [])
+
+
+class ThrottleTest(Case):
+    def setUp(self):
+        super().setUp()
+        for index in range(3):
+            self.world.repo(f"me/r{index}")
+            self.world.issue(f"me/r{index}", 1)
+
+    SHAPES = ({"status": 429}, {"status": 403, "headers": {"Retry-After": "60"}},
+              {"status": 403, "headers": {"X-Ratelimit-Remaining": "0"}})
+
+    def test_a_throttled_listing_ends_the_github_phase(self):
+        for shape in self.SHAPES:
+            self.world.heal()
+            self.world.rule("rest", path="user/orgs", message="slow down", **shape)
+            self.fx.forget_calls()
+            result = self.fx.scan()
+            self.assertEqual(result.code, 1, shape)
+            self.assertEqual(len(self.fx.calls()), 2, shape)
+            self.assertIn("rate limit", " ".join(result.coverage["listing_incomplete"]), shape)
+
+    def test_a_throttled_query_ends_the_github_phase(self):
+        shapes = [{**shape, "stdout": '{"message": "slow down"}',
+                   "stderr": f"gh: slow down (HTTP {shape['status']})"} for shape in self.SHAPES]
+        shapes.append({"stderr": "gh: HTTP 429"})
+        for shape in shapes:
+            self.world.heal()
+            self.world.rule(type="items", fail=True, **shape)
+            self.fx.forget_calls()
+            with mock.patch.object(scan, "UNIT_LIMIT", 1):
+                result = self.fx.scan()
+            self.assertEqual(len(self.fx.queries("items")), 1, shape)
+            self.assertIn("rate limit", result.unread()["me/r2"], shape)
+
+    def test_another_403_ends_nothing(self):
+        self.world.data["orgs"] = ["acme"]
+        self.world.rule("rest", path="orgs/acme/repos", status=403,
+                        headers={"X-Ratelimit-Remaining": "4000"})
+        self.world.rule(type="items", times=1, fail=True, status=403,
+                        stderr="gh: Forbidden (HTTP 403)")
+        with mock.patch.object(scan, "UNIT_LIMIT", 1):
+            self.fx.scan()
+        self.assertEqual(len(self.fx.queries("items")), 3)
+
+
+class OwnLoginsTest(Case):
+    """The owner's other logins are "us", never another person."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.repo("me/app")
+        self.fx.scan(notify="detail")
+        self.fx.later()
+        self.file("me/app", 1, author="Second-Me", created=self.fx.now - 10)
+        self.file("me/app", 2, author="alice", created=self.fx.now - 500)
+        self.file("me/app", 3, author="x[bot]", created=self.fx.now - 100)
+
+    def who(self, **config):
+        items = self.fx.scan(**config).doc["items"]
+        return [(i["number"], i["who"]) for i in items]
+
+    def test_they_rank_and_report_as_us_and_do_not_alert(self):
+        config = {"notify": "detail", "own_logins": ["second-me"]}
+        self.assertEqual(self.who(**config), [(2, "other"), (3, "bot"), (1, "us")])
+        self.assertIn("by Second-Me (us)", self.fx.run(**config).text)
+        self.assertEqual([row["author"] for row in self.fx.state()["outbox"]], ["alice"])
+        self.assertNotIn("me/app#1", self.fx.pending(**config))
+
+    def test_a_change_of_the_list_applies_to_stored_items(self):
+        self.assertEqual(self.who()[0], (1, "other"))
+        self.assertEqual(self.who(own_logins=["SECOND-ME", "alice"]),
+                         [(3, "bot"), (1, "us"), (2, "us")])
+        self.assertEqual(self.who(), [(1, "other"), (2, "other"), (3, "bot")])
+
+    def test_one_not_read_again_is_reclassified_too(self):
+        self.fx.scan()
+        self.world.rule(type="counts", fail=True, stderr="gh: Server Error (HTTP 500)")
+        self.assertIn((1, "us"), self.who(own_logins=["second-me"]))
+
+    def test_a_queued_notification_is_filtered_again_before_it_is_sent(self):
+        self.fx.scan(notify="detail")
+        config = {"notify": "detail", "own_logins": ["second-me"]}
+        self.assertIn("me/app#1", self.fx.pending(notify="detail"))
+        # No scan since the list changed: delivery filters by itself.
+        message = self.fx.pending(**config)
+        self.assertNotIn("me/app#1", message)
+        self.assertIn("me/app#2", message)
+        self.fx.delivered(**config)
+        self.assertEqual(self.fx.pending(**config), "")
+
+    def test_the_counts_message_leaves_them_out(self):
+        self.fx.scan(notify="counts")
+        self.assertIn("1 new item from other people",
+                      self.fx.pending(notify="counts", own_logins=["second-me"]))
+
+    def test_it_changes_neither_who_scans_nor_the_states_account(self):
+        self.fx.forget_calls()
+        self.fx.scan(own_logins=["second-me"])
+        self.assertEqual([c for c in self.fx.calls() if c[:2] == ["auth", "token"]], [])
+        self.assertEqual(self.fx.state()["account"], "me")
+        self.world.data["login"] = "second-me"
+        self.assertEqual(self.fx.scan(own_logins=["me", "second-me"]).code, 3)
+
+
 class PartialFailureTest(Case):
     """Each row of the partial-failure table, each followed by a good scan."""
 
@@ -1892,6 +2165,82 @@ class PartialFailureTest(Case):
         self.assertEqual(self.fx.scan().new, ["acme/two#1"])
         self.assertEqual(self.fx.entry("acme/two")["cutoff"], iso(NOW))
 
+    def gains_access(self, break_with):
+        """An issue filed in a repository only a failing source would show; then
+        you are given the repository directly, before that source answers."""
+        self.world.repo("me/app")
+        self.world.repo("acme/lib", user=False, org="acme")
+        self.fx.scan()
+        self.world.rule("rest", path=break_with, status=500)
+        self.fx.later()
+        self.world.repo("acme/secret", user=False, org="acme")
+        self.file("acme/secret", 1)
+        self.settle()
+        self.world.data["user"].append(self.world.key("acme/secret"))
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertEqual(result.new, ["acme/secret#1"])
+        self.assertEqual(self.fx.entry("acme/secret")["cutoff"], iso(NOW))
+
+    def test_access_gained_while_the_organisation_listing_fails(self):
+        self.gains_access("orgs/acme/repos")
+
+    def test_access_gained_while_the_organisation_check_fails(self):
+        self.gains_access("user/orgs")
+
+    def test_the_owner_is_matched_whatever_its_case(self):
+        self.world.repo("me/app")
+        self.world.repo("Acme/lib", user=False, org="acme")
+        self.fx.scan()
+        self.world.rule("rest", path="orgs/acme/repos", status=500)
+        self.settle()
+        self.world.repo("Acme/secret")
+        self.file("Acme/secret", 1)
+        self.fx.later()
+        self.fx.scan()
+        self.assertEqual(self.fx.entry("Acme/secret")["cutoff"], iso(NOW))
+
+    def test_access_gained_while_an_organisation_check_never_worked(self):
+        self.world.repo("me/app")
+        self.world.rule("rest", path="user/orgs", status=500)
+        self.fx.scan()
+        self.fx.later()
+        self.world.repo("acme/secret", user=False)
+        self.file("acme/secret", 1)
+        self.settle()
+        self.world.data["user"].append(self.world.key("acme/secret"))
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, ["acme/secret#1"])
+
+    def test_an_organisation_listing_gains_it_while_your_own_listing_fails(self):
+        self.world.repo("me/app")
+        self.world.repo("me/second")
+        self.world.repo("acme/lib", user=False, org="acme")
+        self.fx.scan()
+        self.world.data["pages"] = {"user/repos": [[self.world.key("me/app")],
+                                                   [self.world.key("me/second")]]}
+        self.world.rule("rest", path="user/repos", page=2, status=500)
+        self.fx.later()
+        self.world.repo("acme/secret", user=False)
+        self.file("acme/secret", 1)
+        self.settle()
+        self.world.data["org"]["acme"].append(self.world.key("acme/secret"))
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, ["acme/secret#1"])
+
+    def test_a_failing_organisation_says_nothing_about_other_owners(self):
+        self.world.repo("me/app")
+        self.world.repo("acme/lib", user=False, org="acme")
+        self.fx.scan()
+        self.world.rule("rest", path="orgs/acme/repos", status=500)
+        self.settle()
+        recent = self.fx.now
+        self.world.repo("friend/shared")
+        self.world.issue("friend/shared", 1, created=recent - HOUR)
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, [])
+        self.assertEqual(self.fx.entry("friend/shared")["cutoff"], iso(recent))
+
     def test_a_rename_keeps_the_history(self):
         self.simple()
         self.fx.scan()
@@ -2029,6 +2378,25 @@ class StateTest(Case):
         self.fx.clear(shown.acks)
         self.assertEqual(self.fx.scan().items["me/app#1"]["changes"], ["reopened"])
 
+    def test_a_print_from_another_ledger_marks_nothing(self):
+        self.simple()
+        self.fx.scan()
+        self.fx.later()
+        self.file("me/app", 3)
+        shown = self.fx.run()
+        (self.fx.state_dir / "scan.json").unlink()
+        item = self.world.item("me/app", 3)
+        row = self.world.row("me/app")
+        row["issues"].remove(item)
+        self.fx.scan()
+        row["issues"].append(item)
+        self.fx.later()
+        item.update(createdAt=iso(self.fx.now), updatedAt=iso(self.fx.now))
+        self.assertEqual(self.fx.scan().new, ["me/app#3"])
+        self.assertEqual(shown.acks[0]["rev"], self.fx.entry("me/app")["items"]["3"]["rev"])
+        self.fx.clear(shown.acks)
+        self.assertEqual(self.fx.scan().new, ["me/app#3"])
+
     def test_an_item_not_seen_again_still_prints(self):
         self.simple()
         self.fx.scan()
@@ -2104,6 +2472,23 @@ class NotifyTest(Case):
             self.fx.delivered(notify="detail")
         self.assertEqual(sorted(seen), list(range(1, 121)))
         self.assertEqual(seen[0], 1)
+        self.assertEqual(self.fx.pending(notify="detail"), "")
+
+    def test_a_queue_is_sent_only_under_the_settings_it_was_verified_under(self):
+        self.news("detail")
+        for changed in ({"account": "someone-else"}, {"account": "me"}, {"notify": "counts"},
+                        {"alert": "another-transport"}):
+            config = {"notify": "detail", **changed}
+            self.assertEqual(self.fx.pending(**config), "", changed)
+            self.fx.delivered(**config)
+        self.assertEqual(len(self.fx.state()["outbox"]), 3)
+        self.assertTrue(self.fx.pending(notify="detail"))
+
+    def test_a_scan_that_identified_the_account_binds_the_new_settings(self):
+        self.news("detail")
+        self.world.rule("rest", path="user/repos", status=500)
+        self.assertEqual(self.fx.scan(notify="counts").code, 1)
+        self.assertIn("3 new items", self.fx.pending(notify="counts"))
         self.assertEqual(self.fx.pending(notify="detail"), "")
 
     def test_without_notify_nothing_is_queued_and_enabling_sends_no_backlog(self):
@@ -2231,11 +2616,12 @@ class ManifestTest(unittest.TestCase):
     def test_an_empty_mapping_is_configured_with_the_defaults(self):
         got = json.loads(self.run_manifest("scan", self.write(scan={})).stdout)
         self.assertEqual(got, {"configured": True, "account": None, "include": ["*/*"],
-                               "exclude": [], "calendar": "hourly", "notify": None})
+                               "exclude": [], "own_logins": [], "calendar": "hourly",
+                               "notify": None})
 
     def test_a_full_section(self):
         section = {"account": "me", "include": ["me/*"], "exclude": ["*/*-mirror"],
-                   "calendar": "*:0/30", "notify": "counts"}
+                   "own_logins": ["me-at-work"], "calendar": "*:0/30", "notify": "counts"}
         got = json.loads(self.run_manifest(
             "scan", self.write(scan=section, policy={"alert_cmd": "cat"})).stdout)
         self.assertEqual(got, {"configured": True, **section})
@@ -2248,7 +2634,11 @@ class ManifestTest(unittest.TestCase):
                {"account": secret}, {"include": "me/*"}, {"include": []}, {"include": ["me"]},
                {"include": ["a/b/c"]}, {"exclude": ["me/[ab]"]}, {"exclude": [3]},
                {"exclude": None}, {"calendar": ""}, {"calendar": "a\nb"}, {"calendar": 5},
-               {"notify": "all"}, {"notify": True}, {"notify": None}]
+               {"notify": "all"}, {"notify": True}, {"notify": None},
+               {"own_logins": "me"}, {"own_logins": None}, {"own_logins": [3]},
+               {"own_logins": [""]}, {"own_logins": ["two words"]}, {"own_logins": ["x[bot]"]},
+               {"own_logins": ["me", secret]}, {"own_logins": secret},
+               {"own_logins": {secret: 1}}]
         for section in bad:
             path = self.write(scan=section)
             validate = self.run_manifest("validate", path)
@@ -2274,6 +2664,7 @@ class ManifestTest(unittest.TestCase):
             block.append(line[2:])
         data = yaml.safe_load("\n".join(block))
         self.assertTrue(manifest.checked_scan(data)["configured"])
+        self.assertEqual(manifest.checked_scan(data)["own_logins"], ["your-second-login"])
 
 
 class CommandTest(unittest.TestCase):
@@ -2511,6 +2902,39 @@ class CommandTest(unittest.TestCase):
         done = self.meute("--notify")
         self.assertEqual(done.returncode, 1)
         self.assertIn("me/app#3", sent.read_text())
+
+    def test_a_repinned_scan_that_fails_sends_nothing_old(self):
+        sent, flag = self.alerting()
+        self.assertEqual(self.meute("--json").returncode, 0)
+        command = yaml.safe_load((self.root / "repos.yaml").read_text())["policy"]["alert_cmd"]
+        # The new account's token lookup fails, before the state is compared.
+        self.manifest({"notify": "detail", "account": "second"}, alert=command)
+        self.assertEqual(self.meute("--notify").returncode, 1)
+        self.assertFalse(sent.exists())
+        self.assertEqual(len(self.fx.state()["outbox"]), 1)
+        self.world.rule("user", stderr="gh: boom")
+        for section, alert in (({"notify": "counts"}, command),
+                               ({"notify": "detail"}, f"{command}; true")):
+            self.manifest(section, alert=alert)
+            self.assertEqual(self.meute("--notify").returncode, 1)
+            self.assertFalse(sent.exists(), (section, alert))
+        # The settings it was queued under, in an outage: sent.
+        self.manifest({"notify": "detail"}, alert=command)
+        self.assertEqual(self.meute("--notify").returncode, 1)
+        self.assertIn("me/app#3", sent.read_text())
+
+    def test_the_alert_command_gets_no_github_token(self):
+        names = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        seen = self.fx.dir / "env"
+        sent, _ = self.alerting(extra=f"env > {seen}; ")
+        done = self.meute("--notify", MEUTE_KEPT="yes",
+                          **{name: f"fixture-{name.lower()}" for name in names})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(sent.exists())
+        text = seen.read_text()
+        for name in names:
+            self.assertNotIn(f"{name}=", text)
+        self.assertIn("MEUTE_KEPT=yes", text)
 
     def test_a_refused_state_delivers_nothing(self):
         sent, flag = self.alerting()

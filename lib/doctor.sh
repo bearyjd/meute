@@ -327,12 +327,17 @@ doctor_containers() {
 # on, while `meute scan` and install-timers refuse it.
 doctor_scan() {
   scan_configured || return 0
-  local said
-  if said="$(scan_config 2>&1 >/dev/null)"; then
-    if [[ -n "$said" ]]; then d_warn "${said##*warning: }"
-    else d_ok "scan: configured (meute scan)"; fi
-  else
+  local said calendar
+  if ! said="$(scan_config 2>&1 >/dev/null)"; then
     d_warn "scan: ${said##*meute/manifest: } — meute scan cannot run until this is fixed"
+    return 0
+  fi
+  [[ -z "$said" ]] || d_warn "${said##*warning: }"
+  calendar="$(scan_config 2>/dev/null | jq -r '.calendar')"
+  if command -v systemd-analyze >/dev/null 2>&1 && ! calendar_valid "$calendar"; then
+    d_warn "scan: scan.calendar ${calendar@Q} is not a valid OnCalendar spec: install-timers refuses it"
+  elif [[ -z "$said" ]]; then
+    d_ok "scan: configured (meute scan)"
   fi
 }
 
