@@ -820,6 +820,7 @@ test_state_ignored() {
            state/_live.yaml state/tickets.yaml state/stages state/stages.lock \
            state/.plan-web-run.log state/.hostcheck.abc state/.meute-evidence-abc \
            state/rate-limits.json.tmp.123 state/lock-info state/tmp/run.1.abc/x \
+           state/scan.json state/scan.lock state/.scan.json.abc123 \
            state/a-file-no-rule-names-yet; do
     is "gitignore: ${f} never reaches the public harness" \
       "$(git -C "$REPO" check-ignore -v --no-index -- "$f" | cut -d: -f1)" ".gitignore"
@@ -2616,6 +2617,208 @@ NextElapseUSecRealtime=')"; rc=$?
   is  "install-timers: fails when the timers were never armed" "$rc" "1"
   has "install-timers: names the inert units"                  "$out" "meute-daily.timer is NOT armed"
   has "install-timers: says how to arm them"                   "$out" "systemctl --user start meute-daily.timer meute-weekly.timer"
+}
+
+
+# `meute scan` (lib/scan.py) is covered by tests/test_scan.py; here, what the
+# shell adds around it: timers, health and doctor, for a manifest that opts in
+# and one that does not. Stubbed systemctl, loginctl and gh, throwaway units.
+_scan_shell_fixture() {   # <root>
+  local root="$1"
+  _runlock_fixture "$root" "$root/git-zorblax" tier2
+  mkdir -p "$root/stubs" "$root/ghbin" "$root/cfg"
+  cat > "$root/stubs/systemctl" <<'SH'
+#!/usr/bin/env bash
+[[ -z "${STUB_CALLS:-}" ]] || printf '%s\n' "$*" >> "$STUB_CALLS"
+[[ "$*" == *show* ]] || exit 0
+if [[ "${STUB_IDLE:-}" == all || "$*" == *"${STUB_IDLE:-none-such}"* ]]; then
+  printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\nNextElapseUSecRealtime=\n'
+else printf 'LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nNextElapseUSecRealtime=Sun 2027-01-17 03:17:00 EST\n'; fi
+SH
+  printf '#!/usr/bin/env bash\nprintf "yes\\n"\n' > "$root/stubs/loginctl"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/gh.calls"\nexit 1\n' "$root" > "$root/ghbin/gh"
+  chmod +x "$root/stubs/systemctl" "$root/stubs/loginctl" "$root/ghbin/gh"
+  cp "$root/repos.yaml" "$root/plain.yaml"
+}
+_scan_section() {   # <root> <name> <yaml value of scan:>
+  { cat "$1/plain.yaml"; printf 'scan: %s\n' "$3"; } > "$1/$2.yaml"
+}
+
+test_scan_units() {
+  local root="$FIXTURE/scan-units" out rc before
+  _scan_shell_fixture "$root"
+  local unit="$root/cfg/systemd/user" calls="$root/systemctl.calls"
+  _scan_section "$root" on '{calendar: "*:0/30", notify: counts}'
+  _scan_section "$root" badcal '{calendar: "every other tuesday"}'
+  _scan_section "$root" badkey '{acount: me}'
+  _sinstall() {   # <manifest> [env...]
+    local manifest="$1"; shift
+    : > "$calls"
+    env PATH="$root/ghbin:$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" STUB_CALLS="$calls" \
+      MEUTE_MANIFEST="$root/${manifest}.yaml" "$@" "$root/bin/meute" install-timers 2>&1
+  }
+
+  # Refusals first, in a unit directory of their own: nothing may appear in it.
+  local fresh="$root/cfg-refused"
+  out="$(_sinstall badkey XDG_CONFIG_HOME="$fresh")"; rc=$?
+  is  "scan timer: an invalid scan: section is refused" "$rc" "1"
+  has "scan timer: ...naming the field" "$out" "scan.acount"
+  _sinstall badcal XDG_CONFIG_HOME="$fresh" >/dev/null
+  is "scan timer: a refused section writes no unit at all" "$(ls "$fresh/systemd/user" | wc -l)" "0"
+
+  out="$(_sinstall plain)"; rc=$?
+  is "scan timer: without scan: install-timers succeeds" "$rc" "0"
+  is "scan timer: ...writes no scan unit" "$(ls "$unit" | grep -c scan)" "0"
+  hasnt "scan timer: ...asks systemd nothing about a scan" "$(cat "$calls")" "meute-scan"
+  hasnt "scan timer: ...leaves gh off the unit PATH" "$(grep '^Environment=PATH' "$unit/meute-daily.service")" "$root/ghbin"
+  is "scan timer: ...enables exactly the three timers" "$(grep -- 'enable --now' "$calls")" \
+     "--user enable --now meute-daily.timer meute-weekly.timer meute-health.timer"
+
+  _snapshot() { find "$unit" -type f -exec cksum {} + | sort -k3; }
+  before="$(_snapshot)"
+  out="$(_sinstall badcal)"; rc=$?
+  is  "scan timer: an invalid scan.calendar is refused" "$rc" "1"
+  has "scan timer: ...and named" "$out" "scan.calendar"
+  is  "scan timer: ...without touching a unit" "$(_snapshot)" "$before"
+  is  "scan timer: ...or enabling anything" "$(grep -c enable "$calls")" "0"
+  _sinstall badkey >/dev/null
+  is  "scan timer: nor does an invalid section touch one" "$(_snapshot)" "$before"
+
+  out="$(_sinstall on)"; rc=$?
+  is  "scan timer: with scan: install-timers succeeds" "$rc" "0"
+  local service timer
+  service="$(cat "$unit/meute-scan.service" 2>/dev/null)"; timer="$(cat "$unit/meute-scan.timer" 2>/dev/null)"
+  has "scan timer: the service runs the unattended form" "$service" "ExecStart=$root/bin/meute scan --notify"
+  has "scan timer: ...as a oneshot" "$service" "Type=oneshot"
+  has "scan timer: ...niced" "$service" "Nice=10"
+  has "scan timer: ...bounded in time" "$service" "TimeoutStartSec=1500"
+  has "scan timer: ...in the checkout" "$service" "WorkingDirectory=$root"
+  has "scan timer: ...with gh on its PATH" "$(grep '^Environment=PATH' <<< "$service")" "$root/ghbin"
+  hasnt "scan timer: ...and no OnFailure" "$service" "OnFailure"
+  has "scan timer: carries scan.calendar" "$timer" "OnCalendar=*:0/30"
+  has "scan timer: runs a missed slot" "$timer" "Persistent=true"
+  has "scan timer: is jittered" "$timer" "RandomizedDelaySec=300"
+  has "scan timer: is enabled with the others" "$(grep -- 'enable --now' "$calls")" "meute-scan.timer"
+  has "scan timer: its arming is asserted" "$out" "meute-scan.timer armed"
+  out="$(_sinstall on STUB_IDLE=meute-scan.timer)"; rc=$?
+  is  "scan timer: an unarmed scan timer fails install-timers" "$rc" "1"
+  has "scan timer: ...and is named" "$out" "meute-scan.timer is NOT armed"
+
+  before="$(_snapshot)"
+  _sinstall badkey >/dev/null
+  is "scan timer: an invalid section removes no unit" "$(_snapshot)" "$before"
+
+  out="$(_sinstall plain)"; rc=$?
+  is  "scan timer: removing scan: succeeds" "$rc" "0"
+  is  "scan timer: ...removes both units" "$(ls "$unit" | grep -c scan)" "0"
+  has "scan timer: ...disables the timer" "$(cat "$calls")" "--user disable --now meute-scan.timer"
+  has "scan timer: ...and says so" "$out" "removed meute-scan"
+  _sinstall plain >/dev/null
+  hasnt "scan timer: ...once" "$(cat "$calls")" "meute-scan"
+
+  out="$(env PATH="$root/ghbin:$PATH" MEUTE_MANIFEST="$root/plain.yaml" "$root/bin/meute" scan --notify 2>&1)"; rc=$?
+  is "scan: --notify without scan: exits 0" "$rc" "0"
+  has "scan: ...and says why it did nothing" "$out" "no scan: section"
+  is "scan: ...and calls no gh" "$([[ -e "$root/gh.calls" ]] && cat "$root/gh.calls")" ""
+  has "help: names the scan command" "$(meute help)" "scan [--new] [--json]"
+}
+
+test_scan_health() {
+  local root="$FIXTURE/scan-health" now=1800000000 out rc all=""
+  _scan_shell_fixture "$root"
+  local state="$root/state" unit="$root/cfg/systemd/user"
+  _scan_section "$root" on '{}'
+  _scan_section "$root" daily '{calendar: daily}'
+  _scan_section "$root" bad '{exclude: ["zorblax-secret"]}'
+  _health_log "$state/log" $(( now - 3600 )) ok
+  _sstate() {   # <last_ok epoch or -> [unread_since epoch...]
+    python3 - "$state/scan.json" "$@" <<'PY'
+import datetime, json, sys
+def iso(t): return datetime.datetime.fromtimestamp(int(t), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+path, last, unread = sys.argv[1], sys.argv[2], sys.argv[3:]
+repo = lambda n, t: {"name": f"me/zorblax-{n}", "private": True, "fork": False, "cutoff": iso(0),
+    "baselined": False, "read_at": None, "tried_at": None, "unread_since": iso(t), "problem": "x",
+    "out_of_scope": None, "items": {}, "done": []}
+json.dump({"version": 1, "account": "me", "baseline_at": iso(0), "sources": {}, "outbox": [], "seq": 0,
+    "last_ok": None if last == "-" else iso(last), "last_scan": {},
+    "repos": {str(n): repo(n, t) for n, t in enumerate(unread)}}, open(path, "w"))
+PY
+  }
+  _shealth() {   # <manifest> [env...]
+    local manifest="$1"; shift
+    env PATH="$root/ghbin:$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" MEUTE_NOW="$now" \
+      MEUTE_MANIFEST="$root/${manifest}.yaml" "$@" "$root/bin/meute" health 2>/dev/null
+  }
+
+  _sstate $(( now - 3600 ))
+  out="$(_shealth on)"; rc=$?
+  is "scan health: a scan an hour ago is healthy" "$rc:$out" "0:"
+  _sstate $(( now - 86000 )) $(( now - 86000 ))
+  out="$(_shealth on)"; rc=$?
+  is "scan health: ...as is one just under a day old, with a repository unread as long" "$rc:$out" "0:"
+  _sstate $(( now - 90000 ))
+  out="$(_shealth on)"; rc=$?; all+="$out"
+  is  "scan health: no good scan for 25h is a problem" "$rc" "1"
+  has "scan health: ...said in hours" "$out" "the repository scan has not succeeded for 25h"
+  out="$(_shealth daily)"
+  is  "scan health: a daily scan has three days" "$out" ""
+  _sstate $(( now - 4 * 86400 ))
+  has "scan health: ...and no more" "$(_shealth daily)" "has not succeeded for 96h"
+  _sstate $(( now - 60 )) $(( now - 90000 )) $(( now - 200000 ))
+  out="$(_shealth on)"; all+="$out"
+  has "scan health: repositories unread for a day are counted" "$out" "2 repositories have not been read completely for over 24h"
+
+  # No state at all yet: counted from when the timer was written.
+  mv -- "$state/scan.json" "$root/scan.json.aside"
+  mkdir -p "$unit"; : > "$unit/meute-scan.timer"
+  touch -d "@$(( now - 3600 ))" "$unit/meute-scan.timer"
+  is  "scan health: a timer installed an hour ago with no scan yet is fine" "$(_shealth on)" ""
+  touch -d "@$(( now - 2 * 86400 ))" "$unit/meute-scan.timer"
+  has "scan health: ...two days old it is not" "$(_shealth on)" "has not succeeded for 48h"
+  _sstate -
+  has "scan health: nor with a state that never succeeded" "$(_shealth on)" "has not succeeded for 48h"
+
+  _sstate $(( now - 60 ))
+  out="$(_shealth on STUB_IDLE=meute-scan.timer)"; all+="$out"
+  has "scan health: an unarmed scan timer" "$out" "meute-scan.timer is not armed"
+  out="$(_shealth bad)"; rc=$?; all+="$out"
+  is  "scan health: an invalid section is a problem" "$rc" "1"
+  has "scan health: ...said without its contents" "$out" "the scan: section of the manifest is invalid"
+  printf 'not json' > "$state/scan.json"
+  out="$(_shealth on)"; all+="$out"
+  has "scan health: an unreadable state" "$out" "state/scan.json cannot be read"
+  is  "scan health: ...is left alone" "$(cat "$state/scan.json")" "not json"
+  hasnt "scan health: no line names a repository (D4)" "$all" "zorblax"
+  _sstate $(( now - 30 * 86400 )) $(( now - 90000 ))
+  out="$(_shealth plain STUB_IDLE=meute-scan.timer)"; rc=$?
+  is "scan health: without scan: nothing is checked" "$rc:$out" "0:"
+  out="$(_shealth plain STUB_IDLE=all)"
+  hasnt "scan health: ...not even the timer" "$out" "meute-scan"
+
+  _sdoctor() {   # <manifest> [env...]
+    local manifest="$1"; shift
+    env PATH="$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" MEUTE_MANIFEST="$root/${manifest}.yaml" \
+      "$@" "$root/bin/meute" doctor 2>&1
+  }
+  : > "$unit/meute-daily.timer"
+  out="$(_sdoctor on)"
+  has "scan doctor: reports the section" "$out" "scan: configured"
+  # doctor lists timers only on a host without cron: hide crontab from it.
+  _ssystemd() {   # <manifest> [env...]
+    local manifest="$1"; shift
+    env PATH="$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" MEUTE_MANIFEST="$root/${manifest}.yaml" "$@" \
+      bash -c 'source "$1"; command() { [[ "$*" != "-v crontab" ]] || return 1; builtin command "$@"; }; cmd_doctor' \
+      _ "$root/bin/meute" 2>&1
+  }
+  has "scan doctor: reports the timer" "$(_ssystemd on)" "meute-scan.timer armed"
+  has "scan doctor: ...and an unarmed one" "$(_ssystemd on STUB_IDLE=meute-scan.timer)" "meute-scan.timer is enabled on disk but NOT armed"
+  hasnt "scan doctor: no scan timer without scan:" "$(_ssystemd plain)" "meute-scan"
+  has "scan doctor: reports an invalid section" "$(_sdoctor bad)" "scan.exclude"
+  _scan_section "$root" unsent '{notify: counts}'
+  has "scan doctor: warns of a notification nothing can send" "$(_sdoctor unsent)" "scan.notify is set but policy.alert_cmd is empty"
+  out="$(_sdoctor plain)"
+  hasnt "scan doctor: says nothing about the section without one" "$out" "scan: "
+  hasnt "scan doctor: ...nor about a scan timer" "$out" "meute-scan"
 }
 
 
@@ -6319,6 +6522,8 @@ test_unit_path_line
 test_dedup_dirs
 test_timer_arming
 test_install_timers
+test_scan_units
+test_scan_health
 test_pause
 test_hold_extend
 test_engines

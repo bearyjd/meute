@@ -369,6 +369,20 @@ tasks:
 #     tasks: [gh-triage]
 #     account: your-github-login
 
+# `meute scan` lists every open issue and PR in the repositories you own, reach
+# through an organisation or collaborate on, and says what is new. No model and
+# no quota; it reads only. The command works without this section; the hourly
+# timer (`meute install-timers`) and the notification need it. `scan: {}` takes
+# every default. The result, state/scan.json, names private repos: local only.
+# scan:
+#   account: your-github-login    # recommended: the same meaning as under triage:
+#   include: ["*/*"]              # owner/name globs (* and ?), case aside
+#   exclude: ["acme/legacy-*", "*/*-mirror"]   # wins over include
+#   calendar: hourly              # OnCalendar of meute-scan.timer
+#   notify: counts                # new items from other people, through
+#                                 # policy.alert_cmd: counts names no repository,
+#                                 # detail names them. Leave out for none.
+
 repos: []
 
 # - name: netlens-android              # [a-z0-9._-]; used in branch and report paths

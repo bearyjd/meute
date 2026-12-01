@@ -8,6 +8,8 @@ with jq instead of splitting fields by hand.
 Subcommands
     validate <manifest>              -- schema check; exit 2 and explain on failure
     policy   <manifest>              -- policy block as a single JSON object
+    scan     <manifest>              -- scan: section merged with its defaults, as one JSON
+                                        object with configured true|false; exit 2 if invalid
     queue    <manifest> <slot>       -- candidate work items, one JSON object per line
     plan-queue <manifest> <file> <slot>
                                       -- validated, read-only entries staged by `meute plan --enqueue`
@@ -122,6 +124,18 @@ POLICY_DEFAULTS = {
     "weekly_calendar": "Sat *-*-* 04:41:00",
 }
 
+# The opt-in `scan:` section (lib/scan.py). Its presence opts in; every key has a
+# default. An owner/name glob: only `*` and `?`, each half matched on its own.
+SCAN_DEFAULTS = {
+    "account": None,
+    "include": ["*/*"],
+    "exclude": [],
+    "calendar": "hourly",
+    "notify": None,
+}
+SCAN_PATTERN = re.compile(r"[A-Za-z0-9_.*?-]+/[A-Za-z0-9_.*?-]+")
+SCAN_NOTIFY = ("counts", "detail")
+
 ENTRY_DEFAULTS = {
     "engine": "claude",
     "model": "sonnet",
@@ -211,6 +225,58 @@ def merged_policy(data: dict) -> dict:
         if not isinstance(value, str) or not value.strip() or "\n" in value:
             raise ManifestError(f"policy.{key}: must be a one-line systemd OnCalendar string")
     return policy
+
+
+def checked_scan(data: dict) -> dict:
+    """The scan: section over its defaults. `configured` is the key's presence:
+    `scan: {}` opts in, and is falsy in Python.
+
+    Values are never echoed: an account may be a token pasted in the wrong place.
+    """
+    scan = {"configured": "scan" in data, **SCAN_DEFAULTS}
+    if not scan["configured"]:
+        return scan
+    supplied = data["scan"]
+    if not isinstance(supplied, dict):
+        raise ManifestError("scan: must be a mapping (write `scan: {}` for the defaults)")
+    for key in supplied:
+        # A misspelt exclude: or account: would widen the scan or unpin it.
+        if key not in SCAN_DEFAULTS:
+            raise ManifestError(
+                f"scan.{key}: unknown field (known: {', '.join(SCAN_DEFAULTS)})")
+    scan.update(supplied)
+    account = scan["account"]
+    if "account" in supplied and (not isinstance(account, str) or not LOGIN.fullmatch(account)):
+        raise ManifestError(
+            "scan.account: must be a GitHub login, as `gh auth status` shows it "
+            "(quote one that is all digits)")
+    for key in ("include", "exclude"):
+        patterns = scan[key]
+        if not isinstance(patterns, list) or not all(
+                isinstance(item, str) and SCAN_PATTERN.fullmatch(item) for item in patterns):
+            raise ManifestError(
+                f"scan.{key}: must be a list of owner/name patterns "
+                "(letters, digits, _ . - and the wildcards * ?)")
+    if not scan["include"]:
+        raise ManifestError(
+            'scan.include: an empty list would scan nothing (leave it out for ["*/*"])')
+    calendar = scan["calendar"]
+    # Shape only; install-timers runs `systemd-analyze calendar` on it.
+    if not isinstance(calendar, str) or not calendar.strip() or "\n" in calendar:
+        raise ManifestError("scan.calendar: must be a one-line systemd OnCalendar string")
+    if "notify" in supplied and scan["notify"] not in SCAN_NOTIFY:
+        raise ManifestError("scan.notify: must be counts or detail (leave it out for none)")
+    return scan
+
+
+def warn(message: str) -> None:
+    sys.stderr.write(f"meute/manifest: warning: {message}\n")
+
+
+def warn_unsendable_scan(data: dict, scan: dict) -> None:
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    if scan["notify"] and not policy.get("alert_cmd"):
+        warn("scan.notify is set but policy.alert_cmd is empty: nothing will be sent")
 
 
 def merged_defaults(data: dict) -> dict:
@@ -785,7 +851,13 @@ def cmd_validate(args: list) -> int:
     merged_policy(data)
     unknown = unknown_policy_keys(data)
     if unknown:
-        sys.stderr.write(f"meute/manifest: warning: unknown policy key(s): {', '.join(unknown)}\n")
+        warn(f"unknown policy key(s): {', '.join(unknown)}")
+    # A warning, not a failure: a read-only side feature must not stop the fleet.
+    # `meute scan` and `install-timers` do refuse an invalid section.
+    try:
+        warn_unsendable_scan(data, checked_scan(data))
+    except ManifestError as error:
+        warn(f"{error} -- the fleet runs without it; meute scan and install-timers refuse it")
     entries = [entry for slot in VALID_SLOTS for entry in build_queue(data, slot, root)]
     # A stranded state/stages row is not a reason to refuse the manifest, but
     # validate is the one step that runs exactly once per fire, so this is
@@ -803,6 +875,14 @@ def cmd_unknown_policy_keys(args: list) -> int:
 def cmd_policy(args: list) -> int:
     data = load(args[0])
     print(json.dumps(merged_policy(data)))
+    return 0
+
+
+def cmd_scan_config(args: list) -> int:
+    data = load(args[0])
+    scan = checked_scan(data)
+    warn_unsendable_scan(data, scan)
+    print(json.dumps(scan))
     return 0
 
 
@@ -932,6 +1012,7 @@ COMMANDS = {
     "policy-effective": (cmd_policy_effective, 1),
     "policy-check": (cmd_policy_check, 3),
     "unknown-policy-keys": (cmd_unknown_policy_keys, 1),
+    "scan": (cmd_scan_config, 1),
     "queue": (cmd_queue, 2),
     "plan-queue": (cmd_plan_queue, 3),
     "render": (cmd_render, 1),

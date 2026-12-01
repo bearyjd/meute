@@ -158,7 +158,9 @@ class Gh:
             return {self.scrub(key): self.scrub(item) for key, item in value.items()}
         return value
 
-    def run(self, *args: str) -> str:
+    def call(self, *args: str) -> tuple[int, str, str]:
+        """(exit status, stdout, stderr), whatever the status, without the pinned
+        token. GhError when gh gave no status at all."""
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise GhError("collection time budget spent")
@@ -171,10 +173,15 @@ class Gh:
             raise GhError("timed out") from exc
         except OSError as exc:
             raise GhError(f"could not run gh: {exc.strerror}") from exc
-        if done.returncode != 0:
-            lines = self.hide(done.stderr).strip().splitlines()
-            raise GhError(one_line(lines[0] if lines else f"gh exited {done.returncode}"))
-        return self.hide(done.stdout)
+        return done.returncode, self.hide(done.stdout), self.hide(done.stderr)
+
+    def run(self, *args: str) -> str:
+        """The output of one call that has to succeed."""
+        code, out, err = self.call(*args)
+        if code != 0:
+            lines = err.strip().splitlines()
+            raise GhError(one_line(lines[0] if lines else f"gh exited {code}"))
+        return out
 
     @staticmethod
     def parse_object(raw: str) -> dict:
@@ -221,18 +228,24 @@ class Coverage:
         return "partial" if self.unread or self.limited else "complete"
 
 
-def enumerate_repos(gh: Gh, cov: Coverage,
-                    account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
-    """(login, owners, {owner/repo: private}, org list status)."""
+def identify(gh: Gh, account: str | None, *extra: str) -> str:
+    """The login this run's calls authenticate as: the pinned one, if one is."""
     try:
         # A fixed GET; the one thing no `gh ... list` command says.
-        login = gh.run("api", "user", "--jq", ".login").strip()
+        login = gh.run("api", "user", "--jq", ".login", *extra).strip()
     except GhError as exc:
         raise Fatal(f"gh could not identify the authenticated user: {exc}") from exc
     if not OWNER_RE.fullmatch(login):
         raise Fatal("gh returned no usable login")
     if account is not None and login.casefold() != account.casefold():
         raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
+    return login
+
+
+def enumerate_repos(gh: Gh, cov: Coverage,
+                    account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
+    """(login, owners, {owner/repo: private}, org list status)."""
+    login = identify(gh, account)
     orgs, org_status = [], "ok"
     try:
         lines = gh.run("org", "list", "--limit", str(LIMIT)).split()

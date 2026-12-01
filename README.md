@@ -88,7 +88,9 @@ within twice the daily cadence, no `status=ok` for 3 days, 3 errors in a row,
 an automatic (rate-limit) hold, the run lock held by a live run past the unit's
 timeout, a timer not armed or lingering off, `state/` under `policy.min_free_mb`,
 leftovers of killed runs, a quota snapshot over a day old, a policy override in
-force. A healthy fleet prints nothing. `install-timers` also writes
+force, and, with a `scan:` section, the
+[repository scan](#scanning-open-issues-and-prs) stopping. A healthy fleet prints
+nothing. `install-timers` also writes
 `meute-health.timer` (hourly, `meute health --alert`) and adds
 `OnFailure=meute-alert.service` to both run units. Under `--alert` the text goes
 on stdin to `policy.alert_cmd`, a command line you choose; empty (the default)
@@ -96,7 +98,7 @@ sends nothing. The text never names a repository. For example:
 
 ```yaml
 policy:
-  alert_cmd: "notify-send 'meute' \"$(cat)\""     # or: curl -s --data-binary @- https://ntfy.sh/<topic>
+  alert_cmd: "notify-send 'meute' \"$(cat)\""     # or: curl -fsS --data-binary @- https://ntfy.sh/<topic>
 ```
 
 Turn it off with `systemctl --user disable --now meute-health.timer`.
@@ -205,7 +207,8 @@ public and private (forks and archived repos skipped), and files the open issues
 and PRs that need you as findings, so they show up in `meute findings` and the
 inbox. Forks and collaborator repos are not triaged: the ones a GitHub search
 turns up are named under the report's *Coverage*, and any it does not turn up are
-not seen at all.
+not seen at all. To list every open issue and PR, forks and collaborator repos
+included, use [`meute scan`](#scanning-open-issues-and-prs), which needs no model.
 
 ```yaml
 # repos.local.yaml
@@ -320,6 +323,182 @@ run supersedes earlier findings it no longer raises.
 
 Reports name your private repos' issues and PRs. `reports/*/` is gitignored;
 never force-add `reports/github/`.
+
+## Scanning open issues and PRs
+
+`meute scan` lists every open issue and pull request in the repositories you own,
+reach through an organisation or collaborate on, private repositories and forks
+included, and says what is new since you last looked. A fixed script
+(`lib/scan.py`) does it: no model, no quota, and only reads. It ignores
+`meute pause`, the quota gates and the run lock.
+
+```sh
+./bin/meute scan            # scan, then: New, Activity, No longer open, the rest, Coverage
+./bin/meute scan --new      # scan, then the new items and Coverage
+./bin/meute scan --json     # the same scan as one JSON document (also with --new)
+./bin/meute scan --notify   # the timer's form: a summary, then the notification
+```
+
+Every invocation reads GitHub; there is no cached view. Within each section other
+people come first, then bots, then you, newest first. Each item shows who opened
+it, its age and idle days and, for a PR, draft, review state, whether your review
+is requested and the check state. Titles and logins are other people's text, so
+control, escape and direction characters are removed before they are kept or
+printed.
+
+The JSON has `version`, `account`, `started`, `verdict`, `coverage` and `items`,
+each with `repo`, `private`, `fork`, `number`, `kind` (`issue` or `pr`), `url`,
+`title`, `author`, `who` (`other`, `bot` or `us`: the login that scanned; your
+other accounts count as other people), `created`, `updated`, `age_days`, `draft`,
+`review`, `review_requested` (your login by name; team requests are not
+resolved), `checks`, `new`, `found_this_scan`, `changes`, `closed_at` and `as_of`.
+
+### Enable it
+
+The command needs no configuration. The timer, the notification and the health
+checks need a `scan:` section in your manifest:
+
+```yaml
+# repos.local.yaml
+scan:
+  account: your-github-login   # recommended: see "Which account" under triage
+  include: ["*/*"]             # the default; owner/name globs (* and ?), case aside
+  exclude: ["acme/legacy-*", "*/*-mirror"]   # default none; wins over include
+  calendar: hourly             # OnCalendar for the timer; the default
+  notify: counts               # counts | detail; leave out to send nothing
+policy:
+  alert_cmd: "curl -fsS --data-binary @- https://ntfy.sh/<topic>"
+```
+
+`scan: {}` takes every default. Then:
+
+```sh
+./bin/meute scan                 # the first scan is the baseline: nothing is "new"
+./bin/meute install-timers       # adds meute-scan.service and meute-scan.timer
+```
+
+`account:` means what it means on a [`triage:` entry](#early-github-triage):
+the scan's `gh` calls run as that login whichever one `gh` has active, with the
+same limits. Without it the scan uses whatever `gh` resolves. Either way the state
+belongs to one account: a scan authenticating as another login is refused and the
+state is left as it is (move `state/scan.json` aside to start a new baseline; a
+renamed account needs that too).
+
+`include` and `exclude` match the owner and the name separately, so `*` never
+crosses the `/`. Archived repositories and those GitHub has disabled are always
+left out. Belonging to an organisation brings in every repository of it that your
+token can see, which in a large one may be many: `exclude:` is the remedy.
+
+A mistake in `scan:` does not stop the fleet: `run.sh --validate` only warns.
+`meute scan` and `install-timers` refuse it before doing anything, and `health`
+and `doctor` report it. Removing the section and running `install-timers` again
+disables and removes the scan units.
+
+### New, activity, no longer open
+
+- **New**: an item filed since its repository came into view and not yet shown to
+  you. It stays new until `meute scan` or `meute scan --new` prints it **to a
+  terminal**. The timer, `--json`, a pipe, a redirect and a script never mark
+  anything as seen (a plain run says so on stderr). For the strict "since the
+  previous scan" view, read `found_this_scan` in the JSON.
+- **Activity**: a known item with a later update, or a change of check state,
+  review state, review request or draft state; also a reopened item, and an older
+  one that was moved in. Changes accumulate until shown.
+- **No longer open**: closed, merged, deleted or moved. Listed until shown, for at
+  most 14 days. An item that comes back is activity, never new again.
+
+The first scan is the baseline and announces nothing. So does the backlog of a
+repository that comes into view later: a newly joined organisation, or a
+repository you stop excluding or unarchive.
+
+### What a failed read does
+
+An item is called closed only when its repository was read completely. A failed,
+rate-limited or truncated read (at most 2,000 open issues and 1,000 open PRs are
+read per repository, newest first) applies what it did read, closes nothing, and
+shows the rest `(as of <date>)`. Item numbers are never forgotten, so nothing is
+announced twice, and an item filed during an outage is announced when it is first
+read. The verdict is `complete`, `partial` or `failed`.
+
+**Coverage** is part of every report, by name: repositories left out by choice
+(archived, disabled, excluded, not included) and by failure (with the age of what
+is shown), listings that stopped short, organisations whose listing failed or was
+empty, results withheld by single sign-on, and what the token's scopes leave out.
+The timer's summary carries the failures, organisations and token lines only.
+A repository that disappears from a complete listing is named as no longer listed,
+and its history is kept in case it returns. While the listing is incomplete (a
+token without the `repo` scope and unauthorised single sign-on included),
+nothing is taken to be gone, so a deleted repository stays shown as unread until
+the listing is whole again. Only repositories the token can see are covered: an
+organisation that restricts it may not appear at all. Issues and PRs you opened in
+other people's repositories are not covered.
+
+Exit status: 0 scanned (`complete` or `partial`); 1 failed (configuration, login,
+pin or state; no repository listing; or nothing readable); 2 usage; 11 another
+scan held the lock for 600 s. A failed scan marks nothing as seen.
+
+### Notification
+
+With `notify:` set, each new item opened by someone else (not a bot, not you) is
+queued when it is first found, whether or not you have looked at it.
+`meute scan --notify` sends the queue to `policy.alert_cmd` on stdin, the same
+command `health` uses, with a 60 s limit:
+
+- `counts` names no repository:
+  `meute scan: 3 new items from other people (2 issues, 1 PR) in 2 repositories. See: meute scan`
+- `detail` sends one line per item, `owner/repo#12 issue by login <url>`, oldest
+  first, 50 per message with the rest on later runs. Titles are never sent. This
+  puts your private repository names on your transport.
+
+Items leave the queue only when the command exits 0, so **make it exit non-zero
+when it fails to send**: `curl -fsS`, not `curl -s`, which exits 0 on an HTTP
+error and would drop the message. A message is never repeated, except that a crash
+or a timeout after the command already sent it can send it once more. Without
+`notify:`, nothing is queued, so enabling it later sends no backlog; removing it
+drops what was queued.
+
+### Timer and health
+
+`meute-scan.timer` runs `meute scan --notify` on `scan.calendar` (a missed slot
+runs at next boot; start jitter 5 minutes). Its output, which names repositories,
+goes to your journal: `journalctl --user -u meute-scan`. With a `scan:` section,
+`meute health` also reports an invalid section, an unarmed scan timer, no
+successful scan for 24 h (or three times the calendar's longest gap, if that is
+more), repositories not read completely for over 24 h (a count, no names) and an
+unreadable state. A failing `alert_cmd` is noted in the journal only.
+
+### Cost
+
+One scan of *N* repositories makes, in REST requests (limit 5,000 an hour): 1 for
+your login, 1 for your organisations, 1 per 100 repositories listed, and 1 per
+100 per organisation (at least 1 each). In GraphQL calls (limit 5,000 points an
+hour): 1 per 50 repositories to count what is open, then the items. A call
+carries up to 20 lists (one repository's open issues, or its open PRs), weighing
+at most 200 with an issue as 1 and a PR as 4; a list past 100 issues or 50 PRs takes
+a further call per page. For about 100 repositories with a few
+hundred open items that is an estimated 15 calls and under 15 points, well under
+1% of either limit hourly. Measured on 79 public repositories with 2,532 open
+items: 37 GraphQL calls, 39 points, 70 to 95 s. A repository at both caps costs
+about 40 calls by itself.
+
+The scan keeps 1,000 GraphQL points in reserve, stops at a rate limit, spends at
+most 600 s, and reads the repositories tried longest ago first, so one that always
+fails cannot starve the others.
+
+### State, and triage
+
+`state/scan.json` (owner-only, replaced whole on each write) holds the account, the
+repository names, item titles and logins, and the unsent notifications. It names
+private repositories: it is covered by the `state/*` ignore rule, so never
+force-add it. Moving it aside starts a new baseline.
+
+`meute scan` and the [`gh-triage` task](#early-github-triage) are independent.
+Triage has a model judge severity over the source repositories you and your orgs
+own and files findings in the inbox; it costs quota and runs when the rotation
+reaches it. The scan lists everything open across a wider set, hourly, with no
+judgement, no findings and no inbox entry. They share the `gh` wrapper and the
+pin, not configuration or state: `scan.account` is separate from the triage
+entry's `account:`, so set both alike.
 
 ## Triage
 
@@ -801,6 +980,7 @@ runners, linters, scanners) may have output options of their own.
 - `reports/<repo>/<task>-<date>.md` — the report, with a metadata header
 - `state/log` — one line per invocation, including every skip
 - `state/cursor` — round-robin position and lens rotation counters
+- `state/scan.json` — what [`meute scan`](#scanning-open-issues-and-prs) has seen
 
 ```
 2026-08-28T15:22:54-04:00	week=2026-35	slot=weekly	status=ok	kind=personal

@@ -1,0 +1,1427 @@
+#!/usr/bin/env python3
+"""`meute scan`: every open issue and pull request in scope, without a model.
+
+Scope is every repository the account owns, reaches through an organisation or
+collaborates on, narrowed by the manifest's `scan:` patterns. GitHub is only
+ever read, through the same gh wrapper and account pin as lib/gh_triage.py.
+Every command line is built from constants, integers, names matched against a
+strict pattern and gh's own cursors; third-party text reaches neither a command
+line nor, unfiltered, the state or the terminal.
+
+What is new since last time is kept in state/scan.json. An item is called closed
+only when its repository was read completely, and an item number is never
+forgotten, so a read that failed, was rate limited or stopped short cannot lose
+an item or announce it twice.
+
+Usage:
+    scan.py run --state-dir DIR --config JSON --out DIR [--new] [--json] [--notify]
+    scan.py clear --state-dir DIR --acks FILE
+    scan.py pending|delivered --state-dir DIR --config JSON
+    scan.py health --state-dir DIR
+
+`--config` is what `manifest.py scan` prints. `run` writes <out>/text (what
+lib/scan.sh prints) and <out>/ack.json (the marks to clear once that text has
+reached a terminal). Exit 0 scanned, 1 failed, 3 failed with a state that must
+not be touched. The caller holds state/scan.lock around every command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from collections import deque
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+import gh_triage
+from gh_triage import OWNER_RE, REPO_RE, Fatal, Gh, GhError, one_line
+
+STATE_NAME = "scan.json"
+VERSION = 1
+BUDGET = 600
+
+SOURCE_PAGES = 50                   # of 100 repositories, per listing source
+COUNTS_BATCH = 50
+ISSUE_PAGE, PR_PAGE, MIN_PAGE = 100, 50, 10
+ISSUE_CAP, PR_CAP = 2000, 1000      # open items read per repository
+# One items query: a pull request node costs GitHub about four issue nodes, and
+# two repositories at 100 pull requests each answered 504.
+WEIGHT_LIMIT, UNIT_LIMIT, PR_WEIGHT = 200, 20, 4
+RESERVE = 1000                      # GraphQL points left for everything else
+FAILURES_IN_A_ROW, FAILURES_IN_ALL = 3, 30
+
+CUTOFF_MARGIN = 300                 # absorbs ordering jitter at a cutoff
+CLOSED_KEPT = 14 * 86400
+UNREAD_LIMIT = 86400                # health: unread for longer than this
+DETAIL_BATCH = 50                   # notification lines per message
+
+# Logins as GitHub writes them; anything else prints as "?".
+AUTHOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}(\[bot\])?")
+CURSOR_RE = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+# Switches that would have gh log its requests or colour what is parsed here.
+SWITCHES = ("GH_DEBUG", "DEBUG", "GH_FORCE_TTY", "CLICOLOR_FORCE")
+# Matched only against GitHub's and gh's own messages, never against data.
+RATE_TEXT = re.compile(r"api rate limit|secondary rate limit|abuse detection", re.I)
+RATE_TYPES = ("RATE_LIMITED", "RATE_LIMIT")
+GAVE_UP = "something went wrong while executing your query"
+TOO_LARGE = "RESOURCE_LIMITS_EXCEEDED"
+HTTP_RE = re.compile(r"\bHTTP (\d{3})\b")
+
+ISSUE_NODE = "number title createdAt updatedAt author{__typename login}"
+PR_NODE = (ISSUE_NODE + " isDraft reviewDecision "
+           "reviewRequests(first:10){nodes{requestedReviewer{__typename ... on User{login}}}} "
+           "latestOpinionatedReviews(first:10){nodes{state}} "
+           "commits(last:1){nodes{commit{statusCheckRollup{state}}}}")
+# A failure under one of these loses that field alone, not the item.
+SUBFIELDS = ("commits", "reviewRequests", "latestOpinionatedReviews")
+CHECKS = {"SUCCESS": "passing", "FAILURE": "failing", "ERROR": "failing", "PENDING": "pending",
+          "EXPECTED": "pending"}
+DECISIONS = ("APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED")
+
+# Left out because the manifest or GitHub says so, not because a read failed.
+BY_CHOICE = ("archived", "disabled", "excluded", "not-included")
+SECTIONS = (("new", "New"), ("activity", "Activity"), ("closed", "No longer open"),
+            ("open", "Open, unchanged"))
+WHO = {"other": 0, "bot": 1, "us": 2}
+FIXED = (
+    "Only repositories this token can see are covered.",
+    "An organisation that restricts this token (OAuth app policy, SAML SSO, fine-grained "
+    "token) may not appear at all.",
+    "Issues and PRs you opened in other people's repositories are not covered.",
+)
+REPO_KEYS = frozenset({"name", "private", "fork", "cutoff", "baselined", "read_at", "tried_at",
+                       "unread_since", "problem", "out_of_scope", "items", "done"})
+ITEM_KEYS = frozenset({"kind", "title", "author", "who", "created", "updated", "draft", "review",
+                       "requested", "checks", "found", "seen_at", "rev", "new", "changes",
+                       "closed_at"})
+QUEUED_KEYS = frozenset({"repo", "number", "kind", "author", "found"})
+
+
+class Refused(Exception):
+    """A state that must neither be used nor overwritten."""
+
+
+def now_epoch() -> int:
+    return int(os.environ.get("MEUTE_NOW") or time.time())
+
+
+def iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def epoch_of(text) -> float | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo else None
+
+
+def is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def nodes_of(connection) -> list | None:
+    nodes = mapping(connection).get("nodes")
+    return nodes if isinstance(nodes, list) else None
+
+
+def url_of(name: str, kind: str, number: int) -> str:
+    """Built here from checked parts, never taken from a response."""
+    return f"https://github.com/{name}/{'pull' if kind == 'pr' else 'issues'}/{int(number)}"
+
+
+def plural(count: int, word: str, many: str = "") -> str:
+    return f"{count} {word if count == 1 else many or word + 's'}"
+
+
+# ------------------------------------------------------------------ state ---
+
+def unreadable(why: str) -> Refused:
+    return Refused(f"state/{STATE_NAME} cannot be read ({why}); it is left as it is: "
+                   f"move state/{STATE_NAME} aside to start a new baseline")
+
+
+def well_formed(state) -> bool:
+    if not isinstance(state, dict) or state.get("version") != VERSION:
+        return False
+    shapes = (("account", str), ("baseline_at", str), ("sources", dict), ("repos", dict),
+              ("outbox", list), ("seq", int))
+    if not all(isinstance(state.get(key), kind) for key, kind in shapes):
+        return False
+    for repo in state["repos"].values():
+        if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
+                and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
+                and isinstance(repo["done"], list)):
+            return False
+        if not all(isinstance(item, dict) and ITEM_KEYS <= set(item)
+                   for item in repo["items"].values()):
+            return False
+    return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) for row in state["outbox"])
+
+
+def load(state_dir: Path) -> dict | None:
+    try:
+        raw = (state_dir / STATE_NAME).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise unreadable(str(exc.strerror)) from exc
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise unreadable("it is not JSON") from exc
+    if not well_formed(state):
+        raise unreadable("it is not a state file of this version")
+    return state
+
+
+def save(state_dir: Path, state: dict) -> None:
+    """Replace the state whole: an interrupted write leaves the old file."""
+    handle, temporary = tempfile.mkstemp(dir=state_dir, prefix=f".{STATE_NAME}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(state, out, separators=(",", ":"))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, state_dir / STATE_NAME)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    directory = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def clear_temporaries(state_dir: Path) -> None:
+    """What a killed writer left. Safe under the lock: no writer is live."""
+    for path in state_dir.glob(f".{STATE_NAME}.*"):
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+# ------------------------------------------------------------ GitHub calls ---
+
+def decoded(raw: str):
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+def first_line(text: str) -> str:
+    lines = text.strip().splitlines()
+    return one_line(lines[0]) if lines else ""
+
+
+def parse_response(raw: str) -> tuple[int, dict, str]:
+    """(status, {lower-cased header: value}, body) of `gh api -i` output."""
+    head, _, body = raw.replace("\r\n", "\n").partition("\n\n")
+    lines = head.split("\n")
+    status = re.match(r"HTTP/\S+ (\d{3})", lines[0])
+    if not status:
+        return 0, {}, ""
+    headers = {}
+    for line in lines[1:]:
+        name, colon, value = line.partition(":")
+        if colon:
+            headers[name.strip().lower()] = value.strip()
+    return int(status.group(1)), headers, body
+
+
+def alias_of(error: dict) -> str:
+    path = error.get("path")
+    return path[0] if isinstance(path, list) and path and isinstance(path[0], str) else ""
+
+
+def is_too_large(error: dict) -> bool:
+    return (TOO_LARGE in (error.get("type"), mapping(error.get("extensions")).get("code"))
+            or GAVE_UP in str(error.get("message") or "").lower())
+
+
+class Reply:
+    """One GraphQL call's answer. `failed` says why the call as a whole did not."""
+
+    def __init__(self, data=None, errors=(), failed="", split=False):
+        self.data = data or {}
+        self.errors = list(errors)
+        self.failed = failed
+        self.split = split          # worth asking again in smaller pieces
+        self.remaining = None
+
+    def outside(self, size: int) -> list:
+        """Errors that no alias of a `size`-alias call owns."""
+        aliases = {f"r{index}" for index in range(size)}
+        return [error for error in self.errors if alias_of(error) not in aliases]
+
+    def under(self, alias: str) -> list:
+        return [error for error in self.errors if alias_of(error) == alias]
+
+    def call_problem(self, size: int) -> str:
+        """Why no alias of this call can be trusted as complete, or ""."""
+        if self.failed:
+            return self.failed
+        outside = self.outside(size)
+        if outside:
+            return one_line(outside[0].get("message")) or "GitHub returned an error"
+        return ""
+
+    def too_large(self, size: int) -> set:
+        """The positions to ask again in smaller pieces."""
+        if not self.split:
+            return set()
+        named = {index for index in range(size)
+                 if any(is_too_large(error) for error in self.under(f"r{index}"))}
+        if not named or any(is_too_large(error) for error in self.outside(size)):
+            return set(range(size))
+        return named
+
+
+class Api:
+    """Every GitHub call of one scan, and the limits that end them."""
+
+    def __init__(self, gh: Gh, budget: float):
+        self.gh = gh
+        self.budget = budget
+        self.stopped = ""           # why no further call is made
+        self.failures = 0
+        self.streak = 0
+        self.reset = ""             # when GitHub says the GraphQL points return
+        self.withheld: set = set()  # organisations a single sign-on header named
+
+    def stop(self, why: str) -> None:
+        self.stopped = self.stopped or why
+
+    def rate_limit(self) -> str:
+        return "rate limit" + (f" (resets at {self.reset})" if self.reset else "")
+
+    def call(self, *args: str) -> tuple[int, str, str]:
+        spent = f"time budget ({self.budget:g} s) spent"
+        if not self.stopped and time.monotonic() >= self.gh.deadline:
+            self.stop(spent)
+        if self.stopped:
+            raise GhError(self.stopped)
+        try:
+            return self.gh.call("api", *args)
+        except GhError:
+            if time.monotonic() < self.gh.deadline:
+                raise
+            self.stop(spent)
+            raise GhError(spent) from None
+
+    def note_withheld(self, headers: dict) -> None:
+        said = headers.get("x-github-sso", "")
+        if said.startswith("partial-results"):
+            self.withheld |= set(re.findall(r"\d+", said)) or {""}
+
+    def rest(self, path: str, fields: list) -> tuple[dict, list]:
+        """(headers, rows) of one GET; GhError with the reason otherwise."""
+        args = ["-i", "-X", "GET", path, "--hostname", "github.com"]
+        for field in fields:
+            args += ["-f", field]
+        code, out, err = self.call(*args)
+        status, headers, raw = parse_response(out)
+        self.note_withheld(headers)
+        body = self.gh.scrub(decoded(raw))
+        if code == 0 and status == 200:
+            if isinstance(body, list) and all(isinstance(row, dict) for row in body):
+                return headers, body
+            raise GhError("gh returned an unexpected shape")
+        said = mapping(body).get("message")
+        said = said if isinstance(said, str) else ""
+        diagnostics = err if code else ""
+        if RATE_TEXT.search(said) or RATE_TEXT.search(diagnostics):
+            self.stop(self.rate_limit())
+        elif status == 401 or "(HTTP 401)" in diagnostics:
+            self.stop("authentication failed (HTTP 401)")
+        raise GhError(self.stopped or first_line(diagnostics) or one_line(said)
+                      or f"HTTP {status}")
+
+    def graphql(self, query: str, variables: dict) -> Reply:
+        # -f only: -F would read a value beginning "@" from a file.
+        args = ["graphql", "--hostname", "github.com", "-f", f"query={query}"]
+        for name, value in variables.items():
+            args += ["-f", f"{name}={value}"]
+        try:
+            code, out, err = self.call(*args)
+        except GhError as exc:
+            return Reply(failed=str(exc), split=str(exc) == "timed out")
+        body = mapping(self.gh.scrub(decoded(out)))
+        listed = body.get("errors")
+        errors = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+        reply = Reply(mapping(body.get("data")), errors)
+        # gh exits 1 on any GraphQL error and still prints the data it got.
+        diagnostics = err if code else ""
+        said = [str(text) for text in
+                [*(e.get("message") for e in errors), body.get("message")] if text]
+        if not reply.data or (code and not errors):
+            reply.failed = (first_line(diagnostics) or (one_line(said[0]) if said else "")
+                            or "gh returned no data")
+        limit = mapping(reply.data.get("rateLimit"))
+        if limit:
+            self.reset = one_line(limit.get("resetAt"), 30)
+            if is_count(limit.get("remaining")):
+                reply.remaining = limit["remaining"]
+        status = HTTP_RE.search(diagnostics)
+        status = int(status.group(1)) if status else 0
+        if (any(e.get("type") in RATE_TYPES for e in errors)
+                or any(RATE_TEXT.search(text) for text in [*said, diagnostics])):
+            self.stop(self.rate_limit())
+        elif status == 401:
+            self.stop("authentication failed (HTTP 401)")
+        else:
+            reply.split = (status in (502, 503, 504) or any(is_too_large(e) for e in errors)
+                           or any(GAVE_UP in text.lower() for text in [*said, diagnostics]))
+        return reply
+
+    def tally(self, reply: Reply, size: int) -> None:
+        """Count failed calls and keep the reserve, after one GraphQL answer."""
+        problem = reply.call_problem(size)
+        if reply.split:
+            self.failures += 1
+        elif problem:
+            self.failures += 1
+            self.streak += 1
+        else:
+            self.streak = 0
+        if self.streak >= FAILURES_IN_A_ROW:
+            self.stop(f"{self.streak} calls failed in a row, the last with: {problem}")
+        elif self.failures >= FAILURES_IN_ALL:
+            self.stop(f"{self.failures} failed calls in one scan")
+        elif reply.remaining is not None and reply.remaining < RESERVE:
+            self.stop(f"GraphQL rate reserve reached: {reply.remaining} points left, "
+                      f"resets at {self.reset or 'an unknown time'}")
+
+
+# ----------------------------------------------------------------- listing ---
+
+class Listing:
+    """Which repositories exist, and every way that answer may be short."""
+
+    def __init__(self):
+        self.repos: dict = {}           # REST id as text -> what the listing said
+        self.ended: set = set()         # sources listed to their end
+        self.incomplete: list = []
+        self.organisations: list = []
+        self.unusable: list = []
+        self.token: list = []
+        self.short = False              # the token itself hides repositories
+        self.answered = False           # the first page of user/repos came back
+        self.server_time = None
+
+    @property
+    def whole(self) -> bool:
+        """Whether a repository that is not here can be taken to be gone."""
+        return not self.incomplete and not self.short
+
+    def missing(self, source: str, why: str) -> None:
+        self.incomplete.append(
+            f"listing incomplete ({source}, {why}): repositories may be missing")
+
+    def add(self, source: str, rows: list, why: str) -> None:
+        if why:
+            self.missing(source, why)
+        else:
+            self.ended.add(source)
+        for row in rows:
+            number, name = row.get("id"), row.get("full_name")
+            if not is_count(number):
+                self.unusable.append("a listed repository had no usable id")
+                continue
+            held = self.repos.get(str(number))
+            if held:
+                held["sources"].add(source)
+                continue
+            usable = isinstance(name, str) and bool(REPO_RE.fullmatch(name))
+            self.repos[str(number)] = {
+                "name": name if usable else one_line(name, 100) or "?", "usable": usable,
+                "sources": {source},
+                **{flag: bool(row.get(flag))
+                   for flag in ("private", "fork", "archived", "disabled")}}
+
+
+def read_source(api: Api, path: str, fields: list) -> tuple[list, dict, str]:
+    """(rows, the first page's headers, why the source was not listed to its end)."""
+    rows, first = [], {}
+    for page in range(1, SOURCE_PAGES + 1):
+        try:
+            headers, part = api.rest(path, [*fields, "per_page=100", f"page={page}"])
+        except GhError as exc:
+            return rows, first, f"after page {page - 1}: {exc}"
+        rows += part
+        first = first or headers
+        # A filtered page can be short with more to come: only Link says.
+        if 'rel="next"' not in headers.get("link", ""):
+            return rows, first, ""
+    return rows, first, f"after page {SOURCE_PAGES}: more pages than the scan follows"
+
+
+def list_repositories(api: Api) -> Listing:
+    """The union of user/repos and every organisation's own listing: GitHub
+    documents the first as repositories with explicit permission only."""
+    found = Listing()
+    ordered = ["sort=created", "direction=asc"]
+    rows, _, why = read_source(api, "user/orgs", [])
+    if why:
+        found.missing("organisations", why)
+        found.organisations.append(f"organisation check failed ({why})")
+    organisations = []
+    for row in rows:
+        login = row.get("login")
+        if isinstance(login, str) and OWNER_RE.fullmatch(login):
+            organisations.append(login)
+        else:
+            found.missing("organisations", "an unusable organisation name")
+            found.organisations.append("an organisation with an unusable name was not listed")
+    rows, headers, why = read_source(
+        api, "user/repos", ["affiliation=owner,collaborator,organization_member", *ordered])
+    found.answered = bool(headers)
+    found.add("user", rows, why)
+    if not found.answered:
+        return found
+    try:
+        found.server_time = parsedate_to_datetime(headers["date"]).timestamp()
+    except (KeyError, TypeError, ValueError, IndexError):
+        pass
+    if "x-oauth-scopes" not in headers:
+        found.token.append("fine-grained or app token: only repositories granted to it are "
+                           "listed, and organisations may not be")
+    elif "repo" not in {scope.strip() for scope in headers["x-oauth-scopes"].split(",")}:
+        found.token.append("token lacks the repo scope: private repositories are not listed")
+        found.short = True
+    for login in dict.fromkeys(organisations):
+        rows, _, why = read_source(api, f"orgs/{login}/repos", ["type=all", *ordered])
+        found.add(f"org:{login}", rows, why)
+        if why:
+            found.organisations.append(f"{login}: listing failed ({why})")
+        elif not rows:
+            found.organisations.append(f"{login}: the listing returned no repositories")
+    if api.withheld:
+        found.short = True
+        found.organisations.append(
+            f"results of {len(api.withheld)} organisation(s) were withheld: single sign-on is "
+            "not authorised for this token")
+    return found
+
+
+# ----------------------------------------------------------------- reading ---
+
+class Target:
+    """One in-scope repository and what this scan read of it."""
+
+    def __init__(self, key: str, name: str, tried: str | None):
+        self.key, self.name, self.tried = key, name, tried
+        self.attempted = False      # asked for, successfully or not
+        self.counted = False
+        self.problem = ""
+        self.units: list = []
+
+    @property
+    def complete(self) -> bool:
+        return self.counted and all(unit.done and not unit.problem for unit in self.units)
+
+    @property
+    def items(self) -> dict:
+        return {number: item for unit in self.units for number, item in unit.items.items()}
+
+    @property
+    def why(self) -> str:
+        return self.problem or next((u.problem for u in self.units if u.problem), "")
+
+
+class Unit:
+    """One connection (issues or pull requests) of one repository."""
+
+    def __init__(self, target: Target, field: str, count: int):
+        self.target, self.field, self.count = target, field, count
+        self.kind = "issue" if field == "issues" else "pr"
+        self.page = ISSUE_PAGE if self.kind == "issue" else PR_PAGE
+        self.cursor = ""
+        self.items: dict = {}       # every intact node read, by number
+        self.seen: set = set()      # the numbers of the pages that were accepted
+        self.damaged = False
+        self.done = False
+        self.problem = ""
+
+    @property
+    def cap(self) -> int:
+        return ISSUE_CAP if self.kind == "issue" else PR_CAP
+
+    @property
+    def label(self) -> str:
+        return "issues" if self.kind == "issue" else "PRs"
+
+    @property
+    def size(self) -> int:
+        """`first:` of the next page."""
+        wanted = self.cap - len(self.seen) if self.cursor else self.count
+        return max(1, min(self.page, wanted))
+
+    @property
+    def weight(self) -> int:
+        return self.size * (1 if self.kind == "issue" else PR_WEIGHT)
+
+    def shrink(self) -> bool:
+        size = self.size
+        if size <= MIN_PAGE:
+            return False
+        self.page = max(MIN_PAGE, size // 2)
+        return True
+
+
+def query_of(batch: list, selections: list, cursors: dict) -> tuple[str, dict]:
+    """(query, variables) naming each repository through variables only."""
+    variables, parts = {}, []
+    for index, (target, selection) in enumerate(zip(batch, selections)):
+        variables[f"o{index}"], variables[f"n{index}"] = target.name.split("/", 1)
+        parts.append(f"r{index}:repository(owner:$o{index},name:$n{index})"
+                     f"{{databaseId nameWithOwner {selection}}}")
+    variables.update(cursors)
+    declared = ",".join(f"${name}:String!" for name in variables)
+    return (f"query({declared}){{{' '.join(parts)} rateLimit{{cost remaining resetAt}}}}",
+            variables)
+
+
+def counts_query(batch: list) -> tuple[str, dict]:
+    selection = "issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount}"
+    return query_of(batch, [selection] * len(batch), {})
+
+
+def items_query(batch: list) -> tuple[str, dict]:
+    selections, cursors = [], {}
+    for index, unit in enumerate(batch):
+        unit.target.attempted = True
+        after = ""
+        if unit.cursor:
+            cursors[f"c{index}"], after = unit.cursor, f",after:$c{index}"
+        node = ISSUE_NODE if unit.kind == "issue" else PR_NODE
+        selections.append(
+            f"{unit.field}(states:OPEN,first:{unit.size}{after},"
+            "orderBy:{field:CREATED_AT,direction:DESC})"
+            f"{{totalCount pageInfo{{hasNextPage endCursor}} nodes{{{node}}}}}")
+    return query_of([unit.target for unit in batch], selections, cursors)
+
+
+def repository_in(reply: Reply, alias: str, target: Target) -> tuple[dict, str]:
+    """The repository the alias answered with, if it is the one that was listed:
+    GraphQL follows renames, and a reused name resolves to another repository."""
+    node = reply.data.get(alias)
+    if not isinstance(node, dict):
+        return {}, "no data returned for it"
+    if (node.get("databaseId") != int(target.key)
+            or str(node.get("nameWithOwner")).casefold() != target.name.casefold()):
+        return {}, "GitHub answered for another repository (renamed or replaced)"
+    return node, ""
+
+
+def message_of(errors: list) -> str:
+    return (one_line(errors[0].get("message")) or "GitHub returned an error") if errors else ""
+
+
+def accept_counts(api: Api, reply: Reply, size: int, index: int, target: Target,
+                  retrying: bool) -> bool:
+    if retrying:
+        return False
+    node, identity = repository_in(reply, f"r{index}", target)
+    why = reply.call_problem(size) or message_of(reply.under(f"r{index}")) or identity
+    counts = [mapping(node.get(field)).get("totalCount")
+              for field in ("issues", "pullRequests")]
+    if not why and not all(is_count(count) for count in counts):
+        why = "the counts did not answer"
+    if why:
+        target.attempted = True
+        target.problem = api.stopped or why
+        return False
+    target.counted = True
+    target.units = [Unit(target, field, count)
+                    for field, count in zip(("issues", "pullRequests"), counts) if count]
+    # Nothing to fetch: this repository has had its turn.
+    target.attempted = not target.units
+    return False
+
+
+def review_of(node: dict, lost: set) -> str:
+    decision = node.get("reviewDecision")
+    if decision:
+        return decision.lower() if decision in DECISIONS else "unknown"
+    opinions = nodes_of(node.get("latestOpinionatedReviews"))
+    if "latestOpinionatedReviews" in lost or opinions is None:
+        return "unknown"
+    states = {mapping(opinion).get("state") for opinion in opinions}
+    for state in ("CHANGES_REQUESTED", "APPROVED"):
+        if state in states:
+            return state.lower()
+    return "none"
+
+
+def requested_of(node: dict, lost: set, me: str) -> bool | None:
+    asked = nodes_of(node.get("reviewRequests"))
+    if "reviewRequests" in lost or asked is None:
+        return None
+    reviewers = [mapping(mapping(row).get("requestedReviewer")) for row in asked]
+    return any(r.get("__typename") == "User"
+               and str(r.get("login")).casefold() == me.casefold() for r in reviewers)
+
+
+def checks_of(node: dict, lost: set) -> str:
+    commits = nodes_of(node.get("commits"))
+    if "commits" in lost or commits is None:
+        return "unknown"
+    if not commits:
+        return "none"
+    commit = mapping(mapping(commits[-1]).get("commit"))
+    if "statusCheckRollup" not in commit:
+        return "unknown"
+    rollup = commit["statusCheckRollup"]
+    if rollup is None:
+        return "none"
+    return CHECKS.get(str(mapping(rollup).get("state")), "unknown")
+
+
+def parse_item(kind: str, node, lost: set, me: str) -> dict | None:
+    """One node as the state keeps it, or None for a damaged one."""
+    if not isinstance(node, dict):
+        return None
+    number, title = node.get("number"), node.get("title")
+    created, updated = epoch_of(node.get("createdAt")), epoch_of(node.get("updatedAt"))
+    if not (is_count(number) and number and isinstance(title, str)
+            and created is not None and updated is not None):
+        return None
+    author = node.get("author")
+    if author is None:
+        login, who = "ghost", "other"
+    elif isinstance(author, dict) and isinstance(author.get("login"), str):
+        said = author["login"]
+        login = said if AUTHOR_RE.fullmatch(said) else "?"
+        if said.casefold() == me.casefold():
+            who = "us"
+        elif author.get("__typename") == "Bot" or said.endswith("[bot]"):
+            who = "bot"
+        else:
+            who = "other"
+    else:
+        return None
+    item = {"number": number, "kind": kind, "title": one_line(title), "author": login,
+            "who": who, "created": iso(created), "updated": iso(updated), "draft": False,
+            "review": "", "requested": False, "checks": ""}
+    if kind == "pr":
+        if not isinstance(node.get("isDraft"), bool):
+            return None
+        item.update(draft=node["isDraft"], review=review_of(node, lost),
+                    requested=requested_of(node, lost, me), checks=checks_of(node, lost))
+    return item
+
+
+def read_nodes(unit: Unit, nodes: list, errors: list, me: str) -> tuple[set, bool]:
+    """Keep every intact node. (their numbers, whether any node was damaged)."""
+    numbers, damaged = set(), False
+    for position, node in enumerate(nodes):
+        lost, spoiled = set(), False
+        for error in errors:
+            path = error.get("path")
+            if path[1:4] != [unit.field, "nodes", position]:
+                continue
+            if len(path) > 4 and path[4] in SUBFIELDS and not is_too_large(error):
+                lost.add(path[4])
+            else:
+                spoiled = True
+        item = None if spoiled else parse_item(unit.kind, node, lost, me)
+        if item is None:
+            damaged = True
+        else:
+            number = item.pop("number")
+            unit.items[number] = item
+            numbers.add(number)
+    return numbers, damaged
+
+
+def in_a_node(error: dict, field: str) -> bool:
+    path = error.get("path")
+    return len(path) > 3 and path[1:3] == [field, "nodes"]
+
+
+def accept_page(api: Api, me: str, reply: Reply, size: int, index: int, unit: Unit,
+                retrying: bool) -> bool:
+    """Take one page in. True when the unit has another page to ask for."""
+    alias = f"r{index}"
+    repo, identity = repository_in(reply, alias, unit.target)
+    connection = mapping(repo.get(unit.field))
+    nodes = nodes_of(connection)
+    errors = reply.under(alias)
+    numbers, damaged = read_nodes(unit, nodes or [], errors, me)
+    if retrying:
+        return False
+    why = (reply.call_problem(size)
+           or message_of([e for e in errors if not in_a_node(e, unit.field)]) or identity)
+    total = connection.get("totalCount")
+    info = mapping(connection.get("pageInfo"))
+    more = info.get("hasNextPage")
+    if not why and (nodes is None or not is_count(total) or not isinstance(more, bool)):
+        why = "GitHub returned an unexpected shape"
+    if why:
+        unit.problem = api.stopped or why
+        return False
+    unit.damaged = unit.damaged or damaged
+    advanced = bool(numbers - unit.seen)
+    unit.seen |= numbers
+    if more:
+        cursor = info.get("endCursor")
+        if len(unit.seen) >= unit.cap:
+            unit.problem = (f"more than {unit.cap} open {unit.label}: only the newest "
+                            f"{unit.cap} were read")
+        elif not (advanced and isinstance(cursor, str) and CURSOR_RE.fullmatch(cursor)
+                  and cursor != unit.cursor):
+            unit.problem = f"paging through its {unit.label} did not advance"
+        else:
+            unit.cursor = cursor
+            return True
+        return False
+    unit.done = True
+    if unit.damaged:
+        unit.problem = f"some of its {unit.label} could not be read"
+    elif len(unit.seen) < total:
+        # A short list closes nothing: an item opened mid-paging shifts the count.
+        unit.problem = f"only {len(unit.seen)} of {total} open {unit.label} were read"
+    return False
+
+
+def ask(api: Api, batches: list, build, accept, shrink) -> None:
+    """Send each batch, splitting a call that was too large until it fits or fails.
+    Further pages queue behind every first page, so a big repository waits."""
+    waiting = deque(batches)
+    while waiting and not api.stopped:
+        batch = waiting.popleft()
+        reply = api.graphql(*build(batch))
+        large = reply.too_large(len(batch))
+        again = []
+        for index, entry in enumerate(batch):
+            more = accept(reply, len(batch), index, entry, index in large)
+            if index in large:
+                again.append(entry)
+            elif more:
+                waiting.append([entry])
+        if len(again) > 1:
+            middle = len(again) // 2
+            waiting.extendleft([again[middle:], again[:middle]])
+        elif again:
+            # Out of a shared query it first goes alone, at the size it had.
+            if len(batch) > 1 or shrink(again[0]):
+                waiting.appendleft(again)
+            else:
+                again[0].problem = (reply.failed or message_of(reply.errors)
+                                    or "GitHub could not answer even a small query")
+                getattr(again[0], "target", again[0]).attempted = True
+        api.tally(reply, len(batch))
+    for batch in waiting:
+        for entry in batch:
+            begun = bool(getattr(entry, "seen", None))
+            entry.problem = entry.problem or (
+                f"{'stopped partway' if begun else 'not reached'}: {api.stopped}")
+
+
+def packed(units: list) -> list:
+    """Batches in the given order, each within the weight and unit limits."""
+    batches, batch, weight = [], [], 0
+    for unit in units:
+        if batch and (weight + unit.weight > WEIGHT_LIMIT or len(batch) >= UNIT_LIMIT):
+            batches.append(batch)
+            batch, weight = [], 0
+        batch.append(unit)
+        weight += unit.weight
+    return [*batches, batch] if batch else batches
+
+
+def read_repositories(api: Api, targets: list, me: str) -> None:
+    # Least recently tried first, never-tried before all: a repository that
+    # always fails, or exceeds a cap, cannot keep the others from being read.
+    ordered = sorted(targets, key=lambda t: (t.tried is not None, t.tried or "",
+                                             t.name.casefold()))
+    ask(api, [ordered[i:i + COUNTS_BATCH] for i in range(0, len(ordered), COUNTS_BATCH)],
+        counts_query, lambda *answer: accept_counts(api, *answer), lambda target: False)
+    ask(api, packed([unit for target in ordered for unit in target.units]),
+        items_query, lambda *answer: accept_page(api, me, *answer), Unit.shrink)
+
+
+# ----------------------------------------------------------------- merging ---
+
+def matches(pattern: str, name: str) -> bool:
+    """An owner/name glob, case aside, each half on its own: * never crosses /."""
+    owner, _, repo = pattern.casefold().partition("/")
+    have_owner, _, have_repo = name.casefold().partition("/")
+    return fnmatchcase(have_owner, owner) and fnmatchcase(have_repo, repo)
+
+
+def by_pattern(config: dict, name: str) -> tuple[str, str]:
+    """(why the patterns leave this name out, or "", the excluding pattern)."""
+    for pattern in config["exclude"]:
+        if matches(pattern, name):
+            return "excluded", pattern
+    if not any(matches(pattern, name) for pattern in config["include"]):
+        return "not-included", ""
+    return "", ""
+
+
+def left_out(config: dict, listed: dict) -> tuple[str, str]:
+    for flag in ("archived", "disabled"):
+        if listed[flag]:
+            return flag, ""
+    return by_pattern(config, listed["name"])
+
+
+def leave_scope(state: dict, key: str, entry: dict, reason: str) -> None:
+    entry.update(out_of_scope=reason, problem=None, unread_since=None)
+    state["outbox"] = [row for row in state["outbox"] if row["repo"] != key]
+
+
+def cutoff_of(state: dict, previous: dict, sources: set, server: str, first: bool) -> str:
+    """Items older than this, found in a repository just come into scope, are
+    backlog: the earliest earlier listing among the sources that returned it."""
+    if first:
+        return server
+    times = [previous[source] for source in sources if source in previous]
+    return min(times) if times else previous.get("user") or state["baseline_at"]
+
+
+def new_entry(listed: dict, cutoff: str) -> dict:
+    return {"name": listed["name"], "private": listed["private"], "fork": listed["fork"],
+            "cutoff": cutoff, "baselined": False, "read_at": None, "tried_at": None,
+            "unread_since": None, "problem": None, "out_of_scope": None, "items": {},
+            "done": []}
+
+
+def update_scope(state: dict, listing: Listing, config: dict, server: str, first: bool,
+                 now: str) -> list:
+    """Bring the ledger up to this listing; the repositories to read."""
+    previous = dict(state["sources"])
+    targets = []
+    for key, listed in listing.repos.items():
+        entry = state["repos"].get(key)
+        if not listed["usable"]:
+            if entry:
+                entry.update(problem="unusable repository name",
+                             unread_since=entry["unread_since"] or now)
+            continue
+        if entry:
+            entry.update(name=listed["name"], private=listed["private"], fork=listed["fork"])
+        reason, _ = left_out(config, listed)
+        if reason:
+            if entry:
+                leave_scope(state, key, entry, reason)
+            continue
+        cutoff = cutoff_of(state, previous, listed["sources"], server, first)
+        if entry is None:
+            entry = state["repos"][key] = new_entry(listed, cutoff)
+        elif entry["out_of_scope"] in BY_CHOICE:
+            entry.update(cutoff=cutoff, baselined=False)
+        entry["out_of_scope"] = None
+        targets.append(Target(key, listed["name"], entry["tried_at"]))
+    for key, entry in state["repos"].items():
+        if key in listing.repos:
+            continue
+        reason, _ = by_pattern(config, entry["name"])
+        if reason:
+            leave_scope(state, key, entry, reason)
+        elif entry["out_of_scope"] is None:
+            if listing.whole:
+                # Kept for good, with its cutoff: it may only be out of reach.
+                entry.update(out_of_scope="unlisted", problem=None, unread_since=None)
+            else:
+                entry.update(problem="not listed this time (the listing was incomplete)",
+                             unread_since=entry["unread_since"] or now)
+    return targets
+
+
+def bump(state: dict, item: dict) -> None:
+    """A revision no earlier print can have seen, for clear's compare."""
+    state["seq"] += 1
+    item["rev"] = state["seq"]
+
+
+def differences(old: dict, fresh: dict) -> list:
+    """What happened to a known item. An unknown value is never news."""
+    found = []
+    if fresh["updated"] > old["updated"]:
+        found.append("updated")
+    for field in ("checks", "review"):
+        if "unknown" not in (old[field], fresh[field]) and old[field] != fresh[field]:
+            found.append(f"{field}: {fresh[field]}")
+    if None not in (old["requested"], fresh["requested"]) and old["requested"] != fresh["requested"]:
+        found.append("review requested" if fresh["requested"] else "review request removed")
+    if old["draft"] != fresh["draft"]:
+        found.append("marked draft" if fresh["draft"] else "ready for review")
+    return found
+
+
+def subject(change: str) -> str:
+    for prefix in ("checks:", "review:", "review request"):
+        if change.startswith(prefix):
+            return prefix
+    return "draft" if change in ("marked draft", "ready for review") else change
+
+
+def accumulated(old: list, new: list) -> list:
+    """Changes not yet seen, the latest word on each subject."""
+    replaced = {subject(change) for change in new}
+    return [change for change in old if subject(change) not in replaced] + new
+
+
+def record(state: dict, entry: dict, number: int, fresh: dict, now: str, first: bool) -> bool:
+    """Take one item read now into the ledger. True when it is new."""
+    known = entry["items"].get(str(number))
+    if known is not None:
+        changes = ["reopened"] if known["closed_at"] else differences(known, fresh)
+        for field, unknown in (("checks", "unknown"), ("review", "unknown"), ("requested", None)):
+            if fresh[field] == unknown:
+                fresh = {**fresh, field: known[field]}
+        known.update(fresh, seen_at=now, closed_at=None)
+        if changes:
+            known["changes"] = accumulated(known["changes"], changes)
+            bump(state, known)
+        return False
+    item = {**fresh, "found": now, "seen_at": now, "rev": 0, "new": False, "changes": [],
+            "closed_at": None}
+    entry["items"][str(number)] = item
+    if number in entry["done"]:
+        entry["done"].remove(number)
+        item["changes"] = ["reopened"]
+    elif not first and epoch_of(item["created"]) >= epoch_of(entry["cutoff"]) - CUTOFF_MARGIN:
+        item["new"] = True
+    elif entry["baselined"]:
+        item["changes"] = ["reopened or moved here"]
+    else:
+        return False
+    bump(state, item)
+    return item["new"]
+
+
+def merge(state: dict, target: Target, config: dict, now: str, first: bool) -> set:
+    """Apply one repository's read. The {(id, number)} that became new."""
+    entry = state["repos"][target.key]
+    if target.attempted:
+        entry["tried_at"] = now
+    became_new = set()
+    for number, fresh in target.items.items():
+        if not record(state, entry, number, fresh, now, first):
+            continue
+        became_new.add((target.key, number))
+        queued = any((row["repo"], row["number"]) == (target.key, number)
+                     for row in state["outbox"])
+        if config["notify"] and fresh["who"] == "other" and not queued:
+            state["outbox"].append({"repo": target.key, "number": number, "kind": fresh["kind"],
+                                    "author": fresh["author"], "found": now})
+    if not target.complete:
+        entry.update(problem=target.why or "not read completely",
+                     unread_since=entry["unread_since"] or now)
+        return became_new
+    # Only now may an item that was not returned be called closed.
+    seen = target.items
+    for number, item in entry["items"].items():
+        if not item["closed_at"] and int(number) not in seen:
+            item["closed_at"] = now
+            bump(state, item)
+    entry.update(baselined=True, read_at=now, unread_since=None, problem=None)
+    return became_new
+
+
+def forget(entry: dict, number: str) -> None:
+    """Drop a closed item from view; its number is kept for good."""
+    del entry["items"][number]
+    entry["done"] = sorted({*entry["done"], int(number)})
+
+
+def prune(state: dict, now: int) -> None:
+    for entry in state["repos"].values():
+        for number, item in list(entry["items"].items()):
+            closed = epoch_of(item["closed_at"])
+            if closed is not None and now - closed > CLOSED_KEPT:
+                forget(entry, number)
+
+
+def verdict_of(listing: Listing, targets: list) -> str:
+    if not listing.answered:
+        return "failed"
+    if targets and not any(target.complete or target.items for target in targets):
+        return "failed"
+    if listing.whole and not listing.unusable and all(t.complete for t in targets) \
+            and all(repo["usable"] for repo in listing.repos.values()):
+        return "complete"
+    return "partial"
+
+
+# --------------------------------------------------------------- reporting ---
+
+def coverage_of(state: dict | None, listing: Listing, targets: list, config: dict) -> dict:
+    repos = state["repos"] if state else {}
+    cover = {"listed": len(listing.repos), "in_scope": len(targets),
+             "read_completely": sum(t.complete for t in targets),
+             "private": sum(listing.repos[t.key]["private"] for t in targets),
+             "archived": [], "disabled": [], "excluded": [], "not_included": [], "unread": [],
+             "listing_incomplete": listing.incomplete, "no_longer_listed": [],
+             "organisations": listing.organisations,
+             "token": [*listing.token, *listing.unusable], "fixed": list(FIXED)}
+
+    def unread(key: str, name: str, why: str) -> None:
+        cover["unread"].append({"repo": name, "reason": why,
+                                "as_of": mapping(repos.get(key)).get("read_at")})
+
+    for key, listed in sorted(listing.repos.items(), key=lambda r: r[1]["name"].casefold()):
+        if not listed["usable"]:
+            unread(key, listed["name"], "unusable repository name")
+            continue
+        reason, pattern = left_out(config, listed)
+        if reason == "excluded":
+            cover["excluded"].append({"repo": listed["name"], "pattern": pattern})
+        elif reason:
+            cover[reason.replace("-", "_")].append(listed["name"])
+    for target in sorted(targets, key=lambda t: t.name.casefold()):
+        if not target.complete:
+            unread(target.key, target.name, target.why or "not read completely")
+    for key, entry in sorted(repos.items(), key=lambda r: r[1]["name"].casefold()):
+        if entry["out_of_scope"] == "unlisted":
+            held = sum(not item["closed_at"] for item in entry["items"].values())
+            cover["no_longer_listed"].append({"repo": one_line(entry["name"]), "items": held})
+        elif key not in listing.repos and not entry["out_of_scope"] and listing.answered:
+            unread(key, one_line(entry["name"]), entry["problem"] or "not listed this time")
+    return cover
+
+
+def rows_of(state: dict | None, config: dict, seen: set, became_new: set, now: int) -> list:
+    """Every item a person may be shown, in the order they are shown."""
+    rows = []
+    for key, entry in (state["repos"] if state else {}).items():
+        name = one_line(entry["name"])
+        if entry["out_of_scope"] or by_pattern(config, name)[0]:
+            continue
+        for number_text, item in entry["items"].items():
+            number, kind = int(number_text), item["kind"]
+            section = ("closed" if item["closed_at"] else "new" if item["new"]
+                       else "activity" if item["changes"] else "open")
+            pr = kind == "pr"
+            public = {
+                "repo": name, "private": entry["private"], "fork": entry["fork"],
+                "number": number, "kind": kind, "url": url_of(name, kind, number),
+                "title": one_line(item["title"]), "author": one_line(item["author"], 60),
+                "who": item["who"], "created": item["created"], "updated": item["updated"],
+                "age_days": max(0, int((now - epoch_of(item["created"])) // 86400)),
+                "draft": item["draft"], "review": item["review"] if pr else None,
+                "review_requested": item["requested"],
+                "checks": item["checks"] if pr else None, "new": item["new"],
+                "found_this_scan": (key, number) in became_new, "changes": item["changes"],
+                "closed_at": item["closed_at"],
+                "as_of": None if item["closed_at"] or (key, number) in seen
+                else item["seen_at"]}
+            rows.append({"section": section, "key": key, "rev": item["rev"], "public": public})
+    order = [section for section, _ in SECTIONS]
+    rows.sort(key=lambda r: (order.index(r["section"]), WHO.get(r["public"]["who"], 0),
+                             -epoch_of(r["public"]["created"]), r["public"]["repo"].casefold(),
+                             r["public"]["number"]))
+    return rows
+
+
+def item_lines(item: dict, now: int) -> list:
+    idle = max(0, int((now - epoch_of(item["updated"])) // 86400))
+    said = [f"{item['repo']}#{item['number']}", "PR" if item["kind"] == "pr" else "issue",
+            f"by {item['author']} ({item['who']})", f"age {item['age_days']}d", f"idle {idle}d"]
+    if item["kind"] == "pr":
+        said += ["draft"] if item["draft"] else []
+        said.append(f"review: {item['review']}")
+        if item["review_requested"]:
+            said.append("your review requested")
+        said.append(f"checks: {item['checks']}")
+    if item["changes"]:
+        said.append(f"changed: {'; '.join(item['changes'])}")
+    if item["closed_at"]:
+        said.append(f"gone since {item['closed_at']}"
+                    + (" (new, not shown before)" if item["new"] else ""))
+    if item["as_of"]:
+        said.append(f"(as of {item['as_of']})")
+    return [f"  {'  '.join(said)}", f"      {item['title']}", f"      {item['url']}"]
+
+
+def failure_lines(cover: dict) -> list:
+    lines = []
+    for row in cover["unread"]:
+        held = f"showing data as of {row['as_of']}" if row["as_of"] else "never read completely"
+        lines.append(f"{row['repo']}: {row['reason']} ({held})")
+    return [*lines, *cover["listing_incomplete"]]
+
+
+def named(label: str, values: list) -> str:
+    return f"    {label} ({len(values)}): {', '.join(values) if values else 'none'}"
+
+
+def coverage_lines(account: str, cover: dict) -> list:
+    excluded = [f"{row['repo']} (pattern {row['pattern']})" for row in cover["excluded"]]
+    gone = [f"{row['repo']} ({plural(row['items'], 'item')} held)"
+            for row in cover["no_longer_listed"]]
+    return [
+        "Coverage",
+        f"  Account: {account}",
+        f"  Repositories: {cover['listed']} listed, {cover['in_scope']} in scope "
+        f"({cover['private']} private), {cover['read_completely']} read completely",
+        "  Not covered by choice:",
+        named("archived", cover["archived"]),
+        named("disabled by GitHub", cover["disabled"]),
+        named("excluded", excluded),
+        named("not matched by include", cover["not_included"]),
+        "  Not covered by failure:",
+        *(f"    {line}" for line in failure_lines(cover) or ["none"]),
+        f"  Previously seen, no longer listed: {', '.join(gone) if gone else 'none'}",
+        "  Organisations:",
+        *(f"    {line}" for line in cover["organisations"] or ["nothing to report"]),
+        *(f"  {line}" for line in [*cover["token"], *cover["fixed"]]),
+    ]
+
+
+def text_of(doc: dict, new_only: bool, now: int) -> str:
+    lines = [f"meute scan: {doc['account']}, {doc['started']}, {doc['verdict']}"]
+    if doc["verdict"] == "failed":
+        lines.append("The scan failed: nothing was marked as seen.")
+    for section, title in SECTIONS[:1] if new_only else SECTIONS:
+        items = doc["sections"][section]
+        lines += ["", f"{title} ({len(items)})"]
+        for item in items:
+            lines += item_lines(item, now)
+        lines += [] if items else ["  none"]
+    return "\n".join([*lines, "", *coverage_lines(doc["account"], doc["coverage"])]) + "\n"
+
+
+def summary_of(doc: dict) -> str:
+    """The timer's journal entry: counts, and what was not covered."""
+    sections, cover = doc["sections"], doc["coverage"]
+    still_open = sum(len(sections[s]) for s in ("new", "activity", "open"))
+    lines = [f"meute scan: {doc['verdict']}: {plural(still_open, 'open item')} "
+             f"({len(sections['new'])} new, {len(sections['activity'])} with activity, "
+             f"{len(sections['closed'])} no longer open); {cover['read_completely']} of "
+             f"{plural(cover['in_scope'], 'repository', 'repositories')} read completely"]
+    troubles = [*failure_lines(cover), *cover["organisations"], *cover["token"]]
+    return "\n".join([*lines, *(f"  {line}" for line in troubles)]) + "\n"
+
+
+def report(args, account: str, started: int, verdict: str, rows: list, cover: dict) -> None:
+    """Write what the shell prints, and which marks printing it would clear."""
+    if args.new:
+        rows = [row for row in rows if row["section"] == "new"]
+    doc = {"version": VERSION, "account": account, "started": iso(started), "verdict": verdict,
+           "sections": {section: [r["public"] for r in rows if r["section"] == section]
+                        for section, _ in SECTIONS},
+           "coverage": cover}
+    acks = []
+    if args.json:
+        items = [row["public"] for row in rows]
+        text = json.dumps({**{k: doc[k] for k in ("version", "account", "started", "verdict")},
+                           "items": items, "coverage": cover}, indent=1) + "\n"
+    elif args.notify:
+        text = summary_of(doc)
+    else:
+        text = text_of(doc, args.new, started)
+        marks = {"new": ["new"] if args.new else ["new", "activity"], "activity": ["activity"],
+                 "closed": ["closed"]}
+        acks = [{"repo": row["key"], "number": row["public"]["number"], "rev": row["rev"],
+                 "marks": marks[row["section"]]} for row in rows if row["section"] in marks]
+    out = Path(args.out)
+    (out / "ack.json").write_text(json.dumps(acks), encoding="utf-8")
+    (out / "text").write_text(text, encoding="utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------- commands ---
+
+def run(args) -> int:
+    config = json.loads(args.config)
+    state_dir = Path(args.state_dir)
+    clear_temporaries(state_dir)
+    state = load(state_dir)
+    started = now_epoch()
+    now = iso(started)
+    gh = Gh(args.budget)
+    if config["account"] is not None:
+        gh.pin(config["account"])
+    else:
+        for name in SWITCHES:
+            gh.env.pop(name, None)
+    login = gh_triage.identify(gh, config["account"], "--hostname", "github.com")
+    if state and state["account"].casefold() != login.casefold():
+        raise Refused(f"state/{STATE_NAME} belongs to the account {one_line(state['account'])}, "
+                      f"not {login}; it is left as it is: pin `scan.account`, or move "
+                      f"state/{STATE_NAME} aside to start a new baseline")
+    api = Api(gh, args.budget)
+    listing = list_repositories(api)
+    first = state is None
+    targets, became_new, seen = [], set(), set()
+    if listing.answered:
+        server = iso(listing.server_time or started)
+        if first:
+            state = {"version": VERSION, "account": login, "baseline_at": server, "sources": {},
+                     "last_ok": None, "last_scan": {}, "repos": {}, "outbox": [], "seq": 0}
+        targets = update_scope(state, listing, config, server, first, now)
+        read_repositories(api, targets, login)
+        for target in targets:
+            became_new |= merge(state, target, config, now, first)
+            seen |= {(target.key, number) for number in target.items}
+        for source in listing.ended:
+            state["sources"][source] = server
+        # Queued only while asked for, so turning it on later sends no backlog.
+        if not config["notify"]:
+            state["outbox"] = []
+        prune(state, started)
+    verdict = verdict_of(listing, targets)
+    cover = coverage_of(state, listing, targets, config)
+    if state is not None:
+        state["last_scan"] = {"started": now, "finished": iso(now_epoch()), "verdict": verdict,
+                              "problems": failure_lines(cover)}
+        if verdict != "failed":
+            state["last_ok"] = now
+        # A first scan that read nothing is no baseline: the next one is.
+        if not (first and verdict == "failed"):
+            try:
+                save(state_dir, state)
+            except OSError as exc:
+                raise Fatal(f"could not write state/{STATE_NAME}: {exc.strerror}") from exc
+    report(args, login, started, verdict, rows_of(state, config, seen, became_new, started),
+           cover)
+    if verdict == "failed":
+        why = failure_lines(cover)
+        sys.stderr.write(f"scan: failed{': ' + why[-1] if why else ''}\n")
+        return 1
+    return 0
+
+
+def clear(args) -> int:
+    """Clear the marks a person was shown, unless something changed them since."""
+    state_dir = Path(args.state_dir)
+    state = load(state_dir)
+    if state is None:
+        return 0
+    for ack in json.loads(Path(args.acks).read_text(encoding="utf-8")):
+        entry = state["repos"].get(ack["repo"])
+        number = str(ack["number"])
+        item = entry["items"].get(number) if entry else None
+        if item is None or item["rev"] != ack["rev"]:
+            continue
+        if "new" in ack["marks"]:
+            item["new"] = False
+        if "activity" in ack["marks"]:
+            item["changes"] = []
+        if "closed" in ack["marks"] and item["closed_at"]:
+            forget(entry, number)
+    save(state_dir, state)
+    return 0
+
+
+def next_batch(state: dict, config: dict) -> list:
+    """The queued items the next message carries, oldest first. pending and
+    delivered both call this under one lock, so they agree. The patterns are
+    applied again: a scan that failed did not get to drop what is now excluded."""
+    repos = state["repos"]
+    queued = [row for row in state["outbox"] if row["repo"] in repos
+              and not by_pattern(config, repos[row["repo"]]["name"])[0]]
+    queued.sort(key=lambda r: (r["found"], repos[r["repo"]]["name"].casefold(), r["number"]))
+    return queued if config["notify"] == "counts" else queued[:DETAIL_BATCH]
+
+
+def message_for(state: dict, mode: str, batch: list) -> str:
+    if mode == "detail":
+        lines = []
+        for row in batch:
+            name = one_line(state["repos"][row["repo"]]["name"])
+            # No titles: they are other people's text, sent to your transport.
+            lines.append(f"{name}#{int(row['number'])} {one_line(row['kind'], 10)} by "
+                         f"{one_line(row['author'], 60)} "
+                         f"{url_of(name, row['kind'], row['number'])}")
+        return "\n".join(lines)
+    issues = sum(row["kind"] == "issue" for row in batch)
+    kinds = [plural(count, word) for count, word in ((issues, "issue"),
+                                                     (len(batch) - issues, "PR")) if count]
+    repos = len({row["repo"] for row in batch})
+    # Like health, names no repository (D4).
+    return (f"meute scan: {plural(len(batch), 'new item')} from other people "
+            f"({', '.join(kinds)}) in {plural(repos, 'repository', 'repositories')}. "
+            "See: meute scan")
+
+
+def pending(args) -> int:
+    config = json.loads(args.config)
+    state = load(Path(args.state_dir))
+    batch = next_batch(state, config) if state and config["notify"] else []
+    if batch:
+        print(message_for(state, config["notify"], batch))
+    return 0
+
+
+def delivered(args) -> int:
+    config = json.loads(args.config)
+    state_dir = Path(args.state_dir)
+    state = load(state_dir)
+    if state is None or not config["notify"]:
+        return 0
+    sent = {(row["repo"], row["number"]) for row in next_batch(state, config)}
+    state["outbox"] = [row for row in state["outbox"] if row["repo"] in state["repos"]
+                       and (row["repo"], row["number"]) not in sent]
+    save(state_dir, state)
+    return 0
+
+
+def health(args) -> int:
+    """`<last good scan, epoch or -> <TAB> <repositories unread for over a day>`."""
+    state = load(Path(args.state_dir))
+    last, stale = None, 0
+    if state:
+        last = epoch_of(state.get("last_ok"))
+        for entry in state["repos"].values():
+            since = epoch_of(entry["unread_since"])
+            if not entry["out_of_scope"] and since is not None \
+                    and now_epoch() - since > UNREAD_LIMIT:
+                stale += 1
+    print(f"{'-' if last is None else int(last)}\t{stale}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="scan.py", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="verb", required=True)
+    for verb, handler, needs in (("run", run, ("--config", "--out")),
+                                 ("clear", clear, ("--acks",)),
+                                 ("pending", pending, ("--config",)),
+                                 ("delivered", delivered, ("--config",)),
+                                 ("health", health, ())):
+        one = sub.add_parser(verb, allow_abbrev=False)
+        one.set_defaults(handler=handler)
+        for option in ("--state-dir", *needs):
+            one.add_argument(option, required=True)
+        if verb == "run":
+            for flag in ("--new", "--json", "--notify"):
+                one.add_argument(flag, action="store_true")
+            one.add_argument("--budget", type=float, default=BUDGET)
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except Refused as exc:
+        sys.stderr.write(f"scan: {exc}\n")
+        return 3
+    except Fatal as exc:
+        sys.stderr.write(f"scan: {exc}\n")
+        return 1
+    except OSError as exc:
+        sys.stderr.write(f"scan: could not read or write {exc.filename}: {exc.strerror}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
