@@ -2767,6 +2767,28 @@ PY
   _sstate $(( now - 60 )) $(( now - 90000 )) $(( now - 200000 ))
   out="$(_shealth on)"; all+="$out"
   has "scan health: repositories unread for a day are counted" "$out" "2 repositories have not been read completely for over 24h"
+  _sstate $(( now - 60 )) $(( now - 90000 ))
+  out="$(_shealth on)"; all+="$out"
+  has "scan health: ...one in the singular" "$out" "1 repository has not been read completely for over 24h"
+
+  _sshort() {   # <first short scan, seconds ago> <latest short scan, seconds ago>
+    _sstate $(( now - 60 ))
+    python3 - "$state/scan.json" "$(( now - $1 ))" "$(( now - $2 ))" <<'PY'
+import datetime, json, sys
+def iso(t): return datetime.datetime.fromtimestamp(int(t), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+path, since, latest = sys.argv[1:4]
+state = json.load(open(path))
+state["short"] = {"since": iso(since), "latest": iso(latest)}
+json.dump(state, open(path, "w"))
+PY
+  }
+  _sshort 200000 60
+  out="$(_shealth on)"; rc=$?; all+="$out"
+  is  "scan health: a repository list short for over a day is a problem" "$rc" "1"
+  has "scan health: ...and said" "$out" "the repository list has been incomplete for over 24h"
+  _sshort 200000 200000
+  out="$(_shealth on)"; rc=$?
+  is  "scan health: one short scan is not, however old" "$rc:$out" "0:"
 
   # No state at all yet: counted from when the timer was written.
   mv -- "$state/scan.json" "$root/scan.json.aside"

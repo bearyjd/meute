@@ -988,6 +988,30 @@ class PackingTest(Case):
         self.assertIsNone(result.items["me/a#1"]["closed_at"])
         self.assertIn("2 of 3", result.unread()["me/a"])
 
+    def test_a_damaged_node_closes_nothing_though_the_total_is_reached(self):
+        self.fill("me/a", issues=3)
+        self.fx.scan()
+        self.world.close("me/a", 1)
+        self.world.rule(type="items", null_nodes=[0], set_conn={"totalCount": 1})
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertIsNone(result.items["me/a#1"]["closed_at"])
+        self.assertIn("some of its issues could not be read", result.unread()["me/a"])
+
+    def test_a_damaged_node_on_an_earlier_page_closes_nothing(self):
+        self.fill("me/a", issues=150)
+        self.fx.scan()
+        self.world.close("me/a", 1)
+        # The first page has the damaged node; the second reaches the total.
+        self.world.rule(type="items", times=1, null_nodes=[0])
+        self.world.rule(type="items", cursor=True, set_conn={"totalCount": 1})
+        self.fx.forget_calls()
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertEqual(len(self.fx.queries("items")), 2)
+        self.assertIsNone(result.items["me/a#1"]["closed_at"])
+        self.assertIn("some of its issues could not be read", result.unread()["me/a"])
+
     def test_an_answer_for_another_repository_is_not_applied(self):
         self.fill("me/a", issues=1)
         self.fx.scan()
@@ -1264,6 +1288,161 @@ class ActivityTest(Case):
         row = self.fx.scan().items["me/app#3"]
         self.assertEqual((row["checks"], row["review_requested"], row["changes"]),
                          ("passing", True, []))
+
+
+class ClosedUnseenTest(Case):
+    """Opened and closed before a person looked: still new to them."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.repo("me/app")
+        self.world.issue("me/app", 1)
+        self.fx.scan()
+        self.fx.later()
+        self.file("me/app", 3)
+        self.fx.scan()
+        self.world.close("me/app", 3)
+        self.fx.later()
+        self.gone = iso(self.fx.now)
+
+    def test_new_shows_it_marked_as_no_longer_open(self):
+        result = self.fx.run("--new")
+        self.assertIn("New (1)", result.text)
+        self.assertIn("me/app#3", result.text)
+        self.assertIn(f"NO LONGER OPEN since {self.gone} (new, not shown before)", result.text)
+        row = self.fx.scan("--new").items["me/app#3"]
+        self.assertEqual((row["new"], row["closed_at"]), (True, self.gone))
+
+    def test_the_full_view_lists_it_once_under_new(self):
+        text = self.fx.run().text
+        self.assertIn("New (1)", text)
+        self.assertIn("No longer open (0)", text)
+        self.assertEqual(text.count("me/app#3 "), 1)
+
+    def test_it_is_kept_however_long_nobody_looks(self):
+        self.fx.scan()
+        self.fx.later(40 * DAY)
+        self.assertEqual(self.fx.scan().new, ["me/app#3"])
+        self.fx.later(40 * DAY)
+        self.assertEqual(self.fx.scan().new, ["me/app#3"])
+
+    def test_the_new_view_marks_it_seen(self):
+        self.fx.view("--new")
+        result = self.fx.scan()
+        self.assertEqual(result.new, [])
+        # The new mark alone: the full view has not listed it as closed yet.
+        self.assertEqual(result.items["me/app#3"]["closed_at"], self.gone)
+        self.fx.later(15 * DAY)
+        self.assertNotIn("me/app#3", self.fx.scan().items)
+        self.assertEqual(self.fx.entry("me/app")["done"], [3])
+
+    def test_the_full_view_marks_it_seen_and_closed(self):
+        self.fx.view()
+        self.assertNotIn("me/app#3", self.fx.scan().items)
+        self.assertEqual(self.fx.entry("me/app")["done"], [3])
+
+    def test_a_print_from_before_it_closed_does_not_mark_it(self):
+        self.file("me/app", 4)
+        shown = self.fx.run()
+        self.world.close("me/app", 4)
+        self.fx.later()
+        self.fx.scan()
+        self.fx.clear(shown.acks)
+        self.assertIn("me/app#4", self.fx.scan().new)
+
+    def test_the_timers_summary_does_not_count_it_as_open(self):
+        text = self.fx.run("--notify").text
+        self.assertIn("1 open item (0 new, 0 with activity, 0 no longer open, "
+                      "1 new but no longer open)", text)
+
+
+class ShortListingTest(Case):
+    """A list that stays incomplete is a problem for health; one short scan is not."""
+
+    def setUp(self):
+        super().setUp()
+        self.simple()
+        self.fx.scan()
+        self.fx.later()
+
+    def persistent(self):
+        code, out, _ = self.fx.call("health", "--state-dir", str(self.fx.state_dir))
+        self.assertEqual(code, 0)
+        return out.rstrip("\n").split("\t")[2]
+
+    def ways(self):
+        def unscoped():
+            self.world.data["scopes"] = "public_repo"
+
+        def withheld():
+            self.world.data["headers"] = {"user/repos": {
+                "X-Github-Sso": "partial-results; organizations=9"}}
+
+        def organisation():
+            self.world.rule("rest", path="user/orgs", status=500)
+        return unscoped, withheld, organisation
+
+    def test_each_lasting_shortfall_is_reported_after_a_day(self):
+        for short in self.ways():
+            short()
+            self.fx.later()
+            self.assertEqual(self.fx.scan().code, 0)
+            self.assertEqual(self.persistent(), "0")
+            self.fx.later(DAY)
+            self.fx.scan()
+            self.assertEqual(self.persistent(), "0", "a day exactly is not over a day")
+            self.fx.later()
+            self.fx.scan()
+            self.assertEqual(self.persistent(), "1", short.__name__)
+            self.assertEqual(self.fx.state()["last_ok"], iso(self.fx.now))
+            self.world.heal()
+            self.world.data["scopes"] = "repo"
+            self.fx.later()
+            self.fx.scan()
+            self.assertEqual(self.persistent(), "0")
+
+    def test_one_short_scan_is_never_reported_however_long_ago(self):
+        self.world.data["scopes"] = "public_repo"
+        self.fx.scan()
+        self.fx.later(8 * DAY)
+        self.assertEqual(self.persistent(), "0")
+
+    def test_a_whole_listing_between_starts_the_count_again(self):
+        for scopes in ("public_repo", "repo", "public_repo"):
+            self.world.data["scopes"] = scopes
+            self.fx.scan()
+            self.fx.later(20 * HOUR)
+        self.fx.scan()
+        self.assertEqual(self.persistent(), "0")
+
+    def test_a_scan_with_no_listing_leaves_the_count_alone(self):
+        self.world.data["scopes"] = "public_repo"
+        self.fx.scan()
+        self.fx.later(2 * DAY)
+        self.world.rule("rest", path="user/repos", status=500)
+        self.fx.scan()
+        self.assertEqual(self.persistent(), "0")
+        self.world.heal()
+        self.fx.scan()
+        self.assertEqual(self.persistent(), "1")
+
+    def test_a_notification_that_is_sent_says_so(self):
+        said = "The repository list has been incomplete for over 24h"
+        for number, mode in ((30, "counts"), (31, "detail")):
+            self.world.data["scopes"] = "repo"
+            self.fx.scan(notify=mode)
+            self.fx.delivered(notify=mode)
+            self.world.data["scopes"] = "public_repo"
+            self.fx.later()
+            self.file("me/app", number)
+            self.fx.scan(notify=mode)
+            self.assertNotIn(said, self.fx.pending(notify=mode))
+            self.fx.later(2 * DAY)
+            self.fx.scan(notify=mode)
+            self.assertIn(said, self.fx.pending(notify=mode).splitlines()[-1])
+            self.fx.delivered(notify=mode)
+            # Nothing new: health says it, the scan sends no message of its own.
+            self.assertEqual(self.fx.pending(notify=mode), "")
 
 
 class PartialFailureTest(Case):
@@ -1595,6 +1774,123 @@ class PartialFailureTest(Case):
         result = self.fx.scan()
         self.assertEqual(result.new, ["newco/tool#3"])
         self.assertEqual(result.items["newco/tool#1"]["changes"], [])
+
+    def settle(self, scans=3):
+        """A few scans, an hour apart, under whatever is wrong at the moment."""
+        for _ in range(scans):
+            self.fx.later()
+            self.fx.scan()
+
+    def lapse(self, name):
+        """A repository created, with an issue filed, while the listing is short
+        and does not show it; then the lapse ends."""
+        self.world.repo(name, user=False, private=True)
+        self.file(name, 1)
+        self.settle()
+        self.world.heal()
+        self.world.data["scopes"] = "repo, read:org"
+        self.world.data["user"].append(self.world.key(name))
+        self.fx.later()
+        return self.fx.scan()
+
+    def test_a_repository_created_while_single_sign_on_withheld_results(self):
+        self.world.repo("me/app")
+        self.fx.scan()
+        self.world.data["headers"] = {"user/repos": {
+            "X-Github-Sso": "partial-results; organizations=9"}}
+        self.fx.later()
+        self.assertEqual(self.lapse("me/fresh").new, ["me/fresh#1"])
+        self.assertEqual(self.fx.entry("me/fresh")["cutoff"], iso(NOW))
+
+    def test_a_repository_created_while_the_token_lacked_the_repo_scope(self):
+        self.world.repo("me/app")
+        self.fx.scan()
+        self.world.data["scopes"] = "public_repo"
+        self.fx.later()
+        self.assertEqual(self.lapse("me/fresh").new, ["me/fresh#1"])
+        self.assertEqual(self.fx.entry("me/fresh")["cutoff"], iso(NOW))
+
+    def test_results_withheld_from_one_listing_hold_every_source_time(self):
+        self.world.repo("acme/lib", org="acme")
+        self.fx.scan()
+        self.world.data["headers"] = {"orgs/acme/repos": {
+            "X-Github-Sso": "partial-results; organizations=9"}}
+        self.settle()
+        self.assertEqual(set(self.fx.state()["sources"].values()), {iso(NOW)})
+
+    def hidden_since_the_start(self, path):
+        self.world.repo("me/app")
+        self.world.repo("acme/lib", user=False, org="acme")
+        self.world.issue("acme/lib", 1, created=NOW - DAY)
+        self.world.rule("rest", path=path, status=500)
+        self.assertEqual(self.fx.scan().doc["verdict"], "partial")
+        self.fx.later()
+        self.file("acme/lib", 2)
+        self.settle()
+        self.world.heal()
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertEqual(result.new, ["acme/lib#2"])
+        self.assertEqual(result.items["acme/lib#1"]["changes"], [])
+        self.assertEqual(self.fx.entry("acme/lib")["cutoff"], iso(NOW))
+
+    def test_an_organisation_listing_failing_since_the_first_scan(self):
+        self.hidden_since_the_start("orgs/acme/repos")
+
+    def test_the_organisation_check_failing_since_the_first_scan(self):
+        self.hidden_since_the_start("user/orgs")
+
+    def test_an_organisation_whose_listing_fails_when_it_is_first_seen(self):
+        self.world.repo("me/app")
+        self.fx.scan()
+        self.settle()
+        before = self.fx.now
+        self.world.repo("newco/tool", user=False, org="newco")
+        self.world.issue("newco/tool", 1, created=before - DAY)
+        self.world.rule("rest", path="orgs/newco/repos", status=500)
+        self.fx.later()
+        self.file("newco/tool", 2)
+        self.settle()
+        self.world.heal()
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertEqual(result.new, ["newco/tool#2"])
+        self.assertEqual(self.fx.entry("newco/tool")["cutoff"], iso(before))
+
+    def test_a_recovered_listing_is_silent_again_about_what_comes_into_view(self):
+        self.simple()
+        self.fx.scan()
+        self.world.data["scopes"] = "public_repo"
+        self.settle()
+        self.world.data["scopes"] = "repo"
+        self.settle()
+        recovered = self.fx.now
+        self.world.repo("newco/tool", org="newco")
+        self.world.issue("newco/tool", 1, created=recovered - HOUR)
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, [])
+        self.assertEqual(self.fx.entry("newco/tool")["cutoff"], iso(recovered))
+
+    def test_the_cutoff_does_not_depend_on_which_source_comes_first(self):
+        previous = {"user": iso(NOW), "org:acme": iso(NOW - DAY)}
+        for sources in (["user", "org:acme"], ["org:acme", "user"]):
+            got = scan.cutoff_of({"baseline_at": iso(0)}, previous, sources, iso(NOW + HOUR), False)
+            self.assertEqual(got, iso(NOW - DAY), sources)
+
+    def test_the_earliest_of_differing_source_times_is_the_cutoff(self):
+        self.world.repo("me/app")
+        self.world.repo("acme/one", org="acme")
+        self.fx.scan()
+        self.world.rule("rest", path="orgs/acme/repos", status=500)
+        self.settle()
+        times = self.fx.state()["sources"]
+        self.assertEqual((times["org:acme"], times["user"]), (iso(NOW), iso(self.fx.now)))
+        self.world.repo("acme/two", org="acme")
+        self.world.issue("acme/two", 1, created=NOW + 60)
+        self.world.heal()
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, ["acme/two#1"])
+        self.assertEqual(self.fx.entry("acme/two")["cutoff"], iso(NOW))
 
     def test_a_rename_keeps_the_history(self):
         self.simple()

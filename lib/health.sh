@@ -167,7 +167,7 @@ health_check_override() {
 # scan fails or stays partial in silence otherwise. Counts only, never a name.
 health_check_scan() {
   scan_configured || return 0
-  local config calendar="hourly" now limit summary last stale since
+  local config calendar="hourly" now limit summary last stale short since subject="repositories have"
   if config="$(scan_config 2>/dev/null)"; then
     calendar="$(jq -r '.calendar' <<< "$config")"
   else
@@ -180,7 +180,7 @@ health_check_scan() {
     printf 'state/scan.json cannot be read, so the repository scan fails (see: meute scan)\n'
     return 0
   fi
-  IFS=$'\t' read -r last stale <<< "$summary"
+  IFS=$'\t' read -r last stale short <<< "$summary"
   # Never succeeded: counted from when install-timers wrote the timer.
   since="$last"
   [[ "$since" != - ]] \
@@ -188,8 +188,12 @@ health_check_scan() {
   if [[ -n "$since" ]] && (( now - since > limit )); then
     printf 'the repository scan has not succeeded for %sh (see: meute scan)\n' $(( (now - since) / 3600 ))
   fi
+  (( stale != 1 )) || subject="repository has"
   (( stale == 0 )) \
-    || printf '%s repositories have not been read completely for over 24h (see: meute scan)\n' "$stale"
+    || printf '%s %s not been read completely for over 24h (see: meute scan)\n' "$stale" "$subject"
+  # Such a scan still succeeds, and a repository never listed is not "unread".
+  (( short == 0 )) \
+    || printf 'the repository list has been incomplete for over 24h, so the scan may be missing repositories (see: meute scan)\n'
 }
 
 # Every problem, one line each; nothing when the fleet is healthy.

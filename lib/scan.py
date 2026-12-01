@@ -418,6 +418,7 @@ class Listing:
     def __init__(self):
         self.repos: dict = {}           # REST id as text -> what the listing said
         self.ended: set = set()         # sources listed to their end
+        self.failed: set = set()        # sources asked for that did not end
         self.incomplete: list = []
         self.organisations: list = []
         self.unusable: list = []
@@ -438,6 +439,7 @@ class Listing:
     def add(self, source: str, rows: list, why: str) -> None:
         if why:
             self.missing(source, why)
+            self.failed.add(source)
         else:
             self.ended.add(source)
         for row in rows:
@@ -482,6 +484,8 @@ def list_repositories(api: Api) -> Listing:
     if why:
         found.missing("organisations", why)
         found.organisations.append(f"organisation check failed ({why})")
+    else:
+        found.ended.add("organisations")    # its time says who was known then
     organisations = []
     for row in rows:
         login = row.get("login")
@@ -890,13 +894,47 @@ def leave_scope(state: dict, key: str, entry: dict, reason: str) -> None:
     state["outbox"] = [row for row in state["outbox"] if row["repo"] != key]
 
 
+def never_listed(state: dict, previous: dict, sources: set) -> str:
+    """Where sources with no time of their own count from. An organisation not
+    heard of before was not there at the last full organisation check; for
+    anything else there is only the baseline."""
+    new_organisations = all(source.startswith("org:") for source in sources)
+    return (new_organisations and previous.get("organisations")) or state["baseline_at"]
+
+
 def cutoff_of(state: dict, previous: dict, sources: set, server: str, first: bool) -> str:
     """Items older than this, found in a repository just come into scope, are
     backlog: the earliest earlier listing among the sources that returned it."""
     if first:
         return server
     times = [previous[source] for source in sources if source in previous]
-    return min(times) if times else previous.get("user") or state["baseline_at"]
+    return min(times) if times else never_listed(state, previous, sources)
+
+
+def note_listing(state: dict, listing: Listing, server: str, now: str) -> None:
+    """Move the source times on, and keep how long the list has been short."""
+    previous = dict(state["sources"])
+    # An organisation whose listing fails before it ever ended keeps where it
+    # counted from, so what is filed while it fails is still new when it answers.
+    for source in listing.failed:
+        if source.startswith("org:"):
+            state["sources"].setdefault(source, never_listed(state, previous, {source}))
+    # Results withheld, or no repo scope: an ended source may still have hidden
+    # a repository, so no time moves until nothing is known to be hidden.
+    if not listing.short:
+        state["sources"].update(dict.fromkeys(listing.ended, server))
+    if listing.whole:
+        state.pop("short", None)
+    else:
+        since = mapping(state.get("short")).get("since") or now
+        state["short"] = {"since": since, "latest": now}
+
+
+def lasting_shortfall(state: dict) -> bool:
+    """Whether scans more than a day apart, and every one between, listed short."""
+    short = mapping(state.get("short"))
+    since, latest = epoch_of(short.get("since")), epoch_of(short.get("latest"))
+    return since is not None and latest is not None and latest - since > UNREAD_LIMIT
 
 
 def new_entry(listed: dict, cutoff: str) -> dict:
@@ -1050,7 +1088,8 @@ def prune(state: dict, now: int) -> None:
     for entry in state["repos"].values():
         for number, item in list(entry["items"].items()):
             closed = epoch_of(item["closed_at"])
-            if closed is not None and now - closed > CLOSED_KEPT:
+            # One nobody has been shown yet is kept until somebody is.
+            if closed is not None and not item["new"] and now - closed > CLOSED_KEPT:
                 forget(entry, number)
 
 
@@ -1111,7 +1150,8 @@ def rows_of(state: dict | None, config: dict, seen: set, became_new: set, now: i
             continue
         for number_text, item in entry["items"].items():
             number, kind = int(number_text), item["kind"]
-            section = ("closed" if item["closed_at"] else "new" if item["new"]
+            # New comes first: closed before anyone looked is still news.
+            section = ("new" if item["new"] else "closed" if item["closed_at"]
                        else "activity" if item["changes"] else "open")
             pr = kind == "pr"
             public = {
@@ -1148,8 +1188,8 @@ def item_lines(item: dict, now: int) -> list:
     if item["changes"]:
         said.append(f"changed: {'; '.join(item['changes'])}")
     if item["closed_at"]:
-        said.append(f"gone since {item['closed_at']}"
-                    + (" (new, not shown before)" if item["new"] else ""))
+        said.append(f"NO LONGER OPEN since {item['closed_at']} (new, not shown before)"
+                    if item["new"] else f"gone since {item['closed_at']}")
     if item["as_of"]:
         said.append(f"(as of {item['as_of']})")
     return [f"  {'  '.join(said)}", f"      {item['title']}", f"      {item['url']}"]
@@ -1206,10 +1246,14 @@ def text_of(doc: dict, new_only: bool, now: int) -> str:
 def summary_of(doc: dict) -> str:
     """The timer's journal entry: counts, and what was not covered."""
     sections, cover = doc["sections"], doc["coverage"]
-    still_open = sum(len(sections[s]) for s in ("new", "activity", "open"))
+    unseen_gone = sum(bool(item["closed_at"]) for item in sections["new"])
+    new = len(sections["new"]) - unseen_gone
+    still_open = new + len(sections["activity"]) + len(sections["open"])
+    counts = [f"{new} new", f"{len(sections['activity'])} with activity",
+              f"{len(sections['closed'])} no longer open"]
+    counts += [f"{unseen_gone} new but no longer open"] if unseen_gone else []
     lines = [f"meute scan: {doc['verdict']}: {plural(still_open, 'open item')} "
-             f"({len(sections['new'])} new, {len(sections['activity'])} with activity, "
-             f"{len(sections['closed'])} no longer open); {cover['read_completely']} of "
+             f"({', '.join(counts)}); {cover['read_completely']} of "
              f"{plural(cover['in_scope'], 'repository', 'repositories')} read completely"]
     troubles = [*failure_lines(cover), *cover["organisations"], *cover["token"]]
     return "\n".join([*lines, *(f"  {line}" for line in troubles)]) + "\n"
@@ -1234,8 +1278,13 @@ def report(args, account: str, started: int, verdict: str, rows: list, cover: di
         text = text_of(doc, args.new, started)
         marks = {"new": ["new"] if args.new else ["new", "activity"], "activity": ["activity"],
                  "closed": ["closed"]}
-        acks = [{"repo": row["key"], "number": row["public"]["number"], "rev": row["rev"],
-                 "marks": marks[row["section"]]} for row in rows if row["section"] in marks]
+        for row in rows:
+            if row["section"] not in marks:
+                continue
+            # The full view has now listed a new item as closed too.
+            gone = row["section"] == "new" and row["public"]["closed_at"] and not args.new
+            acks.append({"repo": row["key"], "number": row["public"]["number"], "rev": row["rev"],
+                         "marks": marks[row["section"]] + (["closed"] if gone else [])})
     out = Path(args.out)
     (out / "ack.json").write_text(json.dumps(acks), encoding="utf-8")
     (out / "text").write_text(text, encoding="utf-8", errors="replace")
@@ -1275,8 +1324,7 @@ def run(args) -> int:
         for target in targets:
             became_new |= merge(state, target, config, now, first)
             seen |= {(target.key, number) for number in target.items}
-        for source in listing.ended:
-            state["sources"][source] = server
+        note_listing(state, listing, server, now)
         # Queued only while asked for, so turning it on later sends no backlog.
         if not config["notify"]:
             state["outbox"] = []
@@ -1337,6 +1385,9 @@ def next_batch(state: dict, config: dict) -> list:
 
 
 def message_for(state: dict, mode: str, batch: list) -> str:
+    # Said with a message that goes anyway; health reports it on its own.
+    short = (["The repository list has been incomplete for over 24h, so items may be missing."]
+             if lasting_shortfall(state) else [])
     if mode == "detail":
         lines = []
         for row in batch:
@@ -1345,15 +1396,16 @@ def message_for(state: dict, mode: str, batch: list) -> str:
             lines.append(f"{name}#{int(row['number'])} {one_line(row['kind'], 10)} by "
                          f"{one_line(row['author'], 60)} "
                          f"{url_of(name, row['kind'], row['number'])}")
-        return "\n".join(lines)
+        return "\n".join([*lines, *short])
     issues = sum(row["kind"] == "issue" for row in batch)
     kinds = [plural(count, word) for count, word in ((issues, "issue"),
                                                      (len(batch) - issues, "PR")) if count]
     repos = len({row["repo"] for row in batch})
     # Like health, names no repository (D4).
-    return (f"meute scan: {plural(len(batch), 'new item')} from other people "
-            f"({', '.join(kinds)}) in {plural(repos, 'repository', 'repositories')}. "
-            "See: meute scan")
+    counted = (f"meute scan: {plural(len(batch), 'new item')} from other people "
+               f"({', '.join(kinds)}) in {plural(repos, 'repository', 'repositories')}. "
+               "See: meute scan")
+    return "\n".join([counted, *short])
 
 
 def pending(args) -> int:
@@ -1379,7 +1431,8 @@ def delivered(args) -> int:
 
 
 def health(args) -> int:
-    """`<last good scan, epoch or -> <TAB> <repositories unread for over a day>`."""
+    """Tab-separated: the last good scan (epoch or -), the repositories unread
+    for over a day, and 1 where the repository list has been short that long."""
     state = load(Path(args.state_dir))
     last, stale = None, 0
     if state:
@@ -1389,7 +1442,8 @@ def health(args) -> int:
             if not entry["out_of_scope"] and since is not None \
                     and now_epoch() - since > UNREAD_LIMIT:
                 stale += 1
-    print(f"{'-' if last is None else int(last)}\t{stale}")
+    short = int(bool(state) and lasting_shortfall(state))
+    print(f"{'-' if last is None else int(last)}\t{stale}\t{short}")
     return 0
 
 

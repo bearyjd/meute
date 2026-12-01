@@ -396,20 +396,54 @@ disables and removes the scan units.
 
 ### New, activity, no longer open
 
-- **New**: an item filed since its repository came into view and not yet shown to
-  you. It stays new until `meute scan` or `meute scan --new` prints it **to a
+- **New**: an item filed since its repository's cutoff (below) and not yet shown
+  to you. It stays new until `meute scan` or `meute scan --new` prints it **to a
   terminal**. The timer, `--json`, a pipe, a redirect and a script never mark
   anything as seen (a plain run says so on stderr). For the strict "since the
   previous scan" view, read `found_this_scan` in the JSON.
+- **New but closed**: an item closed, merged or gone before you saw it is still
+  new. Both views keep it under New, marked
+  `NO LONGER OPEN since <time> (new, not shown before)` (in the JSON, `new` with
+  `closed_at` set), however long that takes. The full view marks it seen and done
+  with; `--new` clears only its new mark, which leaves it under No longer open for
+  what remains of its 14 days. Only open items are read, so one opened and closed
+  between two scans is never seen.
 - **Activity**: a known item with a later update, or a change of check state,
   review state, review request or draft state; also a reopened item, and an older
   one that was moved in. Changes accumulate until shown.
 - **No longer open**: closed, merged, deleted or moved. Listed until shown, for at
-  most 14 days. An item that comes back is activity, never new again.
+  most 14 days (new ones as above). An item that comes back is never marked new a
+  second time.
 
-The first scan is the baseline and announces nothing. So does the backlog of a
-repository that comes into view later: a newly joined organisation, or a
-repository you stop excluding or unarchive.
+### What counts as new in a repository that comes into view
+
+The first scan is the baseline and announces nothing. A repository first seen
+later, or one you stop excluding or unarchive, announces the items filed since its
+**cutoff** (less 5 minutes); older ones stay silent. The cutoff is taken from the
+listings that now return it (your own, an organisation's; the earlier time where
+both do) and is the last time that listing counted:
+
+- **Everything working**: the previous scan. A newly joined organisation or a
+  re-included repository brings no backlog.
+- **GitHub says something is hidden** (a token without the `repo` scope, results
+  withheld by single sign-on): no listing's time moves, so a repository first seen
+  during the shortfall or just after it counts from the last scan without one, or
+  from the first scan if there never was one.
+- **A listing that stops short or fails** keeps its time. An organisation whose
+  listing has never succeeded counts from the organisation check before its first
+  failure, or from the first scan.
+- **The organisation check fails**: an organisation first listed once it works
+  again counts from the last check that worked before, or from the first scan.
+
+The scan prefers announcing an old item once to never announcing a new one. After
+a lapse, and for as long as a shortfall lasts, a repository you have only now been
+given (a newly joined organisation, say) can therefore announce everything filed in
+it since that cutoff. With a permanent shortfall the cutoff never moves: fix the
+token or authorise single sign-on. A repository that left the listing and returns
+keeps the cutoff it had. What GitHub hides **without saying so** (an organisation
+that restricts the token and is missing from your organisations from the start, a
+repository not granted to a fine-grained token) cannot be told from new access:
+when it first appears, what was filed before the previous scan stays silent.
 
 ### What a failed read does
 
@@ -417,8 +451,8 @@ An item is called closed only when its repository was read completely. A failed,
 rate-limited or truncated read (at most 2,000 open issues and 1,000 open PRs are
 read per repository, newest first) applies what it did read, closes nothing, and
 shows the rest `(as of <date>)`. Item numbers are never forgotten, so nothing is
-announced twice, and an item filed during an outage is announced when it is first
-read. The verdict is `complete`, `partial` or `failed`.
+marked new twice, and an item filed during an outage is announced when it is first
+read, if it is still open then. The verdict is `complete`, `partial` or `failed`.
 
 **Coverage** is part of every report, by name: repositories left out by choice
 (archived, disabled, excluded, not included) and by failure (with the age of what
@@ -450,6 +484,10 @@ command `health` uses, with a 60 s limit:
   first, 50 per message with the rest on later runs. Titles are never sent. This
   puts your private repository names on your transport.
 
+If the repository list has been incomplete for over 24 h (as `health` counts it,
+below), a message that is being sent says so in a last line. `--notify` sends no
+message for that alone; `meute health --alert` does.
+
 Items leave the queue only when the command exits 0, so **make it exit non-zero
 when it fails to send**: `curl -fsS`, not `curl -s`, which exits 0 on an HTTP
 error and would drop the message. A message is never repeated, except that a crash
@@ -464,8 +502,13 @@ runs at next boot; start jitter 5 minutes). Its output, which names repositories
 goes to your journal: `journalctl --user -u meute-scan`. With a `scan:` section,
 `meute health` also reports an invalid section, an unarmed scan timer, no
 successful scan for 24 h (or three times the calendar's longest gap, if that is
-more), repositories not read completely for over 24 h (a count, no names) and an
-unreadable state. A failing `alert_cmd` is noted in the journal only.
+more), repositories not read completely for over 24 h (a count, no names), a
+repository list incomplete for over 24 h and an unreadable state. The list counts
+as incomplete when a listing or the organisation check stopped short or failed, the
+token lacks the `repo` scope, or single sign-on withheld results. Such a scan still
+succeeds, so health speaks only once scans more than 24 h apart have both found it
+so, with no complete listing between: one short scan is never reported. A failing
+`alert_cmd` is noted in the journal only.
 
 ### Cost
 
