@@ -267,6 +267,16 @@ test_exit_log_line() {
   local root="$FIXTURE/exitlog" repo="$FIXTURE/exitlog/git-lk" log out rc before
   _runlock_fixture "$root" "$repo" tier2
   log="$root/state/log"
+  # The runner stamps each line with `date +%G-%V`, and every reader below asks
+  # it again and counts only that week's lines. A test that crossed midnight
+  # into a new ISO week lost its own lines, so the week -- and nothing else
+  # about the clock -- is pinned here, for the fires and the readers alike.
+  local real_date; real_date="$(command -v date)"
+  mkdir -p "$root/clock"
+  printf '#!/bin/sh\n[ "$*" != "+%%G-%%V" ] || { echo 2001-07; exit 0; }\nexec %q "$@"\n' \
+    "$real_date" > "$root/clock/date"
+  chmod +x "$root/clock/date"
+  local -x PATH="$root/clock:$PATH"
   local fire=( env PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" daily )
 
   # A manifest that fails validation: one died line, naming the cause.
@@ -349,6 +359,9 @@ test_exit_log_line() {
     "$(date +%G-%V)" >> "$log"
   is  "exit log: ...nor become the inbox's last_run" \
       "$(MEUTE_ROOT="$root" python3 "$root/lib/inbox.py" dump | jq -r .status.last_run)" "$last_ok"
+  # A line stamped by another clock would put the week boundary back.
+  is  "exit log: every line carries the pinned week" \
+      "$(grep -vc $'\tweek=2001-07\t' "$log")" "0"
 }
 
 # P0.10: a workflow runs both suites on push and PR, using no third-party

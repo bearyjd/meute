@@ -261,8 +261,14 @@ cmd_findings() {
   sort -t"$(printf '\t')" -k1,1 -k2,2n "$tmp" | awk -F'\t' '
     $1 != last { if (NR > 1) printf "\n"; printf "  %s\n", $1; last = $1 }
     { printf "    %-9s %-9s %-46s %s\n", $5, $3, $4, substr($6, 1, 62) }'
+  # Column 7: promote refuses a triage report, so never suggest it for one.
+  local kinds; kinds="$(cut -f7 "$tmp" | sort -u)"
   rm -f "$tmp"
-  note "act with: meute promote <id> -f <n>   |   meute dismiss <id> -f <n> -r <reason>"
+  local first="meute promote <id> -f <n>"
+  [[ "$kinds" != triage ]] || first="meute resolve <id> -f <n> -m <what you did>"
+  note "act with: ${first}   |   meute dismiss <id> -f <n> -r <reason>"
+  [[ "$kinds" != *$'\n'triage ]] \
+    || note "GitHub triage findings cannot be promoted: act on the item, then meute resolve <id> -f <n> -m <what you did> (or meute dismiss)"
 }
 
 cmd_reports() {

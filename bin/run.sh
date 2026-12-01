@@ -390,6 +390,12 @@ run_entry() {
   engine="${ENGINE_OVERRIDE:-$(jq -r '.engine' <<< "$entry")}"
   local kind; kind="$(jq -r '.kind' <<< "$entry")"
   local collect; collect="$(jq -r '.collect // ""' <<< "$entry")"
+  # A pinned run's token must not reach the engine by another door: the same
+  # value may be exported here. Dropped from the login probe, the collector
+  # (which asks gh's own store) and the engine alike.
+  if [[ -n "$(jq -r '.account // ""' <<< "$entry")" ]]; then
+    ENGINE_ENV+=( -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN )
+  fi
   # The tier's tool list is what keeps untrusted text harmless, and only claude
   # is handed it: the manifest pins the engine, and --engine cannot undo that.
   [[ -z "$collect" || "$engine" == "claude" ]] \
@@ -886,12 +892,14 @@ copy_worktree_files() {
 # is unreachable to it by construction. The policy that governs a contribution
 # has to travel in the prompt, not as a filename.
 etiquette_content() {
-  local rel; rel="$(jq -r '.etiquette' <<< "$1")"
-  if [[ -z "$rel" || ! -f "${MEUTE_ROOT}/${rel}" ]]; then
+  local rel path; rel="$(jq -r '.etiquette' <<< "$1")"
+  # Absolute, or relative to MEUTE_ROOT: what the validator's os.path.join reads.
+  path="$rel"; [[ "$path" == /* ]] || path="${MEUTE_ROOT}/${path}"
+  if [[ -z "$rel" || ! -f "$path" ]]; then
     printf '(no etiquette file — this project must not receive a contribution)\n'
     return 0
   fi
-  cat "${MEUTE_ROOT}/${rel}"
+  cat -- "$path"
 }
 
 check_audit_claim_results() {

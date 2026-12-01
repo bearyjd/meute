@@ -804,6 +804,32 @@ test_plan_state_ignored() {
   done
 }
 
+# Everything under state/ belongs to this machine: it names private repositories,
+# carries findings, or (fleet-writes.enabled) is an owner's switch that must
+# never arrive by `git pull`. Listing files one by one left each new writer
+# untracked and visible, so the directory is ignored whole and only .gitkeep is
+# kept. `-v` names the rule's file, so a global excludes file cannot pass these.
+test_state_ignored() {
+  local f
+  for f in state/log state/cursor state/cron.log \
+           state/run-selections/abc.json state/run-selections/abc.cancelled \
+           state/run-selections/.tmp-abc state/runs/abc/claim.json \
+           state/evidence/abc.json state/receipts/decisions/abc.json \
+           state/fleet-writes.enabled state/.selftest-abc/a \
+           state/plan-queue.invalid-20260101T000000.json \
+           state/_live.yaml state/tickets.yaml state/stages state/stages.lock \
+           state/.plan-web-run.log state/.hostcheck.abc state/.meute-evidence-abc \
+           state/rate-limits.json.tmp.123 state/lock-info state/tmp/run.1.abc/x \
+           state/a-file-no-rule-names-yet; do
+    is "gitignore: ${f} never reaches the public harness" \
+      "$(git -C "$REPO" check-ignore -v --no-index -- "$f" | cut -d: -f1)" ".gitignore"
+  done
+  is "gitignore: state/.gitkeep stays trackable" \
+    "$(git -C "$REPO" check-ignore -q --no-index -- state/.gitkeep; echo $?)" "1"
+  is "gitignore: state/.gitkeep is still the only tracked file under state/" \
+    "$(git -C "$REPO" ls-files -- state)" "state/.gitkeep"
+}
+
 # `repos.local.yaml` and one exact backup name were listed individually, so
 # any other copy of the fleet config -- a dated backup taken before a schema
 # migration, the one a human makes before an edit -- was untracked and
@@ -1922,6 +1948,67 @@ PY
   has "etiquette content carries the agent axis"      "$rendered" "autonomous_agents"
 }
 
+
+# The validator and the runner must read `etiquette:` the same way: relative to
+# the meute checkout, or absolute. A path the validator accepted and the runner
+# could not find told the engine the project had no policy at all.
+test_etiquette_paths() {
+  local root="$FIXTURE/etiquette-paths" outside="$FIXTURE/etiquette-outside" form value out prompt
+  mkdir -p "$root"/{etiquette,tasks,state,stub} "$outside" "$root/clone"
+  # A dry run still asks the engine whether it is logged in; CI has no claude.
+  printf '#!/bin/sh\necho %s\n' \
+    "'{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}'" \
+    > "$root/stub/claude"
+  chmod +x "$root/stub/claude"
+  ln -sfn "$REPO/lib" "$root/lib"; ln -sfn "$REPO/bin" "$root/bin"; ln -sfn "$REPO/contrib" "$root/contrib"
+  printf 'POLICY[{{ETIQUETTE}}]\n{{ETIQUETTE_CONTENT}}\n' > "$root/tasks/t.md"
+  printf 'ai_policy: required\nmarker: relative-policy\n' > "$root/etiquette/upstream.yaml"
+  printf 'ai_policy: required\nmarker: absolute-policy\n' > "$outside/upstream.yaml"
+  git -C "$root/clone" init -q -b main
+  echo x > "$root/clone/f.txt"; git -C "$root/clone" add -A
+  git -C "$root/clone" -c user.email=t@t -c user.name=t commit -qm init
+
+  python3 - "$root" <<'PY'
+import sys, pathlib, yaml
+root = pathlib.Path(sys.argv[1])
+yaml.safe_dump({
+    "version": 1,
+    "defaults": {"engine": "claude", "model": "sonnet", "file_budget": 5, "timeout_seconds": 60},
+    # A community share of 1: the fixture's only entry must be selectable.
+    "policy": {"quota_floor_percent": 30, "community_share": 1,
+               "tier3_max_in_flight": 3, "branch_prefix": "meute"},
+    "tiers": {"tier2": {"tools": "Read", "permission_mode": "dontAsk", "writes_code": False,
+                        "network": "proxied"}},
+    "tasks": {"t": {"tier": "tier2", "template": "tasks/t.md", "slots": ["daily"]}},
+    "repos": [],
+    "community": [{"name": "upstream", "repo": "owner/upstream", "path": str(root / "clone"),
+                   "spec": "fixture upstream", "etiquette": "etiquette/upstream.yaml",
+                   "tasks": ["t"]}],
+}, open(root / "repos.yaml", "w"), sort_keys=False)
+PY
+
+  for form in relative absolute; do
+    value="etiquette/upstream.yaml"
+    [[ "$form" == absolute ]] && value="$outside/upstream.yaml"
+    yaml_edit "$root/repos.yaml" "$root/${form}.yaml" "d['community'][0]['etiquette'] = '${value}'"
+    is "etiquette ${form}: the validator accepts the path" \
+       "$(validate "$root/${form}.yaml" "$root")" "ok: $root/${form}.yaml"
+    rm -f "$root/state/dry-run-prompt.md"
+    out="$(env PATH="$root/stub:$PATH" MEUTE_MANIFEST="$root/${form}.yaml" MEUTE_QUOTA_STUB=100 \
+             "$root/bin/run.sh" daily --dry-run 2>&1)"
+    prompt="$(cat "$root/state/dry-run-prompt.md" 2>/dev/null)"
+    has   "etiquette ${form}: the runner injects the file the validator accepted" \
+          "$prompt" "marker: ${form}-policy"
+    hasnt "etiquette ${form}: ...and never calls it missing" "${prompt}${out}" "(no etiquette file"
+    has   "etiquette ${form}: ...naming the path as written" "$prompt" "POLICY[${value}]"
+  done
+
+  for value in etiquette/absent.yaml "$outside/absent.yaml"; do
+    yaml_edit "$root/repos.yaml" "$root/absent.yaml" "d['community'][0]['etiquette'] = '${value}'"
+    has "etiquette: a missing file is still refused (${value##"$FIXTURE"/})" \
+        "$(validate "$root/absent.yaml" "$root")" "community.upstream.etiquette: file not found: ${value}"
+  done
+}
 
 # The quota gate is the promise that scheduled work never starves interactive
 # work. A broken probe must stop the fleet, not silently unlock it.
@@ -6347,6 +6434,7 @@ test_cap
 test_dismiss_and_edges
 test_resolve
 test_community_gates
+test_etiquette_paths
 test_quota_gate
 test_runner_uses_selected_engine_quota
 test_mixed_engine_quota
@@ -6378,6 +6466,7 @@ test_suggest_features_queued
 test_add_repo
 test_discover
 test_plan_state_ignored
+test_state_ignored
 test_private_manifest_copies_ignored
 test_tier_tools_must_be_string
 test_plan_tier_class

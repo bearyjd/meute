@@ -24,8 +24,9 @@ never have to choose between committing your project list and using the tool.
 MEUTE_MANIFEST  >  repos.local.yaml  >  repos.yaml
 ```
 
-`reports/*/` and the fleet's files under `state/` are gitignored too: reports
-name your repos and carry unfixed findings, so never force-add them (see
+`reports/*/` and everything under `state/` except its tracked `.gitkeep` are
+gitignored too: reports name your repos and carry unfixed findings, and `state/`
+names your repos and holds this machine's switches, so never force-add them (see
 *Output*).
 
 ## Quick start
@@ -211,6 +212,7 @@ not seen at all.
 triage:
   - name: github
     tasks: [gh-triage]
+    account: your-github-login   # recommended: the account to triage
 ```
 
 `repos.local.yaml` and `MEUTE_MANIFEST` select standalone manifests. If your
@@ -242,18 +244,63 @@ Then under its `tasks:` mapping:
 Run `./bin/run.sh --validate` after editing. A manifest that fails validation
 stops every daily and weekly run, not only triage.
 
+**Which account.** Set `account:` to the login to triage; it is recommended.
+Without it the run triages whatever `gh` resolves when it fires, which changes
+after `gh auth switch` or with `GH_TOKEN`, `GITHUB_TOKEN` or `GH_HOST` in the
+runner's environment. With it, the collector reads that account's token with
+`gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
+calls, in place of those three variables. The token stays in the collector process
+and those calls: meute does not put it in the runner's shell, the engine's
+environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
+`GITHUB_TOKEN` and their enterprise forms from the engine's environment. Only
+those names: a copy of the token you export under another one is still inherited
+by the engine. The `gh`
+calls that carry the token get only `PATH`, locale, time zone and `TMPDIR` from
+your shell, and an empty folder as home and `gh` config: no proxy, certificate
+override, pager or `gh` setting of yours applies to them, so a host that needs one
+to reach GitHub cannot use a pin. While collection runs the token is in memory and in
+the environment of the `gh` processes, readable by your own user. Core files are
+switched off for them, but a system crash handler may not honour that. The collector then asks GitHub who the
+token belongs to, and unless that is the pinned login (compared without regard to
+case) no engine starts. The same happens when `gh` holds no token for the login.
+`gh`'s active account is never switched.
+
+Sign the account in first (`gh auth login --hostname github.com`) and write the
+login exactly as `gh auth status` shows it, capitals included, because `gh`'s own
+token lookup is case-sensitive. This needs `gh` 2.40 or later, and `github.com`
+accounts only. `account:` is allowed on a `triage:` entry only; the validator
+refuses it on a `repos:` or `community:` entry, whose `gh` calls are unchanged. A
+`triage:` entry takes known keys only, so a misspelt `acount:` fails, and an
+entry that pins an account takes no `worktree_files`.
+
+Limits of the pin, worth knowing:
+
+- An `account:` written outside the entry (under `defaults:`, say), or lost to a
+  key written twice in YAML, is ignored without an error. Check the `Authenticated
+  user` line of a report after changing the manifest.
+- Do not repin an existing triage entry to another account. A complete run
+  supersedes earlier findings under the same entry name whoever collected them,
+  so use a new `name:` for another account.
+- The engine's environment is filtered by variable name, as above.
+- A failed organization list that prints nothing reads as no organizations, and
+  an item opened while collection runs can be missed; both runs still say
+  `complete`.
+
 **What the model can do.** Issue and PR text is written by other people, so the
-model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell, no
-network, no edits. Before the engine starts, the runner makes every GitHub call
-itself with a fixed script (`lib/gh_triage.py`: `gh api user` for your login,
-`org list`, `repo list`, `issue list`, `pr list` and `search`, all reads) and
-writes the result into the run's worktree. Collection gets up to half the task's
-timeout. The validator refuses a `tier2-triage` that has any other tool, an
+model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell,
+no network, no edits. Before the engine starts, the runner makes every GitHub
+call itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when
+`account:` is set, `gh api user` for your login, `org list`, `repo list`, `issue
+list`, `pr list` and `search`, all reads) and writes the result into the run's
+worktree. The collector's GitHub calls are budgeted at half the task's timeout;
+the watchdog around it allows 60 seconds more and a 30-second grace before
+killing it. The validator refuses a `tier2-triage` that has any other tool, an
 `allowed_tools` list or an engine other than claude, and a `triage:` entry that
 carries any task not on such a tier, tickets, an image or a container runtime.
 Its `name` must differ from every `repos:` and `community:` name.
 
-**When it runs.** On the host, with your `gh` login. Like every queue entry it
+**When it runs.** On the host, with your `gh` login (the pinned one when
+`account:` is set). Like every queue entry it
 takes its turn in the round-robin: it goes first only while the daily cursor is
 unset or after the rotation wraps, and a staged plan takes precedence. To run it
 now without moving the daily cursor:
@@ -263,11 +310,13 @@ now without moving the daily cursor:
 ```
 
 **Its findings.** Dismiss or resolve them; they cannot be promoted (there is no
-checkout to draft a ticket against) and `findings verify` answers `unknown`. A
-finding is identified by its `owner/repo#N` alone, so a dismissed item stays
-dismissed in later reports even if what is said about it changes. The runner
-records `coverage: complete` or `partial` in each report; only a complete run
-supersedes earlier findings it no longer raises.
+checkout to draft a ticket against) and `findings verify` answers `unknown`. The
+line under `meute findings` says so: it offers `resolve` in place of `promote`
+when only triage findings are listed, and adds the exception when both kinds
+are. A finding is identified by its `owner/repo#N` alone, so a dismissed item
+stays dismissed in later reports even if what is said about it changes. The
+runner records `coverage: complete` or `partial` in each report; only a complete
+run supersedes earlier findings it no longer raises.
 
 Reports name your private repos' issues and PRs. `reports/*/` is gitignored;
 never force-add `reports/github/`.
@@ -1062,7 +1111,8 @@ the file itself. That is what lets a read-only tier produce a report at all.
 Each allowlisted project needs `etiquette/<project>.yaml`
 (see [`etiquette/example-project.yaml`](etiquette/example-project.yaml)):
 `ai_policy`, `cla`, `pr_size_preference`, `comment_before_pr`. No etiquette file,
-no contribution.
+no contribution. The entry's `etiquette:` path is relative to the meute checkout,
+or absolute if you keep the file elsewhere; `~` and `$VARS` are not expanded.
 
 Three stages, each refusing work the previous one did not clear:
 
