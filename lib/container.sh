@@ -151,9 +151,11 @@ podman_available() {
   command -v "${podman[0]}" >/dev/null 2>&1
 }
 
+# Queries only, so no stdin: container_run makes some of them while the
+# engine's prompt is waiting on it.
 podman_run() {
   local -a podman; read -ra podman <<< "$(podman_cmd)"
-  timeout "$PODMAN_TIMEOUT" "${podman[@]}" "$@" 9>&-
+  timeout "$PODMAN_TIMEOUT" "${podman[@]}" "$@" 9>&- < /dev/null
 }
 
 # What the tag points at right now: "<digest> <id>", from ONE inspect.
@@ -385,6 +387,12 @@ container_argv() {
     fi
     local var
     for var in "${ENGINE_BILLING_VARS[@]}"; do CONTAINER_ARGV+=( "--unsetenv=${var}" ); done
+    # A caller that has a prompt to feed says so, with CONTAINER_PROMPT_FILE;
+    # without -i podman gives the container an empty stdin. Never the
+    # preflight, which takes none. Detach keys are off: podman scans an
+    # attached stdin for them, terminal or not, and a prompt may hold them.
+    [[ "$stage" == "preflight" || -z "${CONTAINER_PROMPT_FILE:-}" ]] \
+      || CONTAINER_ARGV+=( -i --detach-keys= )
   fi
   local -a profile=()
   container_network_argv "$stage" "$network" || return 1
@@ -456,7 +464,8 @@ container_outer_bound() {
 
 # Assemble and execute. Writes nothing to stdout of its own -- the command's
 # output is the caller's to redirect, exactly as the host path's is -- and
-# returns the command's exit status.
+# returns the command's exit status. The command's stdin is the file named by
+# CONTAINER_PROMPT_FILE and nothing else: never this shell's.
 #
 # Sets CONTAINER_STARTED to 1 only if the container process existed. The exit
 # status cannot say so: podman forwards the contained process's own, so a
@@ -495,7 +504,8 @@ container_run() {
   local -a podman; read -ra podman <<< "$(podman_cmd)"
   local seconds; seconds="$(jq -r '.timeout_seconds // ""' <<< "$entry")"
   timeout --kill-after="$CONTAINER_STOP_TIMEOUT" "$(container_outer_bound "$seconds")" \
-    "${podman[@]}" run --pidfile "${piddir}/pid" "${CONTAINER_ARGV[@]:1}" 9>&- || rc=$?
+    "${podman[@]}" run --pidfile "${piddir}/pid" "${CONTAINER_ARGV[@]:1}" 9>&- \
+    < "${CONTAINER_PROMPT_FILE:-/dev/null}" || rc=$?
   [[ -s "${piddir}/pid" ]] && CONTAINER_STARTED=1
   rm -f "${piddir}/pid"; rmdir "$piddir" 2>/dev/null \
     || container_note "could not remove the pidfile directory ${piddir}"

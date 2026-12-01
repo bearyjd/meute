@@ -44,7 +44,7 @@ class AuditIntentTest(unittest.TestCase):
             "fi\n"
             '[[ "$1" == "-p" && -n "${AUDIT_STUB_REPORT:-}" ]] || exit 77\n'
             '[[ "$(git rev-parse HEAD)" == "$AUDIT_STUB_SHA" ]] || exit 78\n'
-            'printf "%s\\n" "$2" > "$AUDIT_STUB_PROMPT"\n'
+            'cat > "$AUDIT_STUB_PROMPT"\n'
             'cat README.md > "$AUDIT_STUB_SOURCE"\n'
             'jq -n --rawfile result "$AUDIT_STUB_REPORT" \'{result: $result, is_error: false}\'\n'
         )

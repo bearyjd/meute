@@ -26,7 +26,8 @@
 # (PRP-004 §4.4): on the host the runner cds into the worktree and wraps the
 # call in `timeout`, while in a container the working directory is /work,
 # podman enforces the timeout, and the paths the engine is told about are the
-# container's. The host path is reconstructed by bin/run.sh exactly as it was.
+# container's. The redirection includes stdin, which is how claude gets its
+# prompt on both sides.
 
 # --------------------------------------------------------------------------
 # Engine invocation. Returns a normalised (report, status, cost, turns) via
@@ -35,13 +36,14 @@
 # JSONL events and writes the final message to a file.
 # --------------------------------------------------------------------------
 engine_argv_claude() {
-  local prompt_file="$1"
   # The builder declares what it built, so the container's credential check
   # never has to inspect the command. See the note above ENGINE_ARGV_ENGINE.
   ENGINE_ARGV_ENGINE="claude"
+  # No prompt here: any local user can read an argument in /proc/<pid>/cmdline.
+  # A bare -p reads it from stdin, so every caller redirects the prompt file.
   ENGINE_ARGV=(
     claude
-    -p "$(cat "$prompt_file")"
+    -p
     --output-format json
     --model "$MODEL"
     --tools "$TOOLS"
@@ -186,6 +188,10 @@ codex_sandbox() {
 # (nothing the runner reads may land in the branch -- commit_worktree runs
 # `git add -A`). The runtime is a parameter for the same reason -- it decides
 # the sandbox above, and it comes from the entry, never from the environment.
+#
+# The prompt is still an argument here, so it is readable in
+# /proc/<pid>/cmdline. codex appends whatever is on stdin to a prompt given
+# this way, so the caller must give it an empty one.
 engine_argv_codex() {
   local prompt_file="$1" workdir="$2" last_message="$3" runtime="${4:-host}"
   ENGINE_ARGV_ENGINE="codex"
