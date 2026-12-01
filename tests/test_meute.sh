@@ -4801,10 +4801,18 @@ STUB
     MEUTE_PODMAN="$root/stub/podman" container_ready "$entry" >/dev/null 2>&1
     ENGINE_ARGV_ENGINE=claude
     container_argv "$entry" build claude "$root/work" "$root/out" -- git status
+    printf '%s\n' "${CONTAINER_ARGV[@]}" > "$root/argv-noprompt"
+    CONTAINER_PROMPT_FILE="$root/prompt"
+    container_argv "$entry" build claude "$root/work" "$root/out" -- git status
     printf '%s\n' "${CONTAINER_ARGV[@]}" ) > "$root/argv-none"
   argv="$(tr '\n' ' ' < "$root/argv-none")"
+  is  "argv: no stdin attached without a prompt file" \
+      "$(grep -cx -- '-i' "$root/argv-noprompt")" "0"
+  is  "argv: detach keys are off when it is" \
+      "$(grep -cx -- '--detach-keys=' "$root/argv-none")" "1"
 
   has "argv: it is a podman run"              "$argv" "run "
+  is  "argv: stdin is attached, for the prompt" "$(grep -cx -- '-i' "$root/argv-none")" "1"
   has "argv: the container is removed"        "$argv" "--rm"
   has "argv: the host uid is kept"            "$argv" "--userns=keep-id:uid=1000,gid=1000"
   has "argv: every capability is dropped"     "$argv" "--cap-drop=ALL"
@@ -4857,6 +4865,8 @@ STUB
     printf '%s\n' "${CONTAINER_ARGV[@]}" ) > "$root/argv-pre"
   argv="$(tr '\n' ' ' < "$root/argv-pre")"
   has   "argv (preflight): takes no network whatever the tier says" "$argv" "--network=none"
+  # It takes no prompt, and must not read the caller's terminal.
+  is    "argv (preflight): no stdin attached" "$(grep -cx -- '-i' "$root/argv-pre")" "0"
   hasnt "argv (preflight): and no proxy"                            "$argv" "HTTPS_PROXY"
   # §4.4 gives the preflight no mounts: it reads a credential, and a scratch
   # tree it cannot use is a scratch tree it should not have.
@@ -4951,6 +4961,7 @@ STUB
     container_argv "$entry" probe "" "$root/work" "$root/out" -- true
     printf '%s\n' "${CONTAINER_ARGV[@]}" ) > "$root/argv-probe"
   hasnt "argv (probe): no engine, so nothing to unset" "$(tr '\n' ' ' < "$root/argv-probe")" "--unsetenv"
+  is    "argv (probe): ...and no stdin attached" "$(grep -cx -- '-i' "$root/argv-probe")" "0"
   # An empty list is a refusal, not a run with nothing unset.
   out="$( source "$REPO/lib/container.sh"
           export MEUTE_PODMAN="$root/stub/podman"
@@ -5370,10 +5381,12 @@ test_p2_engine_argv() {
   local argv
   argv="$( source "$REPO/lib/engines.sh"
            MODEL=sonnet TOOLS="Read,Edit" PERMISSION_MODE=acceptEdits ALLOWED_TOOLS="Bash(pytest:*)" \
-           MEUTE_SETTING_SOURCES= engine_argv_claude "$root/prompt"
+           MEUTE_SETTING_SOURCES= engine_argv_claude
            printf '%s\n' "${ENGINE_ARGV[@]}" )"
   is  "engine argv: claude is the command"      "$(head -1 <<< "$argv")" "claude"
-  has "engine argv: the prompt is passed"       "$argv" "do the thing"
+  # -p with nothing after it but the next flag: the prompt is read from stdin.
+  is  "engine argv: print mode, with no prompt as its argument" \
+      "$(grep -A1 -x -- '-p' <<< "$argv" | tail -1)" "--output-format"
   has "engine argv: json envelope"              "$argv" "--output-format"
   has "engine argv: the model"                  "$argv" "sonnet"
   has "engine argv: the tier's tools"           "$argv" "Read,Edit"
@@ -5386,6 +5399,8 @@ test_p2_engine_argv() {
            WRITES_CODE=1 MEUTE_CODEX_MODEL= engine_argv_codex "$root/prompt" /work /out/codex-last
            printf '%s\n' "${ENGINE_ARGV[@]}" )"
   is  "engine argv: codex is the command"        "$(head -1 <<< "$argv")" "codex"
+  # codex still takes it as an argument, so it is still readable in /proc.
+  is  "engine argv: codex takes the prompt as its last argument" "$(tail -1 <<< "$argv")" "do the thing"
   has "engine argv: the workdir is a parameter"  "$argv" "/work"
   has "engine argv: so is the final-message file" "$argv" "/out/codex-last"
   has "engine argv: a writing tier gets workspace-write" "$argv" "workspace-write"
@@ -5567,6 +5582,135 @@ PY
   hasnt "sandbox: ...and never full access on the host"  "$host_sandbox" "danger"
 }
 
+
+# Issue #51: any local user can read an argument in /proc/<pid>/cmdline, so
+# claude's prompt goes on stdin. Through the real runner, host and container:
+# the command carries none of it and all of it arrives. The claude prompt here
+# is over the 128 KiB Linux allows one argument.
+test_prompt_on_stdin() {
+  local root="$FIXTURE/prompt-stdin" repo="$FIXTURE/prompt-stdin/git-lk" out
+  _runlock_fixture "$root" "$repo" tier2
+  local filler; filler="$(printf '%200000s' '' | tr ' ' x)"
+  printf 'PROMPT-FIRST {{REPO_NAME}}\n%s\nPROMPT-LAST\n' "$filler" > "$root/tasks/t.md"
+  printf 'PROMPT-FIRST lk\n%s\nPROMPT-LAST\n' "$filler" > "$root/expected"
+  cat > "$root/stub/claude" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "auth" ]]; then printf '{"loggedIn":true,"subscriptionType":"max","authMethod":"stub"}\n'; exit 0; fi
+printf '%s\n' "$@" > "$(dirname "$0")/args"
+cat > "$(dirname "$0")/stdin"
+jq -n '{is_error:false,result:"## Summary\nstub ran",total_cost_usd:0.01,num_turns:1}'
+STUB
+  out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" daily 2>&1 <<< 'CALLER-STDIN')"
+  has "prompt stdin (host): the run completes" "$out" "status=ok"
+  cmp -s "$root/expected" "$root/stub/stdin" \
+    && ok "prompt stdin (host): claude reads the whole prompt, byte for byte" \
+    || bad "prompt stdin (host): claude reads the whole prompt, byte for byte" \
+           "$(wc -c < "$root/stub/stdin" 2>/dev/null || echo no) bytes arrived"
+  is  "prompt stdin (host): none of it is in the command" \
+      "$(grep -c 'PROMPT-' "$root/stub/args" 2>/dev/null)" "0"
+
+  # The podman stub attaches stdin only when given -i, as podman does. Its
+  # other subcommands read whatever stdin they get, as a forwarding wrapper
+  # may: the prompt must still be whole when the run starts.
+  local croot="$FIXTURE/prompt-stdin-c"; p4_fixture "$croot"
+  ln -sfn "$REPO/lib" "$croot/lib"; ln -sfn "$REPO/bin" "$croot/bin"; ln -sfn "$REPO/contrib" "$croot/contrib"
+  mkdir -p "$croot/stub"
+  printf 'PROMPT-FIRST {{REPO_NAME}}\n%s\nPROMPT-LAST\n' "$filler" > "$croot/tasks/audit-security.md"
+  printf 'PROMPT-FIRST netlens\n%s\nPROMPT-LAST\n' "$filler" > "$croot/expected"
+  cat > "$croot/stub/podman" <<STUB
+#!/usr/bin/env bash
+dir="$croot/stub"
+if [[ "\$1" != run ]]; then
+  cat >> "\$dir/query-stdin"
+  case "\$*" in
+    *"image inspect"*) printf '%s %s\n' "$P4_DIGEST" "$P2_ID" ;;
+    *"{{.State.Running}}"*) printf 'true\n' ;;
+    *"NetworkSettings"*) printf '10.89.14.10\n' ;;
+    "secret exists atelier-claude-token") exit 0 ;;
+    *) exit 125 ;;
+  esac
+  exit 0
+fi
+attached=0
+for a in "\$@"; do
+  [[ "\$a" == "$P2_ID" ]] && break
+  [[ "\$a" == "-i" || "\$a" == "--interactive" ]] && attached=1
+done
+if [[ "\$*" == *"codex login status"* ]]; then
+  printf '%s\n' "\$attached" > "\$dir/preflight-attached"
+  printf 'Logged in using ChatGPT\n'; exit 0
+fi
+printf '%s\n' "\$@" > "\$dir/args"
+printf '%s\n' "\$attached" > "\$dir/attached"
+if (( attached )); then cat > "\$dir/stdin"; else : > "\$dir/stdin"; fi
+if [[ "\$*" == *"codex exec"* ]]; then
+  out="\$(printf '%s\n' "\$@" | sed -n 's|^\(.*\):/out:Z\$|\1|p' | head -1)"
+  printf '## Summary\nstub ran\n' > "\$out/codex-last"
+else
+  printf '{"is_error":false,"result":"## Summary ran","total_cost_usd":0.01,"num_turns":1}\n'
+fi
+STUB
+  chmod +x "$croot/stub/podman"
+  yaml_edit "$croot/repos.yaml" "$croot/repos.yaml" \
+    "d['repos'][0]['tasks'] = ['audit-security']; d['repos'][0]['tickets'] = []; d['community'] = []"
+  out="$(PATH="$croot/stub:$PATH" MEUTE_PODMAN="$croot/stub/podman" MEUTE_QUOTA_STUB=100 \
+         "$croot/bin/run.sh" daily --repo netlens 2>&1 <<< 'CALLER-STDIN')"
+  has "prompt stdin (container): the run completes" "$out" "status=ok"
+  is  "prompt stdin (container): podman run is given -i" "$(cat "$croot/stub/attached" 2>/dev/null)" "1"
+  cmp -s "$croot/expected" "$croot/stub/stdin" \
+    && ok "prompt stdin (container): the whole prompt reaches the container" \
+    || bad "prompt stdin (container): the whole prompt reaches the container" \
+           "$(wc -c < "$croot/stub/stdin" 2>/dev/null || echo no) bytes arrived"
+  is  "prompt stdin (container): none of it is in the podman command" \
+      "$(grep -c 'PROMPT-' "$croot/stub/args" 2>/dev/null)" "0"
+  is  "prompt stdin (container): no other podman call reads stdin" \
+      "$(wc -c < "$croot/stub/query-stdin" 2>/dev/null)" "0"
+
+  # A caller with no prompt file hands the container nothing, whatever its own
+  # stdin holds: even a stub that reads without -i sees none of it.
+  : > "$croot/stub/leak"
+  ( source "$REPO/lib/container.sh"
+    printf '#!/bin/sh\ncat > "%s"\n' "$croot/stub/leak" > "$croot/stub/reader"
+    chmod +x "$croot/stub/reader"
+    container_argv() { CONTAINER_ARGV=( run image ); }
+    MEUTE_PODMAN="$croot/stub/reader" container_run '{"timeout_seconds":5}' build claude "" "" -- x \
+      <<< 'CALLER-STDIN' ) >/dev/null 2>&1
+  is  "prompt stdin (container): the caller's stdin never reaches podman run" \
+      "$(wc -c < "$croot/stub/leak")" "0"
+
+  # codex takes the prompt as an argument and appends anything on stdin to it,
+  # so it is given nothing there -- least of all the runner's own stdin.
+  printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$root/tasks/t.md"
+  cat > "$root/stub/codex" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "login" ]]; then printf 'Logged in using ChatGPT\n'; exit 0; fi
+cat > "$(dirname "$0")/codex-stdin"
+printf '%s\n' "${@: -1}" > "$(dirname "$0")/codex-prompt"
+while (( $# )); do [[ "$1" != -o ]] || printf '## Summary\nstub ran\n' > "$2"; shift; done
+STUB
+  chmod +x "$root/stub/codex"
+  : > "$root/state/cursor"
+  out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 MEUTE_CODEX_QUOTA_CMD='echo 100' \
+         "$root/bin/run.sh" daily --engine codex 2>&1 <<< 'CALLER-STDIN')"
+  has "prompt stdin (codex host): the run completes" "$out" "status=ok"
+  is  "prompt stdin (codex host): the prompt is still its argument" \
+      "$(cat "$root/stub/codex-prompt" 2>/dev/null)" "PROMPT-CODEX lk"
+  is  "prompt stdin (codex host): and its stdin is empty" \
+      "$(wc -c < "$root/stub/codex-stdin" 2>/dev/null)" "0"
+
+  printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$croot/tasks/audit-security.md"
+  : > "$croot/state/cursor"
+  out="$(PATH="$croot/stub:$PATH" MEUTE_PODMAN="$croot/stub/podman" MEUTE_QUOTA_STUB=100 \
+         MEUTE_CODEX_QUOTA_CMD='echo 100' \
+         "$croot/bin/run.sh" daily --repo netlens --engine codex 2>&1 <<< 'CALLER-STDIN')"
+  has "prompt stdin (codex container): the run completes" "$out" "status=ok"
+  is  "prompt stdin (codex container): the prompt is still its argument" \
+      "$(grep -cx 'PROMPT-CODEX netlens' "$croot/stub/args")" "1"
+  is  "prompt stdin (codex container): and its stdin is empty" \
+      "$(wc -c < "$croot/stub/stdin" 2>/dev/null)" "0"
+  is  "prompt stdin (codex container): the preflight attaches no stdin" \
+      "$(cat "$croot/stub/preflight-attached" 2>/dev/null)" "0"
+}
 
 # podman's --timeout bounds the CONTAINER; it does nothing about a podman
 # client or control-plane call that stalls. Under a timer that is the whole
@@ -6491,7 +6635,7 @@ STUB
   is "override: the claude builder declares what it built" \
      "$( source "$REPO/lib/engines.sh"
          MODEL=s TOOLS=Read PERMISSION_MODE=dontAsk ALLOWED_TOOLS= MEUTE_SETTING_SOURCES= \
-           engine_argv_claude "$root/../p2-engine/prompt" >/dev/null 2>&1
+           engine_argv_claude >/dev/null 2>&1
          printf '%s\n' "${ENGINE_ARGV_ENGINE:-unset}" )" "claude"
   is "override: ...and the codex builder likewise" \
      "$( source "$REPO/lib/engines.sh"
@@ -6582,6 +6726,7 @@ test_p2_fail_closed
 test_p2_step_over
 test_p2_forced_refusal_is_retryable
 test_p2_engine_cwd
+test_prompt_on_stdin
 test_p2_outer_bound
 test_p2b_container_started
 test_p2b_pidfile_subshell_signal

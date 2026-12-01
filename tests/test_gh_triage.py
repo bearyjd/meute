@@ -405,7 +405,7 @@ if [[ "$*" == "auth status --json" ]]; then
   echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'
   exit 0
 fi
-shift 2
+shift
 printf '%s\n' "$*" >> "$CLAUDE_LOG"
 cat triage-data/coverage.md > "$CLAUDE_SAW"
 printf '%s\n' "$*" >> "$CLAUDE_TREE"
