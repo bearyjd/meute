@@ -250,7 +250,16 @@ stops every daily and weekly run, not only triage.
 **Which account.** Set `account:` to the login to triage; it is recommended.
 Without it the run triages whatever `gh` resolves when it fires, which changes
 after `gh auth switch` or with `GH_TOKEN`, `GITHUB_TOKEN` or `GH_HOST` in the
-runner's environment. With it, the collector reads that account's token with
+runner's environment. Once it has started, the collector first asks
+`gh auth token --hostname github.com` for the token `gh` would use then (an
+exported `GH_TOKEN` or `GITHUB_TOKEN`, else the active login's) and passes it to
+its own `gh` calls as `GH_TOKEN`, so a `gh auth switch` during the run changes
+nothing it reads. Nothing else about their environment changes: your proxy,
+certificate and `gh` settings still apply. The token is then in the collector's
+memory and its `gh` processes' environment, and core files are switched off for
+them, as with a pin. When `GH_HOST` names another host, or `gh` gives no usable
+`github.com` token, no token is held and each call resolves its own account, as
+before. With it, the collector reads that account's token with
 `gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
 calls, in place of those three variables. The token stays in the collector process
 and those calls: meute does not put it in the runner's shell, the engine's

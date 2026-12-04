@@ -41,8 +41,18 @@ seen = {name: os.environ[name] for name in
 with open(GH_LOG + ".env", "a") as log:
     log.write(json.dumps(seen) + "\n")
 world = json.load(open(GH_WORLD))
+# gh's active login; "switch to" names the one `gh auth switch` makes active
+# once the first `api user` has answered.
+ACTIVE = os.path.join(base, "active")
+active = open(ACTIVE).read().strip() if os.path.exists(ACTIVE) else world["login"]
+held = os.environ.get("GH_TOKEN")
+with open(GH_LOG + ".who", "a") as log:
+    log.write(json.dumps(world.get("login of " + str(held), active)) + "\n")
 if argv[:2] == ["auth", "token"]:
     token = world.get("tokens", {}).get(argv[-1])
+    if "--user" not in argv:
+        token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+                 or world.get("active tokens", {}).get(active))
     if token is None:
         sys.stderr.write("no oauth token found for github.com account " + argv[-1] + "\n")
         sys.exit(1)
@@ -51,7 +61,16 @@ if argv[:2] == ["auth", "token"]:
 if argv[:2] == ["api", "user"]:
     # As on GitHub, the token in use decides who is asking.
     token = os.environ.get("GH_TOKEN")
-    key = "login of " + token if "login of " + str(token) in world else "login"
+    switched = os.path.exists(ACTIVE)
+    if "switch to" in world:
+        open(ACTIVE, "w").write(world["switch to"])
+    if "login of " + str(token) in world:
+        key = "login of " + token
+    elif switched:
+        print(active)
+        sys.exit(0)
+    else:
+        key = "login"
 elif argv[:2] == ["org", "list"]:
     key = "orgs"
 elif argv[:2] == ["repo", "list"]:
@@ -214,9 +233,12 @@ class CollectTest(unittest.TestCase):
 
     def test_every_gh_call_is_a_fixed_read(self):
         self.collect()
-        allowed = {("api", "user"), ("org", "list"), ("repo", "list"), ("issue", "list"),
-                   ("pr", "list"), ("search", "issues"), ("search", "prs")}
+        # `auth token`: the unpinned run reads the token it holds; it never switches.
+        allowed = {("auth", "token"), ("api", "user"), ("org", "list"), ("repo", "list"),
+                   ("issue", "list"), ("pr", "list"), ("search", "issues"), ("search", "prs")}
         calls = self.stubs.calls()
+        self.assertEqual([call for call in calls if call[0] == "auth"],
+                         [["auth", "token", "--hostname", "github.com"]])
         self.assertEqual({tuple(call[:2]) for call in calls}, allowed)
         for call in calls:
             self.assertFalse({"--web", "-w", "--template", "-t"} & set(call), call)
@@ -397,6 +419,64 @@ class PinnedAccountTest(unittest.TestCase):
         self.assertFalse([call for call in self.stubs.calls() if call[0] == "auth"])
         for env in self.stubs.envs():
             self.assertEqual(env, AMBIENT)
+
+
+class UnpinnedHoldTest(unittest.TestCase):
+    """Without --account: the token gh would use at the start is held for the
+    whole run, and nothing else about the shell's environment changes."""
+
+    def setUp(self):
+        self.stubs = Stubs(self)
+        self.out = self.stubs.dir / "data"
+        world = self.stubs.world
+        world["active tokens"] = {"me": "fixture-active-me", "other": "fixture-active-other"}
+        world["login of fixture-active-me"] = "me"
+        world["login of fixture-active-other"] = "other"
+        world["switch to"] = "other"
+        self.ambient = {k: v for k, v in AMBIENT.items()
+                        if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")}
+
+    def collect(self, ambient):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {**ambient, **self.stubs.env()}), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"):
+                if name not in ambient:
+                    os.environ.pop(name, None)
+            code = gh_triage.main(["collect", str(self.out), "--budget", "60"])
+        return code, stdout.getvalue().strip(), stderr.getvalue()
+
+    def who(self):
+        log = Path(f"{self.stubs.log}.who")
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def test_a_gh_auth_switch_mid_run_changes_nothing_it_reads(self):
+        code, verdict, err = self.collect(self.ambient)
+        self.assertEqual((code, verdict), (0, "complete"), err)
+        calls = self.stubs.calls()
+        self.assertEqual(calls[0], ["auth", "token", "--hostname", "github.com"])
+        self.assertGreater(len(calls), 5)
+        self.assertEqual(set(self.who()[1:]), {"me"})
+        self.assertIn("- Authenticated user: me\n", (self.out / "coverage.md").read_text())
+
+    def test_only_the_token_is_added_to_the_shells_environment(self):
+        self.collect(self.ambient)
+        for env in self.stubs.envs()[1:]:
+            self.assertEqual(env, {**self.ambient, "GH_TOKEN": "fixture-active-me"})
+        written = "".join(p.read_text() for p in self.out.rglob("*") if p.is_file())
+        self.assertNotIn("fixture-active-me", written)
+
+    def test_an_exported_token_is_the_one_held(self):
+        ambient = {**self.ambient, "GITHUB_TOKEN": "fixture-active-me"}
+        self.assertEqual(self.collect(ambient)[:2], (0, "complete"))
+        self.assertEqual(set(self.who()[1:]), {"me"})
+
+    def test_no_token_from_gh_leaves_the_run_as_before(self):
+        del self.stubs.world["active tokens"]
+        del self.stubs.world["switch to"]
+        self.assertEqual(self.collect(self.ambient)[:2], (0, "complete"))
+        for env in self.stubs.envs()[1:]:
+            self.assertEqual(env, self.ambient)
 
 
 CLAUDE_STUB = r'''#!/usr/bin/env bash
