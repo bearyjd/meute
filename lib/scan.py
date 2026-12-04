@@ -196,6 +196,10 @@ def well_formed(state) -> bool:
                     and isinstance(item, dict) and ITEM_KEYS <= set(item)
                     and item_well_formed(item)):
                 return False
+            # Revisions come from seq: one above it would be handed out again,
+            # and clear would match a print of the other item's revision.
+            if item["rev"] > state["seq"]:
+                return False
     return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) and row_well_formed(row)
                for row in state["queued"])
 

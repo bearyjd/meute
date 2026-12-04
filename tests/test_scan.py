@@ -2697,6 +2697,32 @@ class StateTest(Case):
         self.assertIn("state/scan.json cannot be read", result.err)
         self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
 
+    def test_a_sequence_counter_below_an_item_revision_is_refused(self):
+        self.simple()
+        self.fx.scan()
+        self.fx.later()
+        self.file("me/app", 3)
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        state = json.loads(path.read_text())
+        revs = [item["rev"] for repo in state["repos"].values()
+                for item in repo["items"].values()]
+        self.assertGreater(max(revs), 0)
+        # The next bump would hand out a revision an item already has, and a
+        # print acknowledged at that revision would clear the wrong one.
+        state["seq"] = max(revs) - 1
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual(result.code, 3)
+        self.assertIn("state/scan.json cannot be read", result.err)
+        self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
+        # The counter at the highest revision is fine.
+        state["seq"] = max(revs)
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.fx.scan().code, 0)
+
     def test_a_leftover_temporary_is_removed(self):
         self.simple()
         (self.fx.state_dir / ".scan.json.dead").write_text("x")
