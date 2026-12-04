@@ -177,6 +177,8 @@ def well_formed(state) -> bool:
             isinstance(source, str) and epoch_of(when) is not None
             for source, when in state["sources"].items()):
         return False
+    if "limited_since" in state and epoch_of(state["limited_since"]) is None:
+        return False
     for repo in state["repos"].values():
         if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
                 and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
@@ -585,6 +587,7 @@ class Listing:
         self.unusable: list = []
         self.token: list = []
         self.short = False              # the token itself hides repositories
+        self.limited = False            # it may, and GitHub does not say (no scopes)
         self.answered = False           # the first page of user/repos came back
         self.server_time = None
 
@@ -666,6 +669,7 @@ def list_repositories(api: Api) -> Listing:
     except (KeyError, TypeError, ValueError, IndexError):
         pass
     if "x-oauth-scopes" not in headers:
+        found.limited = True
         found.token.append("fine-grained or app token: only repositories granted to it are "
                            "listed, and organisations may not be")
         # GitHub answers user/orgs for such a token with 200 and an empty list:
@@ -1216,6 +1220,15 @@ def note_listing(state: dict, listing: Listing, server: str, now: str) -> None:
     # a repository, so no time moves until nothing is known to be hidden.
     if not listing.short:
         state["sources"].update(dict.fromkeys(listing.ended, server))
+    # A token without scopes lists what it was granted, and GitHub does not
+    # say what else exists, so its listing moves the times on as usual (a
+    # repository re-included or newly joined brings no backlog), but a
+    # repository first seen later counts from before the first such scan.
+    # Only a whole listing, which such a token never gives, ends that.
+    if listing.limited:
+        state.setdefault("limited_since", counted_from(state, previous, "user"))
+    elif listing.whole:
+        state.pop("limited_since", None)
     if listing.whole:
         state.pop("short", None)
     else:
@@ -1260,6 +1273,11 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
                                                  state["account"])
         cutoff = cutoff_of(state, previous, sources, server, first)
         if entry is None:
+            # First seen since a token that lists only what it was granted:
+            # it may have been there, hidden, all along.
+            limited = state.get("limited_since")
+            if limited and not first and epoch_of(limited) < epoch_of(cutoff):
+                cutoff = limited
             entry = state["repos"][key] = new_entry(listed, cutoff)
         elif entry["out_of_scope"] in BY_CHOICE:
             entry.update(cutoff=cutoff, baselined=False)
