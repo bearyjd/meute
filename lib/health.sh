@@ -230,12 +230,14 @@ print(v if isinstance(v, str) else "")' "$MANIFEST" 2>/dev/null || true
 # names the sender in the notes.
 health_alert() {
   local cmd rc=0 label="${2:-health}"
-  cmd="$(health_alert_cmd)"
+  # A caller that authorised a destination by the command's digest passes that
+  # very command in, so a manifest edited in between cannot redirect the text.
+  if [[ -n "${HEALTH_ALERT_PINNED+x}" ]]; then cmd="$HEALTH_ALERT_PINNED"; else cmd="$(health_alert_cmd)"; fi
   if [[ -z "$cmd" ]]; then
     note "${label}: policy.alert_cmd is not set; nothing was sent"
     return 1
   fi
-  printf '%s\n' "$1" | timeout "$HEALTH_ALERT_TIMEOUT" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
+  printf '%s\n' "$1" | timeout -k 5 "$HEALTH_ALERT_TIMEOUT" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
   (( rc == 0 )) && return 0
   note "${label}: policy.alert_cmd failed (exit ${rc})"
   return 1

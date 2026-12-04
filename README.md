@@ -570,6 +570,14 @@ spend them every scan can leave some items unread, or closures unconfirmed, scan
 after scan. Repositories tried longest ago go first, so one that was not reached
 goes ahead of those that were; that guarantees none a turn.
 
+A rate limit also writes `state/scan-cooldown`, the time GitHub said to wait
+(`retry-after`, the reset header or the point reset; five minutes when it said
+nothing, two hours at most). Until then `meute scan` makes no request and exits 1;
+queued notifications still go out. A scan that is not throttled removes the file.
+A repository that has dropped out of a complete listing (access revoked, or gone)
+keeps its queued notifications held, and describes nothing, until a scan lists it
+again.
+
 ### State, and triage
 
 `state/scan.json` (owner-only, replaced whole on each write) holds the account, the

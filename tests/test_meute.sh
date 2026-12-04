@@ -2723,6 +2723,35 @@ test_scan_units() {
   has "help: names the scan command" "$(meute help)" "scan [--new] [--json]"
 }
 
+# The alert is sent by the command the queue was bound to, and a command that
+# ignores TERM cannot hold the scan lock for ever.
+test_scan_alert() {
+  local root="$FIXTURE/scan-alert" out
+  mkdir -p "$root"
+  _scan_shell_fixture "$root"
+  _alert() {   # <alert_cmd in the manifest> <pinned command or ""> <timeout>
+    python3 -c '
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1])) or {}
+d.setdefault("policy", {})["alert_cmd"] = sys.argv[2]
+yaml.safe_dump(d, open(sys.argv[3], "w"))' "$root/plain.yaml" "$1" "$root/alert.yaml"
+    env MEUTE_MANIFEST="$root/alert.yaml" bash -c '
+      source "$1"; note() { :; }
+      HEALTH_ALERT_TIMEOUT="$3"
+      [[ -z "$2" ]] || HEALTH_ALERT_PINNED="$2"
+      health_alert "sent text" scan' _ "$root/bin/meute" "$2" "${3:-60}"
+  }
+  # The command read first is the command that sends, whatever the manifest
+  # says by the time the text goes out.
+  _alert "cat > $root/from-manifest" "cat > $root/from-pin"
+  is  "scan alert: the pinned command sends" "$(cat "$root/from-pin" 2>/dev/null)" "sent text"
+  is  "scan alert: ...and the manifest's changed one does not" "$([[ -e "$root/from-manifest" ]] && echo yes || echo no)" "no"
+  SECONDS=0
+  _alert 'trap "" TERM; sleep 30' "" 1 || true
+  (( SECONDS < 20 )) && out=prompt || out="held for ${SECONDS}s"
+  is  "scan alert: a command that ignores TERM is killed" "$out" "prompt"
+}
+
 test_scan_health() {
   local root="$FIXTURE/scan-health" now=1800000000 out rc all=""
   _scan_shell_fixture "$root"
@@ -6700,6 +6729,7 @@ test_dedup_dirs
 test_timer_arming
 test_install_timers
 test_scan_units
+test_scan_alert
 test_scan_health
 test_pause
 test_hold_extend

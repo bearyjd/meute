@@ -46,6 +46,8 @@ import gh_triage
 from gh_triage import OWNER_RE, REPO_RE, Fatal, Gh, GhError, one_line
 
 STATE_NAME = "scan.json"
+COOLDOWN_NAME = "scan-cooldown"   # epoch before which GitHub is not asked again
+COOLDOWN_DEFAULT, COOLDOWN_MAX = 300, 7200
 VERSION = 1
 BUDGET = 600
 
@@ -82,7 +84,7 @@ STATE_NODE = ("{... on Issue{state repository{databaseId}} "
               "... on PullRequest{state repository{databaseId}}}")
 ISSUE_NODE = "number title createdAt updatedAt author{__typename login}"
 PR_NODE = (ISSUE_NODE + " isDraft reviewDecision "
-           "reviewRequests(first:10){nodes{requestedReviewer{__typename ... on User{login}}}} "
+           "reviewRequests(first:10){pageInfo{hasNextPage} nodes{requestedReviewer{__typename ... on User{login}}}} "
            "latestOpinionatedReviews(first:10){nodes{state}} "
            "commits(last:1){nodes{commit{statusCheckRollup{state}}}}")
 # A failure under one of these loses that field alone, not the item.
@@ -173,10 +175,35 @@ def well_formed(state) -> bool:
                 and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
                 and isinstance(repo["done"], list)):
             return False
-        if not all(isinstance(item, dict) and ITEM_KEYS <= set(item)
-                   for item in repo["items"].values()):
+        if not (str(repo["cutoff"]).strip() and epoch_of(repo["cutoff"]) is not None):
             return False
-    return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) for row in state["outbox"])
+        for number, item in repo["items"].items():
+            if not (isinstance(number, str) and number.isdecimal() and isinstance(item, dict)
+                    and ITEM_KEYS <= set(item) and item_well_formed(item)):
+                return False
+    return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) and row_well_formed(row)
+               for row in state["outbox"])
+
+
+def item_well_formed(item: dict) -> bool:
+    """What every later read of an item takes for granted: a bad ledger is
+    refused when it is loaded, not found out half way through a save."""
+    if not all(isinstance(item[key], str) for key in ("kind", "title", "author", "who")):
+        return False
+    if item["kind"] not in ("issue", "pr") or item["who"] not in WHO:
+        return False
+    if epoch_of(item["created"]) is None or epoch_of(item["updated"]) is None:
+        return False
+    closed = item["closed_at"]
+    if closed is not None and epoch_of(closed) is None:
+        return False
+    return is_count(item["rev"])
+
+
+def row_well_formed(row: dict) -> bool:
+    return (isinstance(row["repo"], str) and is_count(row["number"])
+            and row["kind"] in ("issue", "pr") and isinstance(row["author"], str)
+            and isinstance(row["found"], str))
 
 
 def load(state_dir: Path) -> dict | None:
@@ -213,6 +240,22 @@ def save(state_dir: Path, state: dict) -> None:
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def cooling_until(state_dir: Path) -> float:
+    try:
+        return float((state_dir / COOLDOWN_NAME).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def remember_cooldown(state_dir: Path, until: float) -> None:
+    """Best effort: a missing cooldown only costs one more refused request."""
+    with contextlib.suppress(OSError):
+        if until > now_epoch():
+            (state_dir / COOLDOWN_NAME).write_text(f"{int(until)}\n", encoding="utf-8")
+        else:
+            (state_dir / COOLDOWN_NAME).unlink(missing_ok=True)
 
 
 def clear_temporaries(state_dir: Path) -> None:
@@ -320,10 +363,30 @@ class Api:
         self.failures = 0
         self.streak = 0
         self.reset = ""             # when GitHub says the GraphQL points return
+        self.cooldown = 0.0         # epoch before which a later scan must not ask
         self.withheld: set = set()  # organisations a single sign-on header named
 
     def stop(self, why: str) -> None:
         self.stopped = self.stopped or why
+
+    def throttle(self, headers: dict) -> None:
+        """Stop for a rate limit, and remember until when GitHub said to wait."""
+        now = now_epoch()
+        until = None
+        after = headers.get("retry-after", "")
+        if after.isdigit():
+            until = now + int(after)
+        elif after:
+            with contextlib.suppress(TypeError, ValueError):
+                until = parsedate_to_datetime(after).timestamp()
+        if until is None and headers.get("x-ratelimit-reset", "").isdigit():
+            until = int(headers["x-ratelimit-reset"])
+        if until is None:
+            until = epoch_of(self.reset)
+        if until is None or until <= now:
+            until = now + COOLDOWN_DEFAULT
+        self.cooldown = max(self.cooldown, min(until, now + COOLDOWN_MAX))
+        self.stop(self.rate_limit())
 
     def rate_limit(self) -> str:
         return "rate limit" + (f" (resets at {self.reset})" if self.reset else "")
@@ -365,7 +428,7 @@ class Api:
         diagnostics = err if code else ""
         if (RATE_TEXT.search(said) or RATE_TEXT.search(diagnostics)
                 or throttled(status or http_said(diagnostics), headers)):
-            self.stop(self.rate_limit())
+            self.throttle(headers)
         elif status == 401 or "(HTTP 401)" in diagnostics:
             self.stop("authentication failed (HTTP 401)")
         raise GhError(self.stopped or first_line(diagnostics) or one_line(said)
@@ -402,7 +465,7 @@ class Api:
         if (any(e.get("type") in RATE_TYPES for e in errors)
                 or any(RATE_TEXT.search(text) for text in [*said, diagnostics])
                 or throttled(status, headers)):
-            self.stop(self.rate_limit())
+            self.throttle(headers)
         elif status == 401:
             self.stop("authentication failed (HTTP 401)")
         else:
@@ -711,8 +774,12 @@ def requested_of(node: dict, lost: set, me: str) -> bool | None:
     if "reviewRequests" in lost or asked is None:
         return None
     reviewers = [mapping(mapping(row).get("requestedReviewer")) for row in asked]
-    return any(r.get("__typename") == "User"
-               and str(r.get("login")).casefold() == me.casefold() for r in reviewers)
+    named = any(r.get("__typename") == "User"
+                and str(r.get("login")).casefold() == me.casefold() for r in reviewers)
+    # Only the first ten requests come back: absence from a longer list says
+    # nothing, so it must not read as a request withdrawn.
+    more = mapping(mapping(node.get("reviewRequests")).get("pageInfo")).get("hasNextPage")
+    return True if named else (None if more is True else False)
 
 
 def checks_of(node: dict, lost: set) -> str:
@@ -941,7 +1008,17 @@ def confirm_closures(api: Api, state: dict, targets: list) -> None:
                          if not item["closed_at"] and int(number) not in returned)
         target.unconfirmed = len(missing)
         wanted += [(target, number) for number in missing]
-    wanted = wanted[:CONFIRM_CAP]
+    # The cap must not pin the same items first every scan: whichever were asked
+    # least recently go first, so an item that never answers cannot starve the
+    # ones behind it.
+    def looked(entry) -> str:
+        target, number = entry
+        item = state["repos"][target.key]["items"][str(number)]
+        return item.get("looked") if isinstance(item.get("looked"), str) else ""
+    wanted = sorted(wanted, key=looked)[:CONFIRM_CAP]
+    stamp = iso(now_epoch())
+    for target, number in wanted:
+        state["repos"][target.key]["items"][str(number)]["looked"] = stamp
     for start in range(0, len(wanted), CONFIRM_BATCH):
         if api.stopped:
             break
@@ -1420,6 +1497,11 @@ def run(args) -> int:
     clear_temporaries(state_dir)
     state = load(state_dir)
     started = now_epoch()
+    waiting = cooling_until(state_dir)
+    if waiting > started:
+        sys.stderr.write(f"scan: GitHub asked for a wait; no request was made before "
+                         f"{iso(waiting)}\n")
+        return 1
     now = iso(started)
     gh = Gh(args.budget)
     if config["account"] is not None:
@@ -1433,6 +1515,14 @@ def run(args) -> int:
                       f"not {login}; it is left as it is: pin `scan.account`, or move "
                       f"state/{STATE_NAME} aside to start a new baseline")
     api = Api(gh, args.budget)
+    try:
+        return scan_with(api, args, config, state_dir, state, login, started, now)
+    finally:
+        # Written when throttled, and dropped after a scan that was not.
+        remember_cooldown(state_dir, api.cooldown)
+
+
+def scan_with(api, args, config, state_dir, state, login, started, now) -> int:
     listing = list_repositories(api)
     first = state is None
     targets, became_new, seen = [], set(), set()
@@ -1515,7 +1605,10 @@ def next_batch(state: dict, config: dict) -> list:
     if state.get("bound") != bound_to(config, state["account"]):
         return []
     repos = state["repos"]
+    # A repository no longer listed (access revoked, or gone) is held, not
+    # described: nothing about it goes out until a scan lists it again.
     queued = [row for row in state["outbox"] if row["repo"] in repos
+              and not repos[row["repo"]]["out_of_scope"]
               and not by_pattern(config, repos[row["repo"]]["name"])[0]
               and not own_login(config, row["author"])]
     queued.sort(key=lambda r: (r["found"], repos[r["repo"]]["name"].casefold(), r["number"]))

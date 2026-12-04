@@ -409,6 +409,9 @@ class Fixture:
                        "own_logins": [], "calendar": "hourly", "notify": None}
         self.runs = 0
 
+    def cool_off(self):
+        (self.state_dir / "scan-cooldown").unlink(missing_ok=True)
+
     def later(self, seconds=HOUR):
         self.now += seconds
         return self.now
@@ -997,6 +1000,7 @@ class PackingTest(Case):
         self.fill("me/b", issues=1)
         for extra in ({}, {"path": ["rateLimit"]}):
             self.world.heal()
+            self.fx.cool_off()
             self.world.rule(type="items", errors=[{"message": "odd failure", **extra}])
             result = self.fx.scan()
             self.assertEqual(set(result.unread()), {"me/a", "me/b"}, extra)
@@ -1069,6 +1073,7 @@ class PackingTest(Case):
             self.fill(f"me/r{index}", issues=1)
         for shape in shapes:
             self.world.heal()
+            self.fx.cool_off()
             self.world.rule(type="items", **shape)
             self.fx.forget_calls()
             with mock.patch.object(scan, "UNIT_LIMIT", 1):
@@ -1515,6 +1520,18 @@ class ConfirmTest(Case):
         self.assertTrue(query["query"].startswith("query"))
         self.assertEqual((query["o0"], query["n0"]), ("me", "a"))
 
+    def test_the_cap_gives_every_missing_item_a_turn(self):
+        self.world.rule(type="items", omit=[1, 2, 3])
+        asked = []
+        with mock.patch.object(scan, "CONFIRM_CAP", 2):
+            for _ in range(2):
+                self.fx.forget_calls()
+                self.fx.later()
+                self.fx.scan()
+                asked.append(sorted(sum(self.looked_up(), [])))
+        self.assertEqual(asked[0], ["1", "2"])
+        self.assertIn("3", asked[1])
+
     def test_nothing_missing_asks_nothing(self):
         self.fx.scan()
         self.assertEqual(self.looked_up(), [])
@@ -1628,6 +1645,7 @@ class ThrottleTest(Case):
     def test_a_throttled_listing_ends_the_github_phase(self):
         for shape in self.SHAPES:
             self.world.heal()
+            self.fx.cool_off()
             self.world.rule("rest", path="user/orgs", message="slow down", **shape)
             self.fx.forget_calls()
             result = self.fx.scan()
@@ -1641,12 +1659,27 @@ class ThrottleTest(Case):
         shapes.append({"stderr": "gh: HTTP 429"})
         for shape in shapes:
             self.world.heal()
+            self.fx.cool_off()
             self.world.rule(type="items", fail=True, **shape)
             self.fx.forget_calls()
             with mock.patch.object(scan, "UNIT_LIMIT", 1):
                 result = self.fx.scan()
             self.assertEqual(len(self.fx.queries("items")), 1, shape)
             self.assertIn("rate limit", result.unread()["me/r2"], shape)
+
+    def test_a_wait_GitHub_asked_for_holds_back_the_next_scan(self):
+        self.world.rule("rest", path="user/orgs", status=403, message="slow down",
+                        headers={"Retry-After": "600"})
+        self.assertEqual(self.fx.scan().code, 1)
+        self.fx.later(300)
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual((result.code, self.fx.calls()), (1, []))
+        self.assertIn("no request was made", result.err)
+        self.fx.later(400)
+        self.world.heal()
+        self.assertEqual(self.fx.scan().code, 0)
+        self.assertFalse((self.fx.state_dir / "scan-cooldown").exists())
 
     def test_another_403_ends_nothing(self):
         self.world.data["orgs"] = ["acme"]
@@ -1657,6 +1690,18 @@ class ThrottleTest(Case):
         with mock.patch.object(scan, "UNIT_LIMIT", 1):
             self.fx.scan()
         self.assertEqual(len(self.fx.queries("items")), 3)
+
+
+class ReviewRequestsTest(unittest.TestCase):
+    def node(self, logins, more):
+        rows = [{"requestedReviewer": {"__typename": "User", "login": name}} for name in logins]
+        return {"reviewRequests": {"pageInfo": {"hasNextPage": more}, "nodes": rows}}
+
+    def test_a_list_cut_short_does_not_say_a_request_was_withdrawn(self):
+        names = [f"u{i}" for i in range(10)]
+        self.assertIsNone(scan.requested_of(self.node(names, True), set(), "me"))
+        self.assertTrue(scan.requested_of(self.node([*names[:9], "Me"], True), set(), "me"))
+        self.assertFalse(scan.requested_of(self.node(names, False), set(), "me"))
 
 
 class OwnLoginsTest(Case):
@@ -2342,6 +2387,21 @@ class StateTest(Case):
             self.assertEqual(path.read_bytes(), content)
             self.assertEqual(self.fx.calls(), [])
 
+    def test_a_ledger_with_a_damaged_item_is_refused_not_rewritten(self):
+        self.simple()
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        for key, value in (("created", None), ("updated", "soon"), ("who", "robot"),
+                           ("closed_at", 7), ("kind", "gist"), ("rev", "x")):
+            state = self.fx.state()
+            next(iter(next(iter(state["repos"].values()))["items"].values()))[key] = value
+            path.write_text(json.dumps(state))
+            before = path.read_bytes()
+            self.fx.forget_calls()
+            result = self.fx.scan()
+            self.assertEqual(result.code, 3, key)
+            self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []), key)
+
     def test_a_leftover_temporary_is_removed(self):
         self.simple()
         (self.fx.state_dir / ".scan.json.dead").write_text("x")
@@ -2441,6 +2501,18 @@ class NotifyTest(Case):
         self.assertIn("me/app#3 issue by alice https://github.com/me/app/issues/3", message)
         self.assertIn("me/lib#8 pr by carol https://github.com/me/lib/pull/8", message)
         self.assertNotIn("secret title", message)
+
+    def test_a_repository_that_is_no_longer_listed_is_not_described(self):
+        self.news("detail")
+        self.assertIn("me/lib#7", self.fx.pending(notify="detail"))
+        self.world.data["user"].remove(self.world.key("me/lib"))
+        self.fx.later()
+        self.fx.scan(notify="detail")
+        self.assertEqual(self.fx.state()["repos"][str(self.world.row("me/lib")["id"])]
+                         ["out_of_scope"], "unlisted")
+        message = self.fx.pending(notify="detail")
+        self.assertNotIn("me/lib", message)
+        self.assertIn("me/app#3", message)
 
     def test_it_stays_queued_until_delivered_and_never_repeats(self):
         self.news("detail")
