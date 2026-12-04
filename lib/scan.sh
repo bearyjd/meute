@@ -13,6 +13,8 @@
 
 SCAN_LOCK_WAIT_DEFAULT=600
 SCAN_WORK=""
+SCAN_CONFIG=""
+SCAN_CMD=""
 
 # Whether the manifest has a scan: key. Read raw, like health_alert_cmd, so a
 # section or a manifest broken elsewhere still counts as opted in.
@@ -44,7 +46,7 @@ scan_unlock() { exec 8>&-; }
 
 scan_cleanup() {
   [[ -n "$SCAN_WORK" ]] || return 0
-  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json"
+  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json" "${SCAN_WORK}/manifest"
   rmdir -- "$SCAN_WORK" 2>/dev/null || true
   SCAN_WORK=""
 }
@@ -66,21 +68,33 @@ scan_with_alert() {
   jq -c --arg alert "$digest" '. + {alert: $alert}' <<< "$1"
 }
 
-# scan_deliver <config>: send the queued notifications, under the lock. Items
-# leave the queue only after policy.alert_cmd exits 0. The command is the
-# owner's transport and has no use for a GitHub token, so it gets none of gh's.
+# scan_settings: under the lock, the scan: section (SCAN_CONFIG) and
+# policy.alert_cmd (SCAN_CMD) from one private copy of the manifest, so the
+# notify mode and the destination it is sent to are always from one version of
+# it, whatever is edited while a scan waits. The copy is removed at once.
+scan_settings() {
+  local copy="${SCAN_WORK}/manifest" ok=0
+  if ( umask 077; cp -- "$MANIFEST" "$copy" ) 2>/dev/null; then
+    # Its warnings were printed by the first read, before the lock.
+    SCAN_CONFIG="$(MANIFEST="$copy" scan_config 2>/dev/null)" \
+      && SCAN_CMD="$(MANIFEST="$copy" health_alert_cmd)" && ok=1
+  fi
+  rm -f -- "$copy"
+  (( ok ))
+}
+
+# scan_deliver <config> <command>: send the queued notifications, under the
+# lock. <config> is bound to <command>'s digest: the batch it selects goes to
+# that very command. Items leave the queue only after it exits 0. The command
+# is the owner's transport and has no use for a GitHub token, so it gets none
+# of gh's.
 scan_deliver() {
-  local config text cmd
-  # Read once: the digest that selects the batch and the command that sends it
-  # are the same string, whatever happens to the manifest meanwhile.
-  cmd="$(health_alert_cmd)"
-  config="$(scan_with_alert "$1" "$cmd")" || { note "scan: could not read policy.alert_cmd"; return 0; }
-  text="$(scan_py pending --config "$config")" || { note "scan: could not read the queued notifications"; return 0; }
+  local text
+  text="$(scan_py pending --config "$1")" || { note "scan: could not read the queued notifications"; return 0; }
   [[ -n "$text" ]] || return 0
   if ( unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-       HEALTH_ALERT_PINNED="$cmd"
-       health_alert "$text" scan 8>&- ); then
-    scan_py delivered --config "$config" \
+       health_alert "$text" scan "$2" 8>&- ); then
+    scan_py delivered --config "$1" \
       || note "scan: sent, but that could not be recorded; the message may be sent again"
   else
     note "scan: the notification stays queued for the next run"
@@ -111,12 +125,19 @@ cmd_scan() {
   SCAN_WORK="$(mktemp -d "${TMPDIR:-/tmp}/meute-scan.XXXXXX")" || die "scan: cannot create a temp directory"
   trap scan_cleanup EXIT
   scan_lock || { note "scan: another scan still holds the lock; nothing was done"; exit 11; }
+  # Read again: the manifest may have changed while this scan waited.
+  scan_settings || die "scan: the manifest changed while waiting for the lock and cannot be read now; GitHub was not asked anything"
+  if (( notify )) && [[ "$(jq -r '.configured' <<< "$SCAN_CONFIG")" != true ]]; then
+    note "scan: the manifest has no scan: section; nothing to do (see README)"
+    scan_unlock
+    return 0
+  fi
   local bound
-  bound="$(scan_with_alert "$config" "$(health_alert_cmd)")" || die "scan: could not read policy.alert_cmd"
+  bound="$(scan_with_alert "$SCAN_CONFIG" "$SCAN_CMD")" || die "scan: could not read policy.alert_cmd"
   scan_py run --config "$bound" --out "$SCAN_WORK" ${flags[@]+"${flags[@]}"} || rc=$?
   # Also after a failed scan, so a GitHub outage cannot hold a message back.
   # Not after 3: that state belongs to someone else, or cannot be read.
-  (( ! notify || rc == 3 )) || scan_deliver "$config"
+  (( ! notify || rc == 3 )) || scan_deliver "$bound" "$SCAN_CMD"
   scan_unlock
   if [[ -f "${SCAN_WORK}/text" ]]; then cat -- "${SCAN_WORK}/text" || printed=0; fi
   (( rc == 0 )) || exit 1

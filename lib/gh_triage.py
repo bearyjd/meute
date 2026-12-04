@@ -68,6 +68,9 @@ PINNED_KEEPS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
 LOOKUP_KEEPS = (*PINNED_KEEPS, "HOME", "USER", "LOGNAME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
                 "DBUS_SESSION_BUS_ADDRESS")
+# What an unpinned lookup also keeps: the tokens gh itself would prefer to the
+# active login, so the token held is the one gh would have used.
+ACTIVE_KEEPS = ("GH_TOKEN", "GITHUB_TOKEN")
 QUIET = {"GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
 # The validator's login grammar (lib/manifest.py). Its length cap keeps a pasted
 # token from being taken for a login and repeated in an error.
@@ -117,22 +120,27 @@ class Gh:
         self.token = ""
         self.private = None
 
-    def pin(self, account: str) -> None:
-        """Run every later call as `account`, whatever this shell exports."""
-        if not LOGIN_RE.fullmatch(account):
+    def pin(self, account: str | None) -> None:
+        """Run every later call as `account`, whatever this shell exports. With
+        None, as whichever token gh would use right now (an exported GH_TOKEN or
+        GITHUB_TOKEN, else the active login): held, so a `gh auth switch` while
+        this process runs changes nothing it reads."""
+        if account is not None and not LOGIN_RE.fullmatch(account):
             raise Fatal("--account is not a GitHub login")
-        self.env = {**kept(LOOKUP_KEEPS), **QUIET}
+        self.env = {**kept(LOOKUP_KEEPS if account else (*LOOKUP_KEEPS, *ACTIVE_KEEPS)), **QUIET}
         # No core file from this process or a gh it starts: either would hold
         # the token. A system crash handler may not honour this (see README).
         _, hard = resource.getrlimit(resource.RLIMIT_CORE)
         resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+        which = ("--user", account) if account else ()
         try:
-            token = self.run("auth", "token", "--hostname", "github.com",
-                             "--user", account).strip()
+            token = self.run("auth", "token", "--hostname", "github.com", *which).strip()
         except GhError:
             # Nothing gh said is repeated: there is no token yet to hide in it.
             token = ""
         if not TOKEN_RE.fullmatch(token):
+            if account is None:
+                raise Fatal("gh gave no usable token for github.com: check `gh auth status`")
             raise Fatal(f"gh gave no usable token for the pinned account {account}: check "
                         "`gh auth status` lists it for github.com, spelled the same "
                         "(needs gh 2.40 or later)")

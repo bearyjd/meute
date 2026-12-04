@@ -24,6 +24,7 @@ import yaml
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "lib"))
+import gh_triage  # noqa: E402
 import manifest  # noqa: E402
 import scan  # noqa: E402
 
@@ -97,6 +98,8 @@ def fail(rule):
 
 if argv[:2] == ["auth", "token"]:
     token = world.get("tokens", {}).get(argv[-1])
+    if "--user" not in argv:
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or token
     if token is None:
         sys.stderr.write("no oauth token found\n")
         sys.exit(1)
@@ -132,7 +135,10 @@ if argv[1] == "-i":
     if path == "user/orgs":
         rows = [{"login": login} for login in world["orgs"]]
     elif path == "user/repos":
-        rows = [world["repos"][key] for key in world["user"]]
+        # `gh auth switch` since the scan began: a call without a token of its
+        # own now reads the other account's repositories.
+        mine = world["user"] if os.environ.get("GH_TOKEN") else world.get("switched", world["user"])
+        rows = [world["repos"][key] for key in mine]
     else:
         rows = [world["repos"][key] for key in world["org"].get(path.split("/")[1], [])]
     explicit = world.get("pages", {}).get(path)
@@ -222,7 +228,9 @@ for alias, name, connections in asked:
                 node["reviewRequests"] = {"nodes": [
                     {"requestedReviewer": {"__typename": "User", "login": login}}
                     for login in item["requested"]]}
-                node["latestOpinionatedReviews"] = {"nodes": [{"state": s} for s in item["opinions"]]}
+                node["latestOpinionatedReviews"] = {
+                    "pageInfo": {"hasNextPage": bool(item.get("more_opinions"))},
+                    "nodes": [{"state": s} for s in item["opinions"]]}
                 rollup = None if item["checks"] is None else {"state": item["checks"]}
                 node["commits"] = {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}
             nodes.append(node)
@@ -299,12 +307,14 @@ if errors:
 '''
 
 PINNED = "fixture-pinned-credential-0123456789abcdefghij"
+ACTIVE = "fixture-active-credential-0123456789abcdefghij"
 
 
 class World:
     def __init__(self):
         self.data = {"login": "me", "scopes": "repo, read:org", "orgs": [], "user": [], "org": {},
-                     "repos": {}, "headers": {}, "rules": [], "now": NOW}
+                     "repos": {}, "headers": {}, "rules": [], "now": NOW,
+                     "tokens": {"github.com": ACTIVE}}
         self.ids = 100
 
     def repo(self, name, user=True, org=None, private=False, fork=False, archived=False,
@@ -691,7 +701,9 @@ class CommandLineTest(Case):
         self.fx.scan()
         calls = self.fx.calls()
         self.assertTrue(calls)
-        for argv in calls:
+        # The token every later call holds, looked up first.
+        self.assertEqual(calls[0], ["auth", "token", "--hostname", "github.com"])
+        for argv in calls[1:]:
             self.assertEqual(argv[0], "api", argv)
             self.assertEqual(argv[argv.index("--hostname") + 1], "github.com", argv)
             for word in argv:
@@ -764,6 +776,57 @@ class CommandLineTest(Case):
             self.assertFalse({"GH_DEBUG", "DEBUG", "GH_FORCE_TTY", "CLICOLOR_FORCE"}
                              & set(json.loads(line)))
 
+    def test_an_account_switch_mid_scan_reads_nothing_of_the_other_account(self):
+        self.simple()
+        self.world.repo("work/internal", user=False, private=True)
+        self.world.issue("work/internal", 11)
+        # Whatever is active once the login is known is someone else.
+        self.world.data["switched"] = [self.world.key("work/internal")]
+        result = self.fx.scan()
+        self.assertEqual(result.code, 0, result.err)
+        self.assertNotIn("work/internal#11", result.items)
+        self.assertNotIn("work/internal", (self.fx.state_dir / "scan.json").read_text())
+        envs = [json.loads(l) for l in (self.fx.dir / "gh.env").read_text().splitlines()]
+        self.assertEqual(self.fx.calls()[0][:2], ["auth", "token"])
+        for env in envs[1:]:
+            self.assertEqual(env["GH_TOKEN"], ACTIVE)
+        for text in (result.text, result.err, (self.fx.state_dir / "scan.json").read_text()):
+            self.assertNotIn(ACTIVE, text)
+        self.assertFalse(any(ACTIVE in arg for argv in self.fx.calls() for arg in argv))
+
+    def test_an_exported_token_is_the_one_held(self):
+        self.simple()
+        self.world.data["login of fixture-exported"] = "me"
+        self.assertEqual(self.fx.scan(env={"GH_TOKEN": "fixture-exported"}).code, 0)
+        envs = [json.loads(l) for l in (self.fx.dir / "gh.env").read_text().splitlines()]
+        self.assertEqual({env["GH_TOKEN"] for env in envs[1:]}, {"fixture-exported"})
+
+    def test_no_active_token_reads_nothing(self):
+        self.simple()
+        self.world.data["tokens"] = {}
+        result = self.fx.scan()
+        self.assertEqual(result.code, 1)
+        self.assertIn("gh auth status", result.err)
+        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"]])
+
+    def test_a_rate_limit_on_identification_starts_the_cooldown(self):
+        self.simple()
+        self.world.rule("user", stderr="gh: API rate limit exceeded for user (HTTP 403)")
+        first = self.fx.scan()
+        self.assertEqual(first.code, 1)
+        self.assertTrue((self.fx.state_dir / "scan-cooldown").exists())
+        self.fx.forget_calls()
+        second = self.fx.scan()
+        self.assertEqual(second.code, 1)
+        self.assertIn("GitHub asked for a wait", second.err)
+        self.assertEqual(self.fx.calls(), [])
+
+    def test_an_identification_refused_with_http_429_starts_the_cooldown(self):
+        self.simple()
+        self.world.rule("user", stderr="gh: Too Many Requests (HTTP 429)")
+        self.assertEqual(self.fx.scan().code, 1)
+        self.assertTrue((self.fx.state_dir / "scan-cooldown").exists())
+
     def test_another_account_than_the_states_is_refused(self):
         self.simple()
         self.fx.scan()
@@ -774,7 +837,7 @@ class CommandLineTest(Case):
         self.assertEqual(result.code, 3)
         self.assertIn("state/scan.json", result.err)
         self.assertEqual((self.fx.state_dir / "scan.json").read_bytes(), before)
-        self.assertEqual(len(self.fx.calls()), 1)
+        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"], ["api", "user"]])
 
     def test_the_same_account_in_another_case_is_the_same(self):
         self.simple()
@@ -821,6 +884,15 @@ class ClassificationTest(Case):
         self.assertEqual(got, [("approved", False, False), ("review_required", True, False),
                                ("changes_requested", False, False), ("approved", False, False),
                                ("none", False, True)])
+
+    def test_reviews_cut_short_keep_the_last_known_state(self):
+        self.world.repo("me/app")
+        self.world.pr("me/app", 1, opinions=["CHANGES_REQUESTED"])
+        self.assertEqual(self.fx.scan().items["me/app#1"]["review"], "changes_requested")
+        self.fx.later()
+        self.world.item("me/app", 1).update(opinions=["APPROVED"] * 10, more_opinions=True)
+        item = self.fx.scan().items["me/app#1"]
+        self.assertEqual((item["review"], item["changes"]), ("changes_requested", []))
 
     def test_check_states(self):
         self.world.repo("me/app")
@@ -947,7 +1019,7 @@ class PackingTest(Case):
         self.fill("me/a", issues=2)
         self.fill("me/b", issues=2)
         self.world.rule(type="items", min_aliases=2, sleep=3)
-        with mock.patch.object(scan.gh_triage, "CALL_TIMEOUT", 1.0):
+        with mock.patch.object(gh_triage, "CALL_TIMEOUT", 1.0):
             self.assertEqual(self.fx.scan().doc["verdict"], "complete")
 
     def test_a_page_stops_halving_at_ten(self):
@@ -1089,7 +1161,8 @@ class PackingTest(Case):
                         message="API rate limit exceeded for user ID 1.")
         result = self.fx.scan()
         self.assertEqual(result.code, 1)
-        self.assertEqual(len(self.fx.calls()), 2)
+        # The token lookup, the login, and the listing that was refused.
+        self.assertEqual(len(self.fx.calls()), 3)
 
     def test_third_party_text_cannot_stop_the_scan(self):
         self.world.repo("me/a")
@@ -1532,6 +1605,18 @@ class ConfirmTest(Case):
         self.assertEqual(asked[0], ["1", "2"])
         self.assertIn("3", asked[1])
 
+    def test_lookups_cut_short_by_the_reserve_leave_the_rest_first_in_line(self):
+        self.world.rule(type="items", omit=[1, 2, 3, 4])
+        self.world.rule(type="confirm", remaining=10)
+        asked = []
+        with mock.patch.object(scan, "CONFIRM_CAP", 4), mock.patch.object(scan, "CONFIRM_BATCH", 2):
+            for _ in range(2):
+                self.fx.forget_calls()
+                self.fx.later()
+                self.fx.scan()
+                asked.append(sum(self.looked_up(), []))
+        self.assertEqual(asked, [["1", "2"], ["3", "4"]])
+
     def test_nothing_missing_asks_nothing(self):
         self.fx.scan()
         self.assertEqual(self.looked_up(), [])
@@ -1650,7 +1735,7 @@ class ThrottleTest(Case):
             self.fx.forget_calls()
             result = self.fx.scan()
             self.assertEqual(result.code, 1, shape)
-            self.assertEqual(len(self.fx.calls()), 2, shape)
+            self.assertEqual(len(self.fx.calls()), 3, shape)
             self.assertIn("rate limit", " ".join(result.coverage["listing_incomplete"]), shape)
 
     def test_a_throttled_query_ends_the_github_phase(self):
@@ -1702,6 +1787,25 @@ class ReviewRequestsTest(unittest.TestCase):
         self.assertIsNone(scan.requested_of(self.node(names, True), set(), "me"))
         self.assertTrue(scan.requested_of(self.node([*names[:9], "Me"], True), set(), "me"))
         self.assertFalse(scan.requested_of(self.node(names, False), set(), "me"))
+
+
+class ReviewStateTest(unittest.TestCase):
+    def node(self, states, more):
+        return {"reviewDecision": None, "latestOpinionatedReviews": {
+            "pageInfo": {"hasNextPage": more}, "nodes": [{"state": s} for s in states]}}
+
+    def test_a_list_cut_short_says_no_approval(self):
+        approvals = ["APPROVED"] * 10
+        self.assertEqual(scan.review_of(self.node(approvals, True), set()), "unknown")
+        self.assertEqual(scan.review_of(self.node([], True), set()), "unknown")
+        self.assertEqual(scan.review_of(self.node(approvals, False), set()), "approved")
+        # What is shown already outranks anything on a later page.
+        self.assertEqual(scan.review_of(self.node([*approvals[:9], "CHANGES_REQUESTED"], True),
+                                        set()), "changes_requested")
+
+    def test_the_query_asks_whether_the_list_was_cut_short(self):
+        self.assertRegex(scan.PR_NODE,
+                         r"latestOpinionatedReviews\(first:10\)\{pageInfo\{hasNextPage\}")
 
 
 class OwnLoginsTest(Case):
@@ -1757,7 +1861,7 @@ class OwnLoginsTest(Case):
     def test_it_changes_neither_who_scans_nor_the_states_account(self):
         self.fx.forget_calls()
         self.fx.scan(own_logins=["second-me"])
-        self.assertEqual([c for c in self.fx.calls() if c[:2] == ["auth", "token"]], [])
+        self.assertEqual([c for c in self.fx.calls() if "--user" in c], [])
         self.assertEqual(self.fx.state()["account"], "me")
         self.world.data["login"] = "second-me"
         self.assertEqual(self.fx.scan(own_logins=["me", "second-me"]).code, 3)
@@ -2391,9 +2495,15 @@ class StateTest(Case):
         self.simple()
         self.fx.scan()
         path = self.fx.state_dir / "scan.json"
+        good = path.read_text()
         for key, value in (("created", None), ("updated", "soon"), ("who", "robot"),
-                           ("closed_at", 7), ("kind", "gist"), ("rev", "x")):
-            state = self.fx.state()
+                           ("closed_at", 7), ("kind", "gist"), ("rev", "x"),
+                           ("changes", [None]), ("changes", "updated"), ("new", "yes"),
+                           ("draft", None), ("review", 3), ("requested", "no"),
+                           ("checks", None), ("found", None), ("found", "soon"),
+                           ("seen_at", 5), ("title", None), ("looked", 5)):
+            # Each case from the good ledger: one damage must not mask the next.
+            state = json.loads(good)
             next(iter(next(iter(state["repos"].values()))["items"].values()))[key] = value
             path.write_text(json.dumps(state))
             before = path.read_bytes()
@@ -2401,6 +2511,53 @@ class StateTest(Case):
             result = self.fx.scan()
             self.assertEqual(result.code, 3, key)
             self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []), key)
+
+    def test_a_ledger_with_a_damaged_number_or_queue_is_refused(self):
+        self.simple()
+        self.fx.scan(notify="detail")
+        self.fx.later()
+        self.file("me/app", 3)
+        self.fx.scan(notify="detail")
+        path = self.fx.state_dir / "scan.json"
+        good = path.read_text()
+        self.assertEqual(len(json.loads(good)["outbox"]), 1)
+
+        def queued(state, value):
+            state["outbox"][0]["number"] = value
+
+        def numbered(state, value):
+            items = next(iter(state["repos"].values()))["items"]
+            items[value] = items.pop(next(iter(items)))
+
+        def done(state, value):
+            next(iter(state["repos"].values()))["done"] = [value]
+
+        def repo_field(field):
+            def change(state, value):
+                next(iter(state["repos"].values()))[field] = value
+            change.__name__ = field
+            return change
+
+        def queued_field(field):
+            def change(state, value):
+                state["outbox"][0][field] = value
+            return change
+
+        for change, value in ((queued, 0), (queued, True), (numbered, "0"), (numbered, "007"),
+                              (done, 0), (done, "3"), (done, True),
+                              (queued_field("found"), "soon"), (queued_field("author"), None),
+                              (repo_field("tried_at"), 5), (repo_field("read_at"), []),
+                              (repo_field("unread_since"), 1), (repo_field("problem"), {}),
+                              (repo_field("out_of_scope"), True), (repo_field("private"), "no"),
+                              (repo_field("baselined"), None)):
+            state = json.loads(good)
+            change(state, value)
+            path.write_text(json.dumps(state))
+            before = path.read_bytes()
+            self.fx.forget_calls()
+            result = self.fx.scan()
+            self.assertEqual(result.code, 3, (change.__name__, value))
+            self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []), value)
 
     def test_a_leftover_temporary_is_removed(self):
         self.simple()
@@ -2994,6 +3151,34 @@ class CommandTest(unittest.TestCase):
         self.manifest({"notify": "detail"}, alert=command)
         self.assertEqual(self.meute("--notify").returncode, 1)
         self.assertIn("me/app#3", sent.read_text())
+
+    def test_settings_changed_while_waiting_for_the_lock_are_read_together(self):
+        detail_to = self.fx.dir / "detail-destination"
+        counts_to = self.fx.dir / "counts-destination"
+        self.manifest({"notify": "detail"}, alert=f"cat >> {detail_to}")
+        self.assertEqual(self.meute("--notify").returncode, 0)
+        self.fx.later()
+        self.world.issue("me/app", 3, created=self.fx.now - 60)
+        with open(self.root / "state" / "scan.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiting = subprocess.Popen(self.command("--notify"), stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, text=True,
+                                       env=self.environ(MEUTE_SCAN_LOCK_WAIT="30"))
+            self.assertIn("waiting for another scan", waiting.stderr.readline())
+            self.manifest({"notify": "counts"}, alert=f"cat >> {counts_to}")
+        _, err = waiting.communicate(timeout=60)
+        self.assertEqual(waiting.returncode, 0, err)
+        self.assertFalse(detail_to.exists())
+        sent = counts_to.read_text()
+        self.assertIn("1 new item from other people", sent)
+        self.assertNotIn("me/app", sent)
+
+    def test_the_manifest_copy_is_removed(self):
+        self.manifest({"notify": "counts"}, alert="cat > /dev/null")
+        tmp = self.fx.dir / "tmp"
+        tmp.mkdir()
+        self.assertEqual(self.meute("--notify", TMPDIR=str(tmp)).returncode, 0)
+        self.assertEqual(list(tmp.iterdir()), [])
 
     def test_the_alert_command_gets_no_github_token(self):
         names = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")

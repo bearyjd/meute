@@ -2738,14 +2738,27 @@ yaml.safe_dump(d, open(sys.argv[3], "w"))' "$root/plain.yaml" "$1" "$root/alert.
     env MEUTE_MANIFEST="$root/alert.yaml" bash -c '
       source "$1"; note() { :; }
       HEALTH_ALERT_TIMEOUT="$3"
-      [[ -z "$2" ]] || HEALTH_ALERT_PINNED="$2"
-      health_alert "sent text" scan' _ "$root/bin/meute" "$2" "${3:-60}"
+      if [[ -n "$2" ]]; then health_alert "sent text" scan "$2"; else health_alert "sent text" scan; fi' \
+      _ "$root/bin/meute" "$2" "${3:-60}"
   }
   # The command read first is the command that sends, whatever the manifest
   # says by the time the text goes out.
   _alert "cat > $root/from-manifest" "cat > $root/from-pin"
   is  "scan alert: the pinned command sends" "$(cat "$root/from-pin" 2>/dev/null)" "sent text"
   is  "scan alert: ...and the manifest's changed one does not" "$([[ -e "$root/from-manifest" ]] && echo yes || echo no)" "no"
+  # Only the scan's own send is pinned: a value in the environment, exported
+  # by whoever started the service, neither redirects nor silences health.
+  rm -f "$root/from-manifest" "$root/from-env"
+  env HEALTH_ALERT_PINNED="cat > $root/from-env" MEUTE_MANIFEST="$root/alert.yaml" bash -c '
+    source "$1"; note() { :; }; HEALTH_ALERT_TIMEOUT=60
+    health_alert "health text"' _ "$root/bin/meute"
+  is  "scan alert: an inherited pin does not redirect health" "$(cat "$root/from-manifest" 2>/dev/null)" "health text"
+  is  "scan alert: ...nor reach the inherited command" "$([[ -e "$root/from-env" ]] && echo yes || echo no)" "no"
+  rm -f "$root/from-manifest"
+  env HEALTH_ALERT_PINNED="" MEUTE_MANIFEST="$root/alert.yaml" bash -c '
+    source "$1"; note() { :; }; HEALTH_ALERT_TIMEOUT=60
+    health_alert "health text"' _ "$root/bin/meute"
+  is  "scan alert: an inherited empty pin does not silence health" "$(cat "$root/from-manifest" 2>/dev/null)" "health text"
   SECONDS=0
   _alert 'trap "" TERM; sleep 30' "" 1 || true
   (( SECONDS < 20 )) && out=prompt || out="held for ${SECONDS}s"

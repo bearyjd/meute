@@ -225,14 +225,15 @@ except Exception:
 print(v if isinstance(v, str) else "")' "$MANIFEST" 2>/dev/null || true
 }
 
-# health_alert <text> [label]: the text on alert_cmd's stdin, bounded in time.
-# Returns 1 when nothing was delivered (no alert_cmd, or it failed). The label
-# names the sender in the notes.
+# health_alert <text> [label [command]]: the text on alert_cmd's stdin, bounded
+# in time. Returns 1 when nothing was delivered (no alert_cmd, or it failed).
+# The label names the sender in the notes.
 health_alert() {
   local cmd rc=0 label="${2:-health}"
   # A caller that authorised a destination by the command's digest passes that
   # very command in, so a manifest edited in between cannot redirect the text.
-  if [[ -n "${HEALTH_ALERT_PINNED+x}" ]]; then cmd="$HEALTH_ALERT_PINNED"; else cmd="$(health_alert_cmd)"; fi
+  # An argument, not a variable: nothing inherited can redirect or silence it.
+  if (( $# >= 3 )); then cmd="$3"; else cmd="$(health_alert_cmd)"; fi
   if [[ -z "$cmd" ]]; then
     note "${label}: policy.alert_cmd is not set; nothing was sent"
     return 1

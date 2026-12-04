@@ -42,7 +42,6 @@ from email.utils import parsedate_to_datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-import gh_triage
 from gh_triage import OWNER_RE, REPO_RE, Fatal, Gh, GhError, one_line
 
 STATE_NAME = "scan.json"
@@ -71,8 +70,6 @@ DETAIL_BATCH = 50                   # notification lines per message
 # Logins as GitHub writes them; anything else prints as "?".
 AUTHOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}(\[bot\])?")
 CURSOR_RE = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
-# Switches that would have gh log its requests or colour what is parsed here.
-SWITCHES = ("GH_DEBUG", "DEBUG", "GH_FORCE_TTY", "CLICOLOR_FORCE")
 # Matched only against GitHub's and gh's own messages, never against data.
 RATE_TEXT = re.compile(r"api rate limit|secondary rate limit|abuse detection", re.I)
 RATE_TYPES = ("RATE_LIMITED", "RATE_LIMIT")
@@ -85,7 +82,7 @@ STATE_NODE = ("{... on Issue{state repository{databaseId}} "
 ISSUE_NODE = "number title createdAt updatedAt author{__typename login}"
 PR_NODE = (ISSUE_NODE + " isDraft reviewDecision "
            "reviewRequests(first:10){pageInfo{hasNextPage} nodes{requestedReviewer{__typename ... on User{login}}}} "
-           "latestOpinionatedReviews(first:10){nodes{state}} "
+           "latestOpinionatedReviews(first:10){pageInfo{hasNextPage} nodes{state}} "
            "commits(last:1){nodes{commit{statusCheckRollup{state}}}}")
 # A failure under one of these loses that field alone, not the item.
 SUBFIELDS = ("commits", "reviewRequests", "latestOpinionatedReviews")
@@ -173,13 +170,21 @@ def well_formed(state) -> bool:
     for repo in state["repos"].values():
         if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
                 and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
-                and isinstance(repo["done"], list)):
+                and isinstance(repo["done"], list)
+                and all(is_number(number) for number in repo["done"])
+                and all(isinstance(repo[key], bool) for key in ("private", "fork", "baselined"))
+                and all(repo[key] is None or isinstance(repo[key], str)
+                        for key in ("read_at", "tried_at", "unread_since", "problem",
+                                    "out_of_scope"))):
             return False
         if not (str(repo["cutoff"]).strip() and epoch_of(repo["cutoff"]) is not None):
             return False
         for number, item in repo["items"].items():
-            if not (isinstance(number, str) and number.isdecimal() and isinstance(item, dict)
-                    and ITEM_KEYS <= set(item) and item_well_formed(item)):
+            # The key as str(int) writes it: "007" would be a second #7.
+            if not (isinstance(number, str) and number.isdecimal() and number.isascii()
+                    and number == str(int(number)) and is_number(int(number))
+                    and isinstance(item, dict) and ITEM_KEYS <= set(item)
+                    and item_well_formed(item)):
                 return False
     return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) and row_well_formed(row)
                for row in state["outbox"])
@@ -197,13 +202,28 @@ def item_well_formed(item: dict) -> bool:
     closed = item["closed_at"]
     if closed is not None and epoch_of(closed) is None:
         return False
-    return is_count(item["rev"])
+    if epoch_of(item["found"]) is None or epoch_of(item["seen_at"]) is None:
+        return False
+    if not (isinstance(item["draft"], bool) and isinstance(item["new"], bool)
+            and isinstance(item["review"], str) and isinstance(item["checks"], str)
+            and item["requested"] in (True, False, None)):
+        return False
+    if "looked" in item and not isinstance(item["looked"], str):
+        return False
+    changes = item["changes"]
+    return (isinstance(changes, list) and all(isinstance(change, str) for change in changes)
+            and is_count(item["rev"]))
+
+
+def is_number(value) -> bool:
+    """An issue or pull request number: GitHub's start at 1."""
+    return is_count(value) and value > 0
 
 
 def row_well_formed(row: dict) -> bool:
-    return (isinstance(row["repo"], str) and is_count(row["number"])
+    return (isinstance(row["repo"], str) and is_number(row["number"])
             and row["kind"] in ("issue", "pr") and isinstance(row["author"], str)
-            and isinstance(row["found"], str))
+            and epoch_of(row["found"]) is not None)
 
 
 def load(state_dir: Path) -> dict | None:
@@ -404,6 +424,25 @@ class Api:
                 raise
             self.stop(spent)
             raise GhError(spent) from None
+
+    def identify(self, account: str | None) -> str:
+        """The login the held token authenticates as. The first request: a rate
+        limit here starts the cooldown like any other."""
+        try:
+            code, out, err = self.call("user", "--jq", ".login", "--hostname", "github.com")
+        except GhError as exc:
+            raise Fatal(f"gh could not identify the authenticated user: {exc}") from exc
+        if code != 0:
+            if RATE_TEXT.search(err) or http_said(err) == 429:
+                self.throttle({})
+            raise Fatal("gh could not identify the authenticated user: "
+                        f"{self.stopped or first_line(err) or f'gh exited {code}'}")
+        login = out.strip()
+        if not OWNER_RE.fullmatch(login):
+            raise Fatal("gh returned no usable login")
+        if account is not None and login.casefold() != account.casefold():
+            raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
+        return login
 
     def note_withheld(self, headers: dict) -> None:
         said = headers.get("x-github-sso", "")
@@ -763,10 +802,14 @@ def review_of(node: dict, lost: set) -> str:
     if "latestOpinionatedReviews" in lost or opinions is None:
         return "unknown"
     states = {mapping(opinion).get("state") for opinion in opinions}
-    for state in ("CHANGES_REQUESTED", "APPROVED"):
-        if state in states:
-            return state.lower()
-    return "none"
+    if "CHANGES_REQUESTED" in states:
+        return "changes_requested"
+    # Only the first ten opinions come back: a change requested on a later
+    # page would outrank every approval shown, so a cut list says nothing.
+    more = mapping(mapping(node.get("latestOpinionatedReviews")).get("pageInfo")).get("hasNextPage")
+    if more is True:
+        return "unknown"
+    return "approved" if "APPROVED" in states else "none"
 
 
 def requested_of(node: dict, lost: set, me: str) -> bool | None:
@@ -1017,13 +1060,14 @@ def confirm_closures(api: Api, state: dict, targets: list) -> None:
         return item.get("looked") if isinstance(item.get("looked"), str) else ""
     wanted = sorted(wanted, key=looked)[:CONFIRM_CAP]
     stamp = iso(now_epoch())
-    for target, number in wanted:
-        state["repos"][target.key]["items"][str(number)]["looked"] = stamp
     for start in range(0, len(wanted), CONFIRM_BATCH):
         if api.stopped:
             break
         grouped: dict = {}
         for target, number in wanted[start:start + CONFIRM_BATCH]:
+            # Stamped only when asked for: what a stop leaves unasked keeps
+            # its place at the front of the next scan's line.
+            state["repos"][target.key]["items"][str(number)]["looked"] = stamp
             grouped.setdefault(target, []).append(number)
         batch = list(grouped.items())
         reply = api.graphql(*confirm_query(batch))
@@ -1504,18 +1548,17 @@ def run(args) -> int:
         return 1
     now = iso(started)
     gh = Gh(args.budget)
-    if config["account"] is not None:
-        gh.pin(config["account"])
-    else:
-        for name in SWITCHES:
-            gh.env.pop(name, None)
-    login = gh_triage.identify(gh, config["account"], "--hostname", "github.com")
-    if state and state["account"].casefold() != login.casefold():
-        raise Refused(f"state/{STATE_NAME} belongs to the account {one_line(state['account'])}, "
-                      f"not {login}; it is left as it is: pin `scan.account`, or move "
-                      f"state/{STATE_NAME} aside to start a new baseline")
+    # One token for every request, pinned or not: the login verified below is
+    # the one each later call reads as, whatever `gh auth switch` does meanwhile.
+    gh.pin(config["account"])
     api = Api(gh, args.budget)
     try:
+        login = api.identify(config["account"])
+        if state and state["account"].casefold() != login.casefold():
+            raise Refused(f"state/{STATE_NAME} belongs to the account "
+                          f"{one_line(state['account'])}, not {login}; it is left as it is: "
+                          f"pin `scan.account`, or move state/{STATE_NAME} aside to start a "
+                          "new baseline")
         return scan_with(api, args, config, state_dir, state, login, started, now)
     finally:
         # Written when throttled, and dropped after a scan that was not.

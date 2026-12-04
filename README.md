@@ -342,7 +342,10 @@ included, and says what is new since you last looked. A fixed script
 Every invocation reads GitHub; there is no cached view. Within each section other
 people come first, then bots, then you, newest first. Each item shows who opened
 it, its age and idle days and, for a PR, draft, review state, whether your review
-is requested and the check state. Titles and logins are other people's text, so
+is requested and the check state. Only the first ten reviews and review requests
+come back: when GitHub gives no review decision and says there are more reviews,
+the review state is the last one known (`unknown` at first), since a change
+requested on a later page would outrank every approval shown. Titles and logins are other people's text, so
 control, escape and direction characters are removed before they are kept or
 printed.
 
@@ -380,7 +383,12 @@ policy:
 
 `account:` means what it means on a [`triage:` entry](#early-github-triage):
 the scan's `gh` calls run as that login whichever one `gh` has active, with the
-same limits. Without it the scan uses whatever `gh` resolves. Either way the state
+same limits. Without it the scan first asks `gh auth token --hostname github.com`
+for the token `gh` would use at that moment (an exported `GH_TOKEN` or
+`GITHUB_TOKEN`, else the active login's) and holds it the same way for every
+later call of that scan, so a `gh auth switch` while it runs changes nothing it
+reads. Either way the scan's `gh` calls get the pinned environment described
+there (no proxy or `gh` setting of yours), and the state
 belongs to one account: a scan authenticating as another login is refused and the
 state is left as it is (move `state/scan.json` aside to start a new baseline; a
 renamed account needs that too).
@@ -427,7 +435,9 @@ disables and removes the scan units.
 
 An item missing from a complete read is not yet called closed: pages are read one
 after another, and items closing and reopening in between can hide an open one.
-Each is first looked up by its number (at most 200 a scan, 50 a query). Closed,
+Each is first looked up by its number (at most 200 a scan, 50 a query; those
+asked least recently first, and an item counts as asked only once its query is
+sent, so a scan stopped part way leaves the rest first in line). Closed,
 merged, or nothing under that number (deleted, moved) records it closed. Open
 leaves it as it was. So does no clear answer, and then Coverage names the
 repository and the scan is `partial` until a later one gets an answer.
@@ -514,7 +524,10 @@ below), a message that is being sent says so in a last line. `--notify` sends no
 message for that alone; `meute health --alert` does.
 
 The queue is bound to the account the last scan verified and to `scan.account`,
-`scan.notify` and `policy.alert_cmd` as they were then. After any of them changes,
+`scan.notify` and `policy.alert_cmd` as they were then. A scan reads all three
+from one copy of the manifest, taken once it holds the scan lock, so a manifest
+edited while it waited cannot pair one version's `notify` with another's
+command. After any of them changes,
 nothing is sent until a scan has verified the account under the new settings. With
 them unchanged, a scan that cannot reach GitHub still sends what is queued (without
 `account:`, it cannot tell then whether `gh`'s active account has changed). The
@@ -570,7 +583,8 @@ spend them every scan can leave some items unread, or closures unconfirmed, scan
 after scan. Repositories tried longest ago go first, so one that was not reached
 goes ahead of those that were; that guarantees none a turn.
 
-A rate limit also writes `state/scan-cooldown`, the time GitHub said to wait
+A rate limit, including one on the very first request (your login), also writes
+`state/scan-cooldown`, the time GitHub said to wait
 (`retry-after`, the reset header or the point reset; five minutes when it said
 nothing, two hours at most). Until then `meute scan` makes no request and exits 1;
 queued notifications still go out. A scan that is not throttled removes the file.
