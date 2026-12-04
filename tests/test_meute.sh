@@ -2657,7 +2657,16 @@ import sys, yaml
 d = yaml.safe_load(open(sys.argv[1])) or {}
 d.setdefault("policy", {})["weekly_calendar"] = "--help"
 yaml.safe_dump(d, open(sys.argv[2], "w"))' "$root/plain.yaml" "$root/optweekly.yaml"
+  # Installed as the checkout's default manifest, the one the units read:
+  # MEUTE_MANIFEST naming any other file is refused once there is a scan timer.
   _sinstall() {   # <manifest> [env...]
+    local manifest="$1"; shift
+    : > "$calls"
+    cp -- "$root/${manifest}.yaml" "$root/repos.yaml"
+    env PATH="$root/ghbin:$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" STUB_CALLS="$calls" \
+      MEUTE_MANIFEST="$root/repos.yaml" "$@" "$root/bin/meute" install-timers 2>&1
+  }
+  _sother() {   # <manifest> [env...]: MEUTE_MANIFEST naming a file the units do not read
     local manifest="$1"; shift
     : > "$calls"
     env PATH="$root/ghbin:$root/stubs:$PATH" XDG_CONFIG_HOME="$root/cfg" STUB_CALLS="$calls" \
@@ -2678,6 +2687,15 @@ yaml.safe_dump(d, open(sys.argv[2], "w"))' "$root/plain.yaml" "$root/optweekly.y
   is  "install-timers: a weekly calendar read as an option is refused" "$rc" "1"
   has "install-timers: ...and named" "$out" "policy.weekly_calendar '--help'"
   is  "install-timers: ...before the daily units are written" "$(ls "$fresh/systemd/user" | wc -l)" "0"
+  cp -- "$root/plain.yaml" "$root/repos.yaml"
+  out="$(_sother on XDG_CONFIG_HOME="$fresh")"; rc=$?
+  is  "scan timer: MEUTE_MANIFEST naming another file is refused" "$rc" "1"
+  has "scan timer: ...saying the timer would read another manifest" "$out" "MEUTE_MANIFEST"
+  is  "scan timer: ...before any unit is written" "$(ls "$fresh/systemd/user" | wc -l)" "0"
+  is  "scan timer: ...or anything enabled" "$(grep -c enable "$calls")" "0"
+  out="$(_sother plain XDG_CONFIG_HOME="$root/cfg-other")"; rc=$?
+  is  "install-timers: MEUTE_MANIFEST without scan: still installs the slots" "$rc" "0"
+  has "install-timers: ...daily and weekly" "$(ls "$root/cfg-other/systemd/user")" "meute-weekly.timer"
   out="$(bash -c 'source "$1"; calendar_valid --help && echo yes || echo no; calendar_valid -h && echo yes || echo no; calendar_valid hourly && echo yes || echo no' _ "$root/bin/meute" 2>&1)"
   is  "calendar_valid: an option-like value is invalid, a real one is not" "$out" $'no\nno\nyes'
 

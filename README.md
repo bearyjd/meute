@@ -381,6 +381,12 @@ policy:
 ./bin/meute install-timers       # adds meute-scan.service and meute-scan.timer
 ```
 
+The scan unit carries `PATH`, not `MEUTE_MANIFEST`, so it reads the checkout's
+default manifest (`repos.local.yaml`, else `repos.yaml`). Put the `scan:` section
+there: `install-timers` refuses, before it writes any unit, when `MEUTE_MANIFEST`
+names another file and the scan timer would be installed. Without a `scan:`
+section, `MEUTE_MANIFEST` installs the other timers as before.
+
 `account:` means what it means on a [`triage:` entry](#early-github-triage):
 the scan's `gh` calls run as that login whichever one `gh` has active, with the
 same limits. Without it the scan first asks `gh auth token --hostname github.com`
@@ -505,8 +511,13 @@ and its history is kept in case it returns. While the listing is incomplete (a
 token without the `repo` scope and unauthorised single sign-on included),
 nothing is taken to be gone, so a deleted repository stays shown as unread until
 the listing is whole again. Only repositories the token can see are covered: an
-organisation that restricts it may not appear at all. Issues and PRs you opened in
-other people's repositories are not covered.
+organisation that restricts it may not appear at all. A fine-grained or app token
+(no `X-OAuth-Scopes` header) cannot list your organisations, as GitHub answers
+that request with an empty list: the organisation check counts as failed, so such
+a scan is never `complete`, a repository you reached through an organisation stays
+shown as unread rather than no longer listed, and after 24 h health reports the
+list as incomplete. Issues and PRs you opened in other people's repositories are
+not covered.
 
 Exit status: 0 scanned (`complete` or `partial`); 1 failed (configuration, login,
 pin or state; no repository listing; or nothing readable); 2 usage; 11 another
@@ -531,8 +542,11 @@ If the repository list has been incomplete for over 24 h (as `health` counts it,
 below), a message that is being sent says so in a last line. `--notify` sends no
 message for that alone; `meute health --alert` does.
 
-A scan reads the `scan:` section again once it holds the scan lock, and the
-message goes to `policy.alert_cmd` as the manifest says when it is sent. A scan
+A scan reads the `scan:` section again once it holds the scan lock. When it comes
+to send, it reads the manifest once more, and both whether to send (the `scan:`
+section and its `notify:`) and where (`policy.alert_cmd`) come from that one
+reading: a manifest changed while GitHub was being read is followed whole, so with
+`notify:` removed meanwhile nothing is sent, whatever the new destination. A scan
 that cannot reach GitHub still sends what is queued, but nothing is sent while
 `scan.account` names another login than the state's, or after the pinned token
 authenticated as someone else. The command runs without `GH_TOKEN`,
@@ -545,7 +559,8 @@ error and would drop the message. Delivery is **at least once**: a message alrea
 sent is sent again after a crash or a timeout once the command had sent it, and
 when the state cannot be written afterwards (a full or read-only `state/`), on
 every run until a write succeeds. Without `notify:`, nothing is queued, so
-enabling it later sends no backlog; removing it drops what was queued.
+enabling it later sends no backlog; removing it drops what was queued at the next
+scan that gets past checking the login, even one whose repository listing fails.
 
 ### Timer and health
 
@@ -557,8 +572,9 @@ goes to your journal: `journalctl --user -u meute-scan`. With a `scan:` section,
 reports it too), an unarmed scan timer, no successful scan for 24 h (or three times the calendar's longest gap, if that is
 more), repositories not read completely for over 24 h (a count, no names), a
 repository list incomplete for over 24 h and an unreadable state. The list counts
-as incomplete when a listing or the organisation check stopped short or failed, the
-token lacks the `repo` scope, or single sign-on withheld results. Such a scan still
+as incomplete when a listing or the organisation check stopped short or failed
+(always, for a fine-grained or app token), the token lacks the `repo` scope, or
+single sign-on withheld results. Such a scan still
 succeeds, so health speaks only once scans more than 24 h apart have both found it
 so, with no complete listing between: one short scan is never reported. A failing
 `alert_cmd` is noted in the journal only.

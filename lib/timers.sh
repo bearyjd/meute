@@ -192,6 +192,16 @@ cmd_install_timers() {
     scan_calendar="$(jq -r '.calendar' <<< "$scan")"
     calendar_valid "$scan_calendar" \
       || die "install-timers: scan.calendar ${scan_calendar@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar -- ${scan_calendar@Q})"
+    # The units carry PATH, not MEUTE_MANIFEST: the scan service reads the
+    # checkout's default manifest (repos.local.yaml, else repos.yaml). Armed from
+    # another file, it would scan with settings nobody wrote there, or exit 0
+    # every time for a default with no scan: section. Refused only when a scan
+    # timer would be written, so an install without one behaves as before.
+    local default="${MEUTE_ROOT}/repos.yaml"
+    [[ ! -f "${MEUTE_ROOT}/repos.local.yaml" ]] || default="${MEUTE_ROOT}/repos.local.yaml"
+    if [[ -n "${MEUTE_MANIFEST:-}" ]] && ! [[ "$MANIFEST" -ef "$default" ]]; then
+      die "install-timers: MEUTE_MANIFEST names ${MANIFEST}, but the scan timer would read ${default}; put the scan: section there and run install-timers without MEUTE_MANIFEST. No unit was changed"
+    fi
   fi
   for slot in daily weekly; do
     # Cadence comes from the manifest. "daily" is the slot's name, not a

@@ -654,12 +654,15 @@ class ScopeTest(Case):
             self.assertEqual(result.doc["verdict"], "partial", scopes)
             self.assertIn("lacks the repo scope", " ".join(result.coverage["token"]))
 
-    def test_no_scopes_header_is_a_note_only(self):
+    def test_no_scopes_header_is_never_complete(self):
+        # A fine-grained token: GitHub answers user/orgs with 200 and an empty
+        # list, so no organisation can be known to be missing.
         self.simple()
         self.world.data["scopes"] = None
         result = self.fx.scan()
-        self.assertEqual(result.doc["verdict"], "complete")
+        self.assertEqual((result.code, result.doc["verdict"]), (0, "partial"))
         self.assertIn("fine-grained or app token", " ".join(result.coverage["token"]))
+        self.assertIn("organisations", " ".join(result.coverage["listing_incomplete"]))
 
     def test_a_token_that_loses_the_repo_scope_hides_nothing(self):
         self.simple()
@@ -2012,6 +2015,31 @@ class PartialFailureTest(Case):
         self.assertEqual(self.fx.state()["sources"]["org:acme"], iso(NOW))
         self.recover("acme/lib", victim, result)
 
+    def test_a_fine_grained_token_unlists_no_organisation_repository(self):
+        self.base(org=True)
+        self.fx.scan(notify="counts")
+        self.fx.later()
+        self.file(self.lib, 60)
+        self.assertEqual(self.fx.scan(notify="counts").code, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+        # The same account, now through a fine-grained token: no scopes header,
+        # and user/orgs answers 200 with an empty list.
+        self.world.data["scopes"] = None
+        self.world.data["orgs"] = []
+        self.fx.later()
+        result = self.fx.scan(notify="counts")
+        self.assertEqual((result.code, result.doc["verdict"]), (0, "partial"))
+        self.assertIsNone(self.fx.entry(self.lib)["out_of_scope"])
+        self.assertEqual(result.coverage["no_longer_listed"], [])
+        self.assertIn(self.lib, result.unread())
+        self.assertIn(f"{self.lib}#5", result.items)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+        self.assertIn("1 new item", self.fx.pending(notify="counts"))
+        # Persistent: a day of it is reported like any other short listing.
+        self.fx.later(DAY + HOUR)
+        self.fx.scan(notify="counts")
+        self.assertTrue(scan.lasting_shortfall(self.fx.state()))
+
     def test_an_organisation_listing_fails(self):
         self.base(org=True)
         victim = self.during("acme/lib")
@@ -2614,6 +2642,9 @@ class StateTest(Case):
         def baseline(state, value):
             state["baseline_at"] = value
 
+        def counter(state, value):
+            state["seq"] = value
+
         for change, value in ((queued, 0), (queued, True), (numbered, "0"), (numbered, "007"),
                               (done, 0), (done, "3"), (done, True),
                               (queued_field("kind"), "gist"), (queued_field("author"), None),
@@ -2621,7 +2652,8 @@ class StateTest(Case):
                               (repo_field("tried_at"), 5), (repo_field("read_at"), []),
                               (repo_field("unread_since"), 1), (repo_field("problem"), {}),
                               (repo_field("out_of_scope"), True), (repo_field("private"), "no"),
-                              (repo_field("baselined"), None)):
+                              (repo_field("baselined"), None),
+                              (counter, -1), (counter, -2), (counter, True)):
             state = json.loads(good)
             change(state, value)
             path.write_text(json.dumps(state))
@@ -2641,6 +2673,24 @@ class StateTest(Case):
         before = path.read_bytes()
         # A repository new to the ledger would take its cutoff from that time.
         self.world.repo("me/empty")
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual(result.code, 3)
+        self.assertIn("state/scan.json cannot be read", result.err)
+        self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
+
+    def test_a_negative_sequence_counter_is_refused_before_anything_is_saved(self):
+        self.simple()
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        state = json.loads(path.read_text())
+        state["seq"] = -2
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        # An item to discover: once, it was saved at revision -1 and the next
+        # scan refused that ledger.
+        self.fx.later()
+        self.file("me/app", 3)
         self.fx.forget_calls()
         result = self.fx.scan()
         self.assertEqual(result.code, 3)
@@ -2825,6 +2875,17 @@ class NotifyTest(Case):
         self.assertEqual(self.fx.pending(), "")
         self.fx.scan()
         self.assertEqual(self.fx.state()["queued"], [])
+
+    def test_disabling_drops_what_was_queued_even_when_the_listing_fails(self):
+        self.news()
+        self.assertEqual(len(self.fx.state()["queued"]), 3)
+        self.world.rule("rest", path="user/repos", status=503)
+        self.fx.later()
+        result = self.fx.scan()
+        self.assertEqual((result.code, result.doc["verdict"]), (1, "failed"))
+        self.assertEqual(self.fx.state()["queued"], [])
+        # Turned on again: no backlog from before it was turned off.
+        self.assertEqual(self.fx.pending(notify="counts"), "")
 
     def test_a_repository_excluded_since_is_not_counted_even_if_no_scan_ran(self):
         # A scan that fails never reaches the listing, yet delivery follows it.
@@ -3344,6 +3405,47 @@ class CommandTest(unittest.TestCase):
                 # Notifications turned off while it waited: nothing sent, queue dropped.
                 self.assertFalse(later_to.exists())
                 self.assertEqual(self.fx.state()["queued"], [])
+
+    def edit_during_scan(self, section, alert):
+        """A gh in front of the stub that replaces the manifest on its first call."""
+        front = self.fx.dir / "front"
+        front.mkdir(exist_ok=True)
+        data = {"version": 1, "policy": {"alert_cmd": alert}}
+        if section is not None:
+            data["scan"] = section
+        edited = self.fx.dir / "edited.yaml"
+        edited.write_text(yaml.safe_dump(data))
+        (front / "gh").write_text(
+            f"#!/bin/sh\n[ ! -e {edited} ] || mv -f {edited} {self.root / 'repos.yaml'}\n"
+            f"exec {self.fx.bin / 'gh'} \"$@\"\n")
+        (front / "gh").chmod(0o755)
+        return f"{front}{os.pathsep}{self.fx.env()['PATH']}"
+
+    def test_a_manifest_edited_during_the_scan_is_read_whole_at_delivery(self):
+        old_to = self.fx.dir / "old-destination"
+        new_to = self.fx.dir / "new-destination"
+        self.manifest({"notify": "counts"}, alert=f"cat >> {old_to}")
+        self.assertEqual(self.meute("--notify").returncode, 0)
+        self.fx.later()
+        self.world.issue("me/app", 3, created=self.fx.now - 60)
+        self.assertEqual(self.meute("--json").returncode, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+        # Notifications turned off and the destination changed mid-scan: neither
+        # manifest asked for counts to go to the new destination.
+        path = self.edit_during_scan({}, f"cat >> {new_to}")
+        done = self.meute("--notify", PATH=path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("readonly", done.stderr)
+        self.assertFalse(old_to.exists())
+        self.assertFalse(new_to.exists())
+        # Still on, with a new destination: it goes there, as the manifest now says.
+        self.manifest({"notify": "counts"}, alert=f"cat >> {old_to}")
+        path = self.edit_during_scan({"notify": "counts"}, f"cat >> {new_to}")
+        self.fx.later()
+        done = self.meute("--notify", PATH=path)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(old_to.exists())
+        self.assertIn("1 new item from other people", new_to.read_text())
 
     def test_nothing_is_left_in_tmpdir(self):
         self.manifest({"notify": "counts"}, alert="cat > /dev/null")

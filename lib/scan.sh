@@ -44,25 +44,33 @@ scan_unlock() { exec 8>&-; }
 
 scan_cleanup() {
   [[ -n "$SCAN_WORK" ]] || return 0
-  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json"
+  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json" "${SCAN_WORK}/manifest"
   rmdir -- "$SCAN_WORK" 2>/dev/null || true
   SCAN_WORK=""
 }
 
 scan_py() { python3 "${MEUTE_ROOT}/lib/scan.py" "$@" --state-dir "$STATE_DIR"; }
 
-# scan_deliver <config>: send the queued notification, under the lock. It is
-# counts only (lib/scan.py), so it goes to whatever policy.alert_cmd says when
-# it is sent. Items leave the queue only after the command exits 0. The command
-# is the owner's transport and has no use for a GitHub token, so it gets none
-# of gh's.
+# scan_deliver: send the queued notification, under the lock. It is counts only
+# (lib/scan.py), so it goes to whatever policy.alert_cmd says when it is sent.
+# The manifest may have changed during the GitHub phase: the scan: settings
+# that choose what is sent and the command it goes to are read together, from
+# one copy of it taken now, so a pair no manifest held is never used. Items
+# leave the queue only after the command exits 0. The command is the owner's
+# transport and has no use for a GitHub token, so it gets none of gh's.
 scan_deliver() {
-  local text
-  text="$(scan_py pending --config "$1")" || { note "scan: could not read the queued notifications"; return 0; }
+  local text config copy="${SCAN_WORK}/manifest"
+  if ! cp -- "$MANIFEST" "$copy" 2>/dev/null \
+     || ! config="$(python3 "$MANIFEST_PY" scan "$copy" 2>/dev/null)"; then
+    note "scan: the manifest cannot be read now; the notification stays queued for the next run"
+    return 0
+  fi
+  [[ "$(jq -r '.configured' <<< "$config")" == true ]] || return 0
+  text="$(scan_py pending --config "$config")" || { note "scan: could not read the queued notifications"; return 0; }
   [[ -n "$text" ]] || return 0
   if ( unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
-       health_alert "$text" scan 8>&- ); then
-    scan_py delivered --config "$1" \
+       health_alert "$text" scan "$copy" 8>&- ); then
+    scan_py delivered --config "$config" \
       || note "scan: sent, but that could not be recorded; the message may be sent again"
   else
     note "scan: the notification stays queued for the next run"
@@ -106,7 +114,7 @@ cmd_scan() {
   # Also after a failed scan, so a GitHub outage cannot hold a message back.
   # Not after 3: that state belongs to someone else or cannot be read, or the
   # token is not the pinned account's.
-  (( ! notify || rc == 3 )) || scan_deliver "$config"
+  (( ! notify || rc == 3 )) || scan_deliver
   scan_unlock
   if [[ -f "${SCAN_WORK}/text" ]]; then cat -- "${SCAN_WORK}/text" || printed=0; fi
   (( rc == 0 )) || exit 1

@@ -167,6 +167,10 @@ def well_formed(state) -> bool:
               ("queued", list), ("seq", int))
     if not all(isinstance(state.get(key), kind) for key, kind in shapes):
         return False
+    # Item revisions are counts and are taken from seq: a negative one would be
+    # saved into an item, and the next scan would refuse its own ledger.
+    if not is_count(state["seq"]):
+        return False
     # Times a new repository's cutoff is copied from: one bad value would be
     # saved into a cutoff, and the next scan would refuse its own ledger.
     if epoch_of(state["baseline_at"]) is None or not all(
@@ -653,6 +657,15 @@ def list_repositories(api: Api) -> Listing:
     if "x-oauth-scopes" not in headers:
         found.token.append("fine-grained or app token: only repositories granted to it are "
                            "listed, and organisations may not be")
+        # GitHub answers user/orgs for such a token with 200 and an empty list:
+        # an organisation missing from it cannot be told from one that is gone.
+        # So the check never ended, and nothing found through one is unlisted.
+        if "organisations" in found.ended:
+            found.ended.discard("organisations")
+            found.missing("organisations", "this token cannot list them")
+            found.organisations.append(
+                "organisation check not possible: a fine-grained or app token cannot list "
+                "your organisations")
     elif "repo" not in {scope.strip() for scope in headers["x-oauth-scopes"].split(",")}:
         found.token.append("token lacks the repo scope: private repositories are not listed")
         found.short = True
@@ -1619,10 +1632,11 @@ def scan_with(api, args, config, state_dir, state, login, started, now) -> int:
             became_new |= merge(state, target, config, now, first)
             seen |= {(target.key, number) for number in target.items}
         note_listing(state, listing, server, now)
-        # Queued only while asked for, so turning it on later sends no backlog.
-        if not config["notify"]:
-            state["queued"] = []
         prune(state, started)
+    # Queued only while asked for, so turning it on later sends no backlog;
+    # dropped also when the listing fails, as nothing else is needed to drop it.
+    if state is not None and not config["notify"]:
+        state["queued"] = []
     verdict = verdict_of(listing, targets)
     cover = coverage_of(state, listing, targets, config)
     if state is not None:

@@ -216,6 +216,7 @@ health_problems() {
 
 # policy.alert_cmd, read from the raw manifest rather than through
 # merged_policy, so a manifest broken elsewhere still gets its alert out.
+# health_alert_cmd [manifest]: $MANIFEST unless another file is named.
 health_alert_cmd() {
   python3 -c '
 import sys, yaml
@@ -224,15 +225,16 @@ try:
     v = (d.get("policy") or {}).get("alert_cmd") or ""
 except Exception:
     v = ""
-print(v if isinstance(v, str) else "")' "$MANIFEST" 2>/dev/null || true
+print(v if isinstance(v, str) else "")' "${1:-$MANIFEST}" 2>/dev/null || true
 }
 
-# health_alert <text> [label]: the text on alert_cmd's stdin, bounded in time.
-# Returns 1 when nothing was delivered (no alert_cmd, or it failed). The label
-# names the sender in the notes.
+# health_alert <text> [label] [manifest]: the text on alert_cmd's stdin,
+# bounded in time. Returns 1 when nothing was delivered (no alert_cmd, or it
+# failed). The label names the sender in the notes; the manifest, $MANIFEST
+# unless named, is where alert_cmd is read.
 health_alert() {
   local cmd rc=0 label="${2:-health}"
-  cmd="$(health_alert_cmd)"
+  cmd="$(health_alert_cmd "${3:-}")"
   if [[ -z "$cmd" ]]; then
     note "${label}: policy.alert_cmd is not set; nothing was sent"
     return 1
