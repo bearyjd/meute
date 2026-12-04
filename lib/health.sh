@@ -20,13 +20,15 @@
 # LOG_FILE, note, die, plus lib/fleet.sh (fleet_load_policy, hold_active,
 # now_epoch, hold_until_human), lib/timers.sh (timer_state, linger_state),
 # lib/unitlimits.sh (unit_timeout_start_sec), lib/hostcheck.sh
-# (hostcheck_free_mb) and lib/sweep.sh (sweep_stale, _sweep_live).
+# (hostcheck_free_mb), lib/sweep.sh (sweep_stale, _sweep_live) and
+# lib/scan.sh (scan_configured, scan_config).
 
 HEALTH_OK_MAX_SECONDS=$(( 3 * 86400 ))   # no status=ok for this long is a problem
 HEALTH_BENIGN_MAX_SECONDS=$(( 14 * 86400 ))  # benign skips and nothing run, for this long
 HEALTH_MAX_ERRORS=3                      # this many status=error lines in a row
 HEALTH_QUOTA_MAX_SECONDS=86400           # the status-line snapshot older than this
 HEALTH_ALERT_TIMEOUT=60                  # seconds alert_cmd may take
+HEALTH_SCAN_MIN_SECONDS=86400            # no good repository scan for this long, at least
 
 # The longest gap between two daily-slot firings (weekend gaps included), from
 # systemd itself; one day when systemd-analyze cannot say. It runs with TZ=UTC
@@ -34,11 +36,13 @@ HEALTH_ALERT_TIMEOUT=60                  # seconds alert_cmd may take
 # host already in UTC prints only those, so parsing "(in UTC)" found nothing.
 health_cadence_seconds() {
   local cal="$1" t prev="" gap max=0
+  # Never an option to systemd-analyze; such a value gets the one-day default.
+  [[ "$cal" != -* ]] || cal=""
   while IFS= read -r t; do
     t="$(date -d "$t" +%s 2>/dev/null)" || continue
     [[ -z "$prev" ]] || { gap=$(( t - prev )); (( gap <= max )) || max="$gap"; }
     prev="$t"
-  done < <(TZ=UTC systemd-analyze calendar --iterations=8 "$cal" 2>/dev/null \
+  done < <(TZ=UTC systemd-analyze calendar --iterations=8 -- "$cal" 2>/dev/null \
              | sed -En 's/^ *(Next elapse|Iteration #[0-9]+): //p')
   (( max > 0 )) || max=86400
   printf '%s\n' "$max"
@@ -118,8 +122,9 @@ health_check_lock() {
 }
 
 health_check_timers() {
-  local name state detail
-  for name in daily weekly health; do
+  local name state detail names=(daily weekly health)
+  ! scan_configured || names+=(scan)
+  for name in "${names[@]}"; do
     IFS=$'\t' read -r state detail <<< "$(timer_state "meute-${name}.timer")"
     case "$state" in
       idle|absent) printf 'meute-%s.timer is not armed (%s): it will not fire; run: meute install-timers\n' "$name" "$state" ;;
@@ -160,6 +165,41 @@ health_check_override() {
   printf 'a policy override is in force, not the manifest policy (meute policy show; meute policy clear)\n'
 }
 
+# The repository scan (lib/scan.py), only where the manifest opts in. A timer
+# scan fails or stays partial in silence otherwise. Counts only, never a name.
+health_check_scan() {
+  scan_configured || return 0
+  local config calendar="hourly" now limit summary last stale short since subject="repositories have"
+  if config="$(scan_config 2>/dev/null)"; then
+    calendar="$(jq -r '.calendar' <<< "$config")"
+    ! command -v systemd-analyze >/dev/null 2>&1 || calendar_valid "$calendar" \
+      || printf 'scan.calendar is not a valid OnCalendar spec, so install-timers refuses it (see: meute doctor)\n'
+  else
+    printf 'the scan: section of the manifest is invalid, so the repository scan cannot run (see: meute scan)\n'
+  fi
+  now="$(now_epoch)"
+  limit=$(( 3 * $(health_cadence_seconds "$calendar") ))
+  (( limit >= HEALTH_SCAN_MIN_SECONDS )) || limit="$HEALTH_SCAN_MIN_SECONDS"
+  if ! summary="$(MEUTE_NOW="$now" python3 "${MEUTE_ROOT}/lib/scan.py" health --state-dir "$STATE_DIR" 2>/dev/null)"; then
+    printf 'state/scan.json cannot be read, so the repository scan fails (see: meute scan)\n'
+    return 0
+  fi
+  IFS=$'\t' read -r last stale short <<< "$summary"
+  # Never succeeded: counted from when install-timers wrote the timer.
+  since="$last"
+  [[ "$since" != - ]] \
+    || since="$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/meute-scan.timer" 2>/dev/null)" || since=""
+  if [[ -n "$since" ]] && (( now - since > limit )); then
+    printf 'the repository scan has not succeeded for %sh (see: meute scan)\n' $(( (now - since) / 3600 ))
+  fi
+  (( stale != 1 )) || subject="repository has"
+  (( stale == 0 )) \
+    || printf '%s %s not been read completely for over 24h (see: meute scan)\n' "$stale" "$subject"
+  # Such a scan still succeeds, and a repository never listed is not "unread".
+  (( short == 0 )) \
+    || printf 'the repository list has been incomplete for over 24h, so the scan may be missing repositories (see: meute scan)\n'
+}
+
 # Every problem, one line each; nothing when the fleet is healthy.
 health_problems() {
   fleet_load_policy >/dev/null 2>&1 || true
@@ -171,10 +211,12 @@ health_problems() {
   health_check_leftovers
   health_check_quota
   health_check_override
+  health_check_scan
 }
 
 # policy.alert_cmd, read from the raw manifest rather than through
 # merged_policy, so a manifest broken elsewhere still gets its alert out.
+# health_alert_cmd [manifest]: $MANIFEST unless another file is named.
 health_alert_cmd() {
   python3 -c '
 import sys, yaml
@@ -183,21 +225,23 @@ try:
     v = (d.get("policy") or {}).get("alert_cmd") or ""
 except Exception:
     v = ""
-print(v if isinstance(v, str) else "")' "$MANIFEST" 2>/dev/null || true
+print(v if isinstance(v, str) else "")' "${1:-$MANIFEST}" 2>/dev/null || true
 }
 
-# health_alert <text>: the text on alert_cmd's stdin, bounded in time.
-# Returns 1 when nothing was delivered (no alert_cmd, or it failed).
+# health_alert <text> [label] [manifest]: the text on alert_cmd's stdin,
+# bounded in time. Returns 1 when nothing was delivered (no alert_cmd, or it
+# failed). The label names the sender in the notes; the manifest, $MANIFEST
+# unless named, is where alert_cmd is read.
 health_alert() {
-  local cmd rc=0
-  cmd="$(health_alert_cmd)"
+  local cmd rc=0 label="${2:-health}"
+  cmd="$(health_alert_cmd "${3:-}")"
   if [[ -z "$cmd" ]]; then
-    note "health: policy.alert_cmd is not set; nothing was sent"
+    note "${label}: policy.alert_cmd is not set; nothing was sent"
     return 1
   fi
-  printf '%s\n' "$1" | timeout "$HEALTH_ALERT_TIMEOUT" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
+  printf '%s\n' "$1" | timeout -k 5 "$HEALTH_ALERT_TIMEOUT" bash -c "$cmd" >/dev/null 2>&1 || rc=$?
   (( rc == 0 )) && return 0
-  note "health: policy.alert_cmd failed (exit ${rc})"
+  note "${label}: policy.alert_cmd failed (exit ${rc})"
   return 1
 }
 

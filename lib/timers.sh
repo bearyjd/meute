@@ -7,7 +7,8 @@
 # keep exposing them; that is why this file is sourced unconditionally.
 #
 # Expects from the caller: MEUTE_ROOT, MANIFEST, note, die, plus
-# lib/fleet.sh (fleet_load_policy for the slot calendars).
+# lib/fleet.sh (fleet_load_policy for the slot calendars) and lib/scan.sh
+# (scan_config).
 
 # --------------------------------------------------------------------------
 # Whether a timer will actually fire. A unit can be `enabled` and inert at the
@@ -117,7 +118,7 @@ for key in ('triage', 'repos', 'community'):
             task = tasks.get(name) or {}
             if task.get('collect') or (tiers.get(task.get('tier')) or {}).get('collect'):
                 seen.add('gh')
-if d.get('triage'):
+if d.get('triage') or 'scan' in d:
     seen.add('gh')
 print('\n'.join(sorted(seen)))
 " "$MANIFEST" 2>/dev/null)
@@ -166,21 +167,48 @@ print('\n'.join(sorted(seen)))
   printf '%s\n' "${uniq:+${uniq}:}/usr/bin:/bin"
 }
 
+# Whether systemd takes <calendar> for OnCalendar: what install-timers refuses
+# a calendar by, and what health and doctor report it by. A value that begins
+# with "-" is refused unasked: systemd-analyze would read it as an option.
+calendar_valid() { [[ "$1" != -* ]] && systemd-analyze calendar -- "$1" >/dev/null 2>&1; }
+
 cmd_install_timers() {
   command -v systemctl >/dev/null || die "systemd is not available on this machine"
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
   local path_line; path_line="$(unit_path_line)"
   fleet_load_policy || die "install-timers: could not read policy from ${MANIFEST}"
-  local slot
+  # Every calendar, and the scan: section, is checked before any unit is touched.
+  local slot cal
+  for slot in daily weekly; do
+    cal="$POLICY_DAILY_CALENDAR"
+    [[ "$slot" == weekly ]] && cal="$POLICY_WEEKLY_CALENDAR"
+    calendar_valid "$cal" \
+      || die "install-timers: policy.${slot}_calendar ${cal@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar -- ${cal@Q}); no unit was changed"
+  done
+  local scan scan_calendar=""
+  scan="$(scan_config)" || die "install-timers: fix the manifest's scan: section; no unit was changed"
+  if [[ "$(jq -r '.configured' <<< "$scan")" == true ]]; then
+    scan_calendar="$(jq -r '.calendar' <<< "$scan")"
+    calendar_valid "$scan_calendar" \
+      || die "install-timers: scan.calendar ${scan_calendar@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar -- ${scan_calendar@Q})"
+    # The units carry PATH, not MEUTE_MANIFEST: the scan service reads the
+    # checkout's default manifest (repos.local.yaml, else repos.yaml). Armed from
+    # another file, it would scan with settings nobody wrote there, or exit 0
+    # every time for a default with no scan: section. Refused only when a scan
+    # timer would be written, so an install without one behaves as before.
+    local default="${MEUTE_ROOT}/repos.yaml"
+    [[ ! -f "${MEUTE_ROOT}/repos.local.yaml" ]] || default="${MEUTE_ROOT}/repos.local.yaml"
+    if [[ -n "${MEUTE_MANIFEST:-}" ]] && ! [[ "$MANIFEST" -ef "$default" ]]; then
+      die "install-timers: MEUTE_MANIFEST names ${MANIFEST}, but the scan timer would read ${default}; put the scan: section there and run install-timers without MEUTE_MANIFEST. No unit was changed"
+    fi
+  fi
   for slot in daily weekly; do
     # Cadence comes from the manifest. "daily" is the slot's name, not a
     # promise about frequency: a fleet of thirty repos at one item a day
     # sees each repo monthly, so the operator sets how often the slot fires.
-    local cal="$POLICY_DAILY_CALENDAR"
+    cal="$POLICY_DAILY_CALENDAR"
     [[ "$slot" == weekly ]] && cal="$POLICY_WEEKLY_CALENDAR"
-    systemd-analyze calendar "$cal" >/dev/null 2>&1 \
-      || die "install-timers: policy.${slot}_calendar ${cal@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar ${cal@Q})"
     cat > "${unit_dir}/meute-${slot}.service" <<UNIT
 [Unit]
 Description=meute fleet runner (${slot} slot)
@@ -214,14 +242,21 @@ UNIT
     note "wrote ${unit_dir}/meute-${slot}.{service,timer}"
   done
   timers_write_health "$unit_dir" "$path_line"
+  local armed=(daily weekly health) timers=(meute-daily.timer meute-weekly.timer meute-health.timer)
+  if [[ -n "$scan_calendar" ]]; then
+    timers_write_scan "$unit_dir" "$path_line" "$scan_calendar"
+    armed+=(scan); timers+=(meute-scan.timer)
+  else
+    timers_remove_scan "$unit_dir"
+  fi
   systemctl --user daemon-reload || true
-  systemctl --user enable --now meute-daily.timer meute-weekly.timer meute-health.timer || true
+  systemctl --user enable --now "${timers[@]}" || true
 
   # Assert the arming rather than trusting the exit code. The previous version
   # sent this listing to /dev/null, so it printed "0 timers listed" and reported
   # success over two timers that had never been started.
   local slot state detail inert=()
-  for slot in daily weekly health; do
+  for slot in "${armed[@]}"; do
     IFS=$'\t' read -r state detail <<<"$(timer_state "meute-${slot}.timer")"
     case "$state" in
       armed) note "meute-${slot}.timer armed - next ${detail}" ;;
@@ -239,6 +274,53 @@ UNIT
 
   (( ${#inert[@]} == 0 )) || \
     die "units written, but ${inert[*]} not armed. Start them where systemd can be reached:  systemctl --user start ${inert[*]}"
+}
+
+# timers_write_scan <unit-dir> <path-line> <calendar>: the repository scan, only
+# for a manifest with a scan: section. TimeoutStartSec covers the lock wait
+# (600), the scan's time budget (600) and the alert command (60). No OnFailure=:
+# the alert unit's text names the run units; health reports a scan that stops.
+timers_write_scan() {
+  local unit_dir="$1" path_line="$2" calendar="$3"
+  cat > "${unit_dir}/meute-scan.service" <<UNIT
+[Unit]
+Description=meute repository scan (open issues and PRs)
+Documentation=https://github.com/bearyjd/meute
+
+[Service]
+Type=oneshot
+WorkingDirectory=${MEUTE_ROOT}
+Environment=PATH=${path_line}
+ExecStart=${MEUTE_ROOT}/bin/meute scan --notify
+Nice=10
+TimeoutStartSec=1500
+# It holds a GitHub token: no core file from its first process on.
+LimitCORE=0
+UNIT
+  cat > "${unit_dir}/meute-scan.timer" <<UNIT
+[Unit]
+Description=meute repository scan
+Documentation=https://github.com/bearyjd/meute
+
+[Timer]
+OnCalendar=${calendar}
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
+UNIT
+  note "wrote ${unit_dir}/meute-scan.{service,timer}"
+}
+
+# timers_remove_scan <unit-dir>: units left by a scan: section since removed.
+# Does nothing, and asks systemd nothing, where there are none.
+timers_remove_scan() {
+  local service="$1/meute-scan.service" timer="$1/meute-scan.timer"
+  [[ -e "$service" || -e "$timer" ]] || return 0
+  systemctl --user disable --now meute-scan.timer || true
+  rm -f -- "$service" "$timer"
+  note "the manifest has no scan: section: removed meute-scan.{service,timer}"
 }
 
 # timers_write_health <unit-dir> <path-line>: the hourly `meute health --alert`

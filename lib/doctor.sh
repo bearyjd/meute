@@ -9,8 +9,9 @@
 # Expects from the caller: MEUTE_ROOT, MANIFEST_PY, MANIFEST, SCRUBBED,
 # AUTH_MODE, die, lib/container.sh (podman_cmd, podman_available,
 # image_digest_on_host, egress_running, egress_ip), plus lib/fleet.sh,
-# lib/preflight.sh, lib/status.sh (next_for_slot) and lib/timers.sh
-# (unit_path_line, timer_state, linger_state).
+# lib/preflight.sh, lib/status.sh (next_for_slot), lib/timers.sh
+# (unit_path_line, timer_state, linger_state) and lib/scan.sh
+# (scan_configured, scan_config).
 
 # --------------------------------------------------------------------------
 # Is this fleet actually deployable? Everything here is checked against the
@@ -122,6 +123,7 @@ cmd_doctor() {
   else
     d_err "$(basename "$MANIFEST") failed validation — run: ./bin/run.sh --validate"
   fi
+  doctor_scan
 
   doctor_stale
   doctor_containers
@@ -254,8 +256,9 @@ cmd_doctor() {
     if [[ -f "${unit_dir}/meute-daily.timer" ]]; then
       d_ok "units installed in ${unit_dir}"
       doctor_unit_limits "$unit_dir"
-      local slot state detail
-      for slot in daily weekly; do
+      local slot state detail slots=(daily weekly)
+      ! scan_configured || slots+=(scan)
+      for slot in "${slots[@]}"; do
         IFS=$'\t' read -r state detail <<<"$(timer_state "meute-${slot}.timer")"
         case "$state" in
           armed)  d_ok   "meute-${slot}.timer armed - next ${detail}" ;;
@@ -317,6 +320,24 @@ doctor_containers() {
     d_err "atelier-egress has no address on atelier-internal — every proxied run would be stepped over"
   else
     d_ok "atelier-egress running at ${actual}"
+  fi
+}
+
+# The scan: section, where there is one. Invalid is a warning: the fleet runs
+# on, while `meute scan` and install-timers refuse it.
+doctor_scan() {
+  scan_configured || return 0
+  local said calendar
+  if ! said="$(scan_config 2>&1 >/dev/null)"; then
+    d_warn "scan: ${said##*meute/manifest: } — meute scan cannot run until this is fixed"
+    return 0
+  fi
+  [[ -z "$said" ]] || d_warn "${said##*warning: }"
+  calendar="$(scan_config 2>/dev/null | jq -r '.calendar')"
+  if command -v systemd-analyze >/dev/null 2>&1 && ! calendar_valid "$calendar"; then
+    d_warn "scan: scan.calendar ${calendar@Q} is not a valid OnCalendar spec: install-timers refuses it"
+  elif [[ -z "$said" ]]; then
+    d_ok "scan: configured (meute scan)"
   fi
 }
 
