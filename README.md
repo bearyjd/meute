@@ -602,7 +602,8 @@ are never seen. And listing, counting, reading items and confirming closures dra
 on the same time and points, in that order: an account large or slow enough to
 spend them every scan can leave some items unread, or closures unconfirmed, scan
 after scan. Repositories tried longest ago go first, so one that was not reached
-goes ahead of those that were; that guarantees none a turn.
+goes ahead of those that were (a repository counts as tried only once a query for
+it is sent, not when the time ran out just before); that guarantees none a turn.
 
 A rate limit, including one on the very first request (your login), also writes
 `state/scan-cooldown`, the time GitHub said to wait
