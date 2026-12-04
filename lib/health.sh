@@ -36,11 +36,13 @@ HEALTH_SCAN_MIN_SECONDS=86400            # no good repository scan for this long
 # host already in UTC prints only those, so parsing "(in UTC)" found nothing.
 health_cadence_seconds() {
   local cal="$1" t prev="" gap max=0
+  # Never an option to systemd-analyze; such a value gets the one-day default.
+  [[ "$cal" != -* ]] || cal=""
   while IFS= read -r t; do
     t="$(date -d "$t" +%s 2>/dev/null)" || continue
     [[ -z "$prev" ]] || { gap=$(( t - prev )); (( gap <= max )) || max="$gap"; }
     prev="$t"
-  done < <(TZ=UTC systemd-analyze calendar --iterations=8 "$cal" 2>/dev/null \
+  done < <(TZ=UTC systemd-analyze calendar --iterations=8 -- "$cal" 2>/dev/null \
              | sed -En 's/^ *(Next elapse|Iteration #[0-9]+): //p')
   (( max > 0 )) || max=86400
   printf '%s\n' "$max"
@@ -225,15 +227,12 @@ except Exception:
 print(v if isinstance(v, str) else "")' "$MANIFEST" 2>/dev/null || true
 }
 
-# health_alert <text> [label [command]]: the text on alert_cmd's stdin, bounded
-# in time. Returns 1 when nothing was delivered (no alert_cmd, or it failed).
-# The label names the sender in the notes.
+# health_alert <text> [label]: the text on alert_cmd's stdin, bounded in time.
+# Returns 1 when nothing was delivered (no alert_cmd, or it failed). The label
+# names the sender in the notes.
 health_alert() {
   local cmd rc=0 label="${2:-health}"
-  # A caller that authorised a destination by the command's digest passes that
-  # very command in, so a manifest edited in between cannot redirect the text.
-  # An argument, not a variable: nothing inherited can redirect or silence it.
-  if (( $# >= 3 )); then cmd="$3"; else cmd="$(health_alert_cmd)"; fi
+  cmd="$(health_alert_cmd)"
   if [[ -z "$cmd" ]]; then
     note "${label}: policy.alert_cmd is not set; nothing was sent"
     return 1

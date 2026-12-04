@@ -2651,6 +2651,12 @@ test_scan_units() {
   _scan_section "$root" on '{calendar: "*:0/30", notify: counts}'
   _scan_section "$root" badcal '{calendar: "every other tuesday"}'
   _scan_section "$root" badkey '{acount: me}'
+  _scan_section "$root" optcal '{calendar: "--help"}'
+  python3 -c '
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1])) or {}
+d.setdefault("policy", {})["weekly_calendar"] = "--help"
+yaml.safe_dump(d, open(sys.argv[2], "w"))' "$root/plain.yaml" "$root/optweekly.yaml"
   _sinstall() {   # <manifest> [env...]
     local manifest="$1"; shift
     : > "$calls"
@@ -2665,6 +2671,15 @@ test_scan_units() {
   has "scan timer: ...naming the field" "$out" "scan.acount"
   _sinstall badcal XDG_CONFIG_HOME="$fresh" >/dev/null
   is "scan timer: a refused section writes no unit at all" "$(ls "$fresh/systemd/user" | wc -l)" "0"
+  out="$(_sinstall optcal XDG_CONFIG_HOME="$fresh")"; rc=$?
+  is  "scan timer: a scan.calendar read as an option is refused" "$rc" "1"
+  has "scan timer: ...and named" "$out" "scan.calendar '--help'"
+  out="$(_sinstall optweekly XDG_CONFIG_HOME="$fresh")"; rc=$?
+  is  "install-timers: a weekly calendar read as an option is refused" "$rc" "1"
+  has "install-timers: ...and named" "$out" "policy.weekly_calendar '--help'"
+  is  "install-timers: ...before the daily units are written" "$(ls "$fresh/systemd/user" | wc -l)" "0"
+  out="$(bash -c 'source "$1"; calendar_valid --help && echo yes || echo no; calendar_valid -h && echo yes || echo no; calendar_valid hourly && echo yes || echo no' _ "$root/bin/meute" 2>&1)"
+  is  "calendar_valid: an option-like value is invalid, a real one is not" "$out" $'no\nno\nyes'
 
   out="$(_sinstall plain)"; rc=$?
   is "scan timer: without scan: install-timers succeeds" "$rc" "0"
@@ -2692,6 +2707,7 @@ test_scan_units() {
   has "scan timer: ...as a oneshot" "$service" "Type=oneshot"
   has "scan timer: ...niced" "$service" "Nice=10"
   has "scan timer: ...bounded in time" "$service" "TimeoutStartSec=1500"
+  has "scan timer: ...with no core file from its first process" "$service" "LimitCORE=0"
   has "scan timer: ...in the checkout" "$service" "WorkingDirectory=$root"
   has "scan timer: ...with gh on its PATH" "$(grep '^Environment=PATH' <<< "$service")" "$root/ghbin"
   hasnt "scan timer: ...and no OnFailure" "$service" "OnFailure"
@@ -2723,13 +2739,13 @@ test_scan_units() {
   has "help: names the scan command" "$(meute help)" "scan [--new] [--json]"
 }
 
-# The alert is sent by the command the queue was bound to, and a command that
-# ignores TERM cannot hold the scan lock for ever.
+# The alert goes to policy.alert_cmd as the manifest says when it is sent, and a
+# command that ignores TERM cannot hold the scan lock for ever.
 test_scan_alert() {
   local root="$FIXTURE/scan-alert" out
   mkdir -p "$root"
   _scan_shell_fixture "$root"
-  _alert() {   # <alert_cmd in the manifest> <pinned command or ""> <timeout>
+  _alert() {   # <alert_cmd in the manifest> <timeout>
     python3 -c '
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1])) or {}
@@ -2737,30 +2753,22 @@ d.setdefault("policy", {})["alert_cmd"] = sys.argv[2]
 yaml.safe_dump(d, open(sys.argv[3], "w"))' "$root/plain.yaml" "$1" "$root/alert.yaml"
     env MEUTE_MANIFEST="$root/alert.yaml" bash -c '
       source "$1"; note() { :; }
-      HEALTH_ALERT_TIMEOUT="$3"
-      if [[ -n "$2" ]]; then health_alert "sent text" scan "$2"; else health_alert "sent text" scan; fi' \
-      _ "$root/bin/meute" "$2" "${3:-60}"
+      HEALTH_ALERT_TIMEOUT="$2"
+      health_alert "sent text" scan' _ "$root/bin/meute" "${2:-60}"
   }
-  # The command read first is the command that sends, whatever the manifest
-  # says by the time the text goes out.
-  _alert "cat > $root/from-manifest" "cat > $root/from-pin"
-  is  "scan alert: the pinned command sends" "$(cat "$root/from-pin" 2>/dev/null)" "sent text"
-  is  "scan alert: ...and the manifest's changed one does not" "$([[ -e "$root/from-manifest" ]] && echo yes || echo no)" "no"
-  # Only the scan's own send is pinned: a value in the environment, exported
-  # by whoever started the service, neither redirects nor silences health.
+  _alert "cat > $root/from-manifest"
+  is  "scan alert: the manifest's command sends" "$(cat "$root/from-manifest" 2>/dev/null)" "sent text"
+  hasnt "scan alert: no destination is bound to a digest any more" "$(cat "$root/lib/scan.sh")" "digest"
+  # Nothing in the environment, exported by whoever started the service,
+  # redirects or silences an alert.
   rm -f "$root/from-manifest" "$root/from-env"
   env HEALTH_ALERT_PINNED="cat > $root/from-env" MEUTE_MANIFEST="$root/alert.yaml" bash -c '
     source "$1"; note() { :; }; HEALTH_ALERT_TIMEOUT=60
     health_alert "health text"' _ "$root/bin/meute"
-  is  "scan alert: an inherited pin does not redirect health" "$(cat "$root/from-manifest" 2>/dev/null)" "health text"
+  is  "scan alert: an inherited variable does not redirect health" "$(cat "$root/from-manifest" 2>/dev/null)" "health text"
   is  "scan alert: ...nor reach the inherited command" "$([[ -e "$root/from-env" ]] && echo yes || echo no)" "no"
-  rm -f "$root/from-manifest"
-  env HEALTH_ALERT_PINNED="" MEUTE_MANIFEST="$root/alert.yaml" bash -c '
-    source "$1"; note() { :; }; HEALTH_ALERT_TIMEOUT=60
-    health_alert "health text"' _ "$root/bin/meute"
-  is  "scan alert: an inherited empty pin does not silence health" "$(cat "$root/from-manifest" 2>/dev/null)" "health text"
   SECONDS=0
-  _alert 'trap "" TERM; sleep 30' "" 1 || true
+  _alert 'trap "" TERM; sleep 30' 1 || true
   (( SECONDS < 20 )) && out=prompt || out="held for ${SECONDS}s"
   is  "scan alert: a command that ignores TERM is killed" "$out" "prompt"
 }
@@ -2781,7 +2789,7 @@ path, last, unread = sys.argv[1], sys.argv[2], sys.argv[3:]
 repo = lambda n, t: {"name": f"me/zorblax-{n}", "private": True, "fork": False, "cutoff": iso(0),
     "baselined": False, "read_at": None, "tried_at": None, "unread_since": iso(t), "problem": "x",
     "out_of_scope": None, "items": {}, "done": []}
-json.dump({"version": 1, "account": "me", "baseline_at": iso(0), "sources": {}, "outbox": [], "seq": 0,
+json.dump({"version": 1, "account": "me", "baseline_at": iso(0), "sources": {}, "queued": [], "seq": 0,
     "last_ok": None if last == "-" else iso(last), "last_scan": {},
     "repos": {str(n): repo(n, t) for n, t in enumerate(unread)}}, open(path, "w"))
 PY

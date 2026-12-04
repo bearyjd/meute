@@ -65,7 +65,6 @@ FAILURES_IN_A_ROW, FAILURES_IN_ALL = 3, 30
 CUTOFF_MARGIN = 300                 # absorbs ordering jitter at a cutoff
 CLOSED_KEPT = 14 * 86400
 UNREAD_LIMIT = 86400                # health: unread for longer than this
-DETAIL_BATCH = 50                   # notification lines per message
 
 # Logins as GitHub writes them; anything else prints as "?".
 AUTHOR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}(\[bot\])?")
@@ -106,7 +105,8 @@ REPO_KEYS = frozenset({"name", "private", "fork", "cutoff", "baselined", "read_a
 ITEM_KEYS = frozenset({"kind", "title", "author", "who", "created", "updated", "draft", "review",
                        "requested", "checks", "found", "seen_at", "rev", "new", "changes",
                        "closed_at"})
-QUEUED_KEYS = frozenset({"repo", "number", "kind", "author", "found"})
+# A queued notification: only what a count and its filters need.
+QUEUED_KEYS = frozenset({"repo", "number", "kind", "author"})
 
 
 class Refused(Exception):
@@ -164,8 +164,14 @@ def well_formed(state) -> bool:
     if not isinstance(state, dict) or state.get("version") != VERSION:
         return False
     shapes = (("account", str), ("baseline_at", str), ("sources", dict), ("repos", dict),
-              ("outbox", list), ("seq", int))
+              ("queued", list), ("seq", int))
     if not all(isinstance(state.get(key), kind) for key, kind in shapes):
+        return False
+    # Times a new repository's cutoff is copied from: one bad value would be
+    # saved into a cutoff, and the next scan would refuse its own ledger.
+    if epoch_of(state["baseline_at"]) is None or not all(
+            isinstance(source, str) and epoch_of(when) is not None
+            for source, when in state["sources"].items()):
         return False
     for repo in state["repos"].values():
         if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
@@ -187,7 +193,7 @@ def well_formed(state) -> bool:
                     and item_well_formed(item)):
                 return False
     return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) and row_well_formed(row)
-               for row in state["outbox"])
+               for row in state["queued"])
 
 
 def item_well_formed(item: dict) -> bool:
@@ -222,8 +228,17 @@ def is_number(value) -> bool:
 
 def row_well_formed(row: dict) -> bool:
     return (isinstance(row["repo"], str) and is_number(row["number"])
-            and row["kind"] in ("issue", "pr") and isinstance(row["author"], str)
-            and epoch_of(row["found"]) is not None)
+            and row["kind"] in ("issue", "pr") and isinstance(row["author"], str))
+
+
+def upgraded(state):
+    """A ledger from before notifications became counts only. Its `outbox` may
+    hold items queued to be named one by one: it is dropped unsent, with the
+    settings it was bound to, and nothing else changes."""
+    if isinstance(state, dict) and "queued" not in state and isinstance(state.get("outbox"), list):
+        state = {key: value for key, value in state.items() if key not in ("outbox", "bound")}
+        state["queued"] = []
+    return state
 
 
 def load(state_dir: Path) -> dict | None:
@@ -237,6 +252,7 @@ def load(state_dir: Path) -> dict | None:
         state = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise unreadable("it is not JSON") from exc
+    state = upgraded(state)
     if not well_formed(state):
         raise unreadable("it is not a state file of this version")
     return state
@@ -385,6 +401,7 @@ class Api:
         self.reset = ""             # when GitHub says the GraphQL points return
         self.cooldown = 0.0         # epoch before which a later scan must not ask
         self.withheld: set = set()  # organisations a single sign-on header named
+        self.dispatched = 0         # calls that reached gh, whatever they answered
 
     def stop(self, why: str) -> None:
         self.stopped = self.stopped or why
@@ -417,6 +434,9 @@ class Api:
             self.stop(spent)
         if self.stopped:
             raise GhError(self.stopped)
+        # Gh.call refuses before starting gh once the deadline has passed.
+        if time.monotonic() < self.gh.deadline:
+            self.dispatched += 1
         try:
             return self.gh.call("api", *args)
         except GhError:
@@ -426,22 +446,20 @@ class Api:
             raise GhError(spent) from None
 
     def identify(self, account: str | None) -> str:
-        """The login the held token authenticates as. The first request: a rate
-        limit here starts the cooldown like any other."""
+        """The login the held token authenticates as. The first request, read
+        like every other REST call: its status and headers decide a rate limit
+        and how long to wait. Another login than the pinned one is Refused, so
+        nothing queued is sent under a credential that has changed hands."""
         try:
-            code, out, err = self.call("user", "--jq", ".login", "--hostname", "github.com")
+            _, body = self.get("user", [])
         except GhError as exc:
             raise Fatal(f"gh could not identify the authenticated user: {exc}") from exc
-        if code != 0:
-            if RATE_TEXT.search(err) or http_said(err) == 429:
-                self.throttle({})
-            raise Fatal("gh could not identify the authenticated user: "
-                        f"{self.stopped or first_line(err) or f'gh exited {code}'}")
-        login = out.strip()
-        if not OWNER_RE.fullmatch(login):
+        login = mapping(body).get("login")
+        if not isinstance(login, str) or not OWNER_RE.fullmatch(login):
             raise Fatal("gh returned no usable login")
         if account is not None and login.casefold() != account.casefold():
-            raise Fatal(f"account {account} is pinned, but its token authenticates as {login}")
+            raise Refused(f"account {account} is pinned, but its token authenticates as {login}; "
+                          "nothing was read or sent")
         return login
 
     def note_withheld(self, headers: dict) -> None:
@@ -451,6 +469,15 @@ class Api:
 
     def rest(self, path: str, fields: list) -> tuple[dict, list]:
         """(headers, rows) of one GET; GhError with the reason otherwise."""
+        headers, body = self.get(path, fields)
+        if isinstance(body, list) and all(isinstance(row, dict) for row in body):
+            return headers, body
+        raise GhError("gh returned an unexpected shape")
+
+    def get(self, path: str, fields: list) -> tuple[dict, object]:
+        """(headers, decoded body) of one GET that answered 200. Otherwise a
+        rate limit, by status, headers or message, starts the cooldown GitHub
+        asked for, and GhError says why."""
         args = ["-i", "-X", "GET", path, "--hostname", "github.com"]
         for field in fields:
             args += ["-f", field]
@@ -459,9 +486,7 @@ class Api:
         self.note_withheld(headers)
         body = self.gh.scrub(decoded(raw))
         if code == 0 and status == 200:
-            if isinstance(body, list) and all(isinstance(row, dict) for row in body):
-                return headers, body
-            raise GhError("gh returned an unexpected shape")
+            return headers, body
         said = mapping(body).get("message")
         said = said if isinstance(said, str) else ""
         diagnostics = err if code else ""
@@ -1065,12 +1090,16 @@ def confirm_closures(api: Api, state: dict, targets: list) -> None:
             break
         grouped: dict = {}
         for target, number in wanted[start:start + CONFIRM_BATCH]:
-            # Stamped only when asked for: what a stop leaves unasked keeps
-            # its place at the front of the next scan's line.
-            state["repos"][target.key]["items"][str(number)]["looked"] = stamp
             grouped.setdefault(target, []).append(number)
         batch = list(grouped.items())
+        before = api.dispatched
         reply = api.graphql(*confirm_query(batch))
+        # Stamped only once really asked for: what a stop or a spent time
+        # budget leaves unasked keeps its place at the front of the next line.
+        if api.dispatched > before:
+            for target, numbers in batch:
+                for number in numbers:
+                    state["repos"][target.key]["items"][str(number)]["looked"] = stamp
         for index, (target, numbers) in enumerate(batch):
             accept_confirmed(reply, len(batch), index, target, numbers)
         api.tally(reply, len(batch))
@@ -1115,7 +1144,7 @@ def left_out(config: dict, listed: dict) -> tuple[str, str]:
 
 def leave_scope(state: dict, key: str, entry: dict, reason: str) -> None:
     entry.update(out_of_scope=reason, problem=None, unread_since=None)
-    state["outbox"] = [row for row in state["outbox"] if row["repo"] != key]
+    state["queued"] = [row for row in state["queued"] if row["repo"] != key]
 
 
 def counted_from(state: dict, previous: dict, source: str) -> str:
@@ -1298,10 +1327,10 @@ def merge(state: dict, target: Target, config: dict, now: str, first: bool) -> s
             continue
         became_new.add((target.key, number))
         queued = any((row["repo"], row["number"]) == (target.key, number)
-                     for row in state["outbox"])
+                     for row in state["queued"])
         if config["notify"] and who_of(config, fresh) == "other" and not queued:
-            state["outbox"].append({"repo": target.key, "number": number, "kind": fresh["kind"],
-                                    "author": fresh["author"], "found": now})
+            state["queued"].append({"repo": target.key, "number": number, "kind": fresh["kind"],
+                                    "author": fresh["author"]})
     if not target.complete:
         entry.update(problem=target.why or "not read completely",
                      unread_since=entry["unread_since"] or now)
@@ -1535,8 +1564,17 @@ def report(args, account: str, started: int, verdict: str, rows: list, cover: di
 
 # ---------------------------------------------------------------- commands ---
 
-def run(args) -> int:
+def config_of(args) -> dict:
+    """The --config JSON. Notifications are counts or nothing: no message ever
+    names a repository, so a config asking for anything else is refused."""
     config = json.loads(args.config)
+    if config.get("notify") not in (None, "counts"):
+        raise Fatal("scan.notify must be counts or left out")
+    return config
+
+
+def run(args) -> int:
+    config = config_of(args)
     state_dir = Path(args.state_dir)
     clear_temporaries(state_dir)
     state = load(state_dir)
@@ -1573,7 +1611,7 @@ def scan_with(api, args, config, state_dir, state, login, started, now) -> int:
         server = iso(listing.server_time or started)
         if first:
             state = {"version": VERSION, "account": login, "baseline_at": server, "sources": {},
-                     "last_ok": None, "last_scan": {}, "repos": {}, "outbox": [], "seq": 0}
+                     "last_ok": None, "last_scan": {}, "repos": {}, "queued": [], "seq": 0}
         targets = update_scope(state, listing, config, server, first, now)
         read_repositories(api, targets, login)
         confirm_closures(api, state, targets)
@@ -1583,13 +1621,11 @@ def scan_with(api, args, config, state_dir, state, login, started, now) -> int:
         note_listing(state, listing, server, now)
         # Queued only while asked for, so turning it on later sends no backlog.
         if not config["notify"]:
-            state["outbox"] = []
+            state["queued"] = []
         prune(state, started)
     verdict = verdict_of(listing, targets)
     cover = coverage_of(state, listing, targets, config)
     if state is not None:
-        # The account was verified above; so are these settings, from here on.
-        state["bound"] = bound_to(config, login)
         state.setdefault("generation", secrets.token_hex(16))
         state["last_scan"] = {"started": now, "finished": iso(now_epoch()), "verdict": verdict,
                               "problems": failure_lines(cover)}
@@ -1633,72 +1669,59 @@ def clear(args) -> int:
     return 0
 
 
-def bound_to(config: dict, account: str) -> dict:
-    """The verified account and the delivery settings a queue may be sent under.
-    `alert` is lib/scan.sh's digest of policy.alert_cmd."""
-    return {"account": account.casefold(), "pin": (config["account"] or "").casefold(),
-            "notify": config["notify"], "alert": config.get("alert")}
-
-
 def next_batch(state: dict, config: dict) -> list:
-    """The queued items the next message carries, oldest first. pending and
-    delivered both call this under one lock, so they agree. Nothing goes out
-    under settings no scan has verified the account with; the patterns and own
-    logins are applied again, as a failed scan drops nothing."""
-    if state.get("bound") != bound_to(config, state["account"]):
+    """The queued items the next message counts. pending and delivered both call
+    this under one lock, so they agree. The patterns and own logins are applied
+    again, as a failed scan drops nothing. Nothing is counted for a pin that is
+    not the ledger's account: those items are someone else's."""
+    if config["notify"] != "counts":
+        return []
+    pin = config["account"]
+    if pin is not None and pin.casefold() != state["account"].casefold():
         return []
     repos = state["repos"]
     # A repository no longer listed (access revoked, or gone) is held, not
-    # described: nothing about it goes out until a scan lists it again.
-    queued = [row for row in state["outbox"] if row["repo"] in repos
-              and not repos[row["repo"]]["out_of_scope"]
-              and not by_pattern(config, repos[row["repo"]]["name"])[0]
-              and not own_login(config, row["author"])]
-    queued.sort(key=lambda r: (r["found"], repos[r["repo"]]["name"].casefold(), r["number"]))
-    return queued if config["notify"] == "counts" else queued[:DETAIL_BATCH]
+    # counted: nothing about it goes out until a scan lists it again.
+    return [row for row in state["queued"] if row["repo"] in repos
+            and not repos[row["repo"]]["out_of_scope"]
+            and not by_pattern(config, repos[row["repo"]]["name"])[0]
+            and not own_login(config, row["author"])]
 
 
-def message_for(state: dict, mode: str, batch: list) -> str:
-    # Said with a message that goes anyway; health reports it on its own.
-    short = (["The repository list has been incomplete for over 24h, so items may be missing."]
-             if lasting_shortfall(state) else [])
-    if mode == "detail":
-        lines = []
-        for row in batch:
-            name = one_line(state["repos"][row["repo"]]["name"])
-            # No titles: they are other people's text, sent to your transport.
-            lines.append(f"{name}#{int(row['number'])} {one_line(row['kind'], 10)} by "
-                         f"{one_line(row['author'], 60)} "
-                         f"{url_of(name, row['kind'], row['number'])}")
-        return "\n".join([*lines, *short])
+def message_for(state: dict, batch: list) -> str:
+    """Counts only: no repository, author, title, number or link (D4)."""
     issues = sum(row["kind"] == "issue" for row in batch)
     kinds = [plural(count, word) for count, word in ((issues, "issue"),
                                                      (len(batch) - issues, "PR")) if count]
     repos = len({row["repo"] for row in batch})
-    # Like health, names no repository (D4).
     counted = (f"meute scan: {plural(len(batch), 'new item')} from other people "
                f"({', '.join(kinds)}) in {plural(repos, 'repository', 'repositories')}. "
                "See: meute scan")
+    # Said with a message that goes anyway; health reports it on its own.
+    short = (["The repository list has been incomplete for over 24h, so items may be missing."]
+             if lasting_shortfall(state) else [])
     return "\n".join([counted, *short])
 
 
 def pending(args) -> int:
-    config = json.loads(args.config)
+    config = config_of(args)
     state = load(Path(args.state_dir))
-    batch = next_batch(state, config) if state and config["notify"] else []
+    batch = next_batch(state, config) if state else []
     if batch:
-        print(message_for(state, config["notify"], batch))
+        print(message_for(state, batch))
     return 0
 
 
 def delivered(args) -> int:
-    config = json.loads(args.config)
+    config = config_of(args)
     state_dir = Path(args.state_dir)
     state = load(state_dir)
-    if state is None or not config["notify"]:
+    if state is None:
         return 0
     sent = {(row["repo"], row["number"]) for row in next_batch(state, config)}
-    state["outbox"] = [row for row in state["outbox"] if row["repo"] in state["repos"]
+    if not sent:
+        return 0
+    state["queued"] = [row for row in state["queued"] if row["repo"] in state["repos"]
                        and (row["repo"], row["number"]) not in sent]
     save(state_dir, state)
     return 0

@@ -106,6 +106,9 @@ set -Eeuo pipefail
 # Owner-only files on a shared host: state/ and reports/ name private repos
 # and carry unfixed findings (P2.4). Inherited by `meute web` and its runs.
 umask 077
+# `meute scan` holds a GitHub token, an exported one already in this shell's
+# environment: no core file from here or any child, before the first child.
+[[ "${1:-}" != scan ]] || ulimit -S -c 0
 
 readonly MEUTE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export MEUTE_ROOT

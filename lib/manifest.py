@@ -135,7 +135,6 @@ SCAN_DEFAULTS = {
     "notify": None,
 }
 SCAN_PATTERN = re.compile(r"[A-Za-z0-9_.*?-]+/[A-Za-z0-9_.*?-]+")
-SCAN_NOTIFY = ("counts", "detail")
 
 ENTRY_DEFAULTS = {
     "engine": "claude",
@@ -271,8 +270,12 @@ def checked_scan(data: dict) -> dict:
     # Shape only; install-timers runs `systemd-analyze calendar` on it.
     if not isinstance(calendar, str) or not calendar.strip() or "\n" in calendar:
         raise ManifestError("scan.calendar: must be a one-line systemd OnCalendar string")
-    if "notify" in supplied and scan["notify"] not in SCAN_NOTIFY:
-        raise ManifestError("scan.notify: must be counts or detail (leave it out for none)")
+    if "notify" in supplied and scan["notify"] == "detail":
+        # Removed, not downgraded: a message naming repositories is never sent.
+        raise ManifestError("scan.notify: detail is no longer offered; notifications give "
+                            "counts only (write counts, or leave it out for none)")
+    if "notify" in supplied and scan["notify"] != "counts":
+        raise ManifestError("scan.notify: must be counts (leave it out for none)")
     return scan
 
 

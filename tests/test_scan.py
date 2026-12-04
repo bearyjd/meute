@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pty
+import resource
 import re
 import stat
 import subprocess
@@ -107,13 +108,21 @@ if argv[:2] == ["auth", "token"]:
     sys.exit(0)
 
 assert argv[0] == "api", argv
-if argv[1] == "user":
+if argv[1:5] == ["-i", "-X", "GET", "user"]:
     for rule in matching("user"):
         if "sleep" in rule:
             time.sleep(rule["sleep"])
         fail(rule)
     token = os.environ.get("GH_TOKEN")
-    print(world.get("login of " + str(token), world["login"]))
+    sys.stdout.write("HTTP/2.0 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n\r\n")
+    print(json.dumps({"login": world.get("login of " + str(token), world["login"])}))
+    sys.exit(0)
+if argv[1] == "user":
+    # The form an older scan.py identified with; test_every_gh_call_is_a_fixed_read
+    # shows this one no longer does.
+    for rule in matching("user"):
+        fail(rule)
+    print(world.get("login of " + str(os.environ.get("GH_TOKEN")), world["login"]))
     sys.exit(0)
 
 fields = {}
@@ -481,6 +490,12 @@ class Fixture:
     def state(self):
         return json.loads((self.state_dir / "scan.json").read_text())
 
+    def queued(self):
+        """The queued notifications as owner/name#number, in queue order."""
+        state = self.state()
+        return [f"{state['repos'][row['repo']]['name']}#{row['number']}"
+                for row in state["queued"]]
+
     def entry(self, name):
         return next(r for r in self.state()["repos"].values() if r["name"] == name)
 
@@ -711,12 +726,11 @@ class CommandLineTest(Case):
                 self.assertNotIn("mutation", word)
             if argv[1] == "-i":
                 self.assertEqual(argv[2:4], ["-X", "GET"], argv)
-                self.assertRegex(argv[4], r"^(user/repos|user/orgs|orgs/acme/repos)$")
-            elif argv[1] == "graphql":
+                self.assertRegex(argv[4], r"^(user|user/repos|user/orgs|orgs/acme/repos)$")
+            else:
+                self.assertEqual(argv[1], "graphql", argv)
                 self.assertTrue(variables(argv)["query"].startswith("query"))
                 self.assertNotIn("-X", argv)
-            else:
-                self.assertEqual(argv[:4], ["api", "user", "--jq", ".login"])
         self.assertEqual(len([c for c in calls if "orgs/acme/repos" in c]), 1)
 
     def test_the_fixed_listing_arguments(self):
@@ -749,9 +763,10 @@ class CommandLineTest(Case):
         self.simple()
         self.pin(login="somebody-else")
         result = self.fx.scan(account="me")
-        self.assertEqual(result.code, 1)
+        # 3, like a state that is someone else's: the shell sends nothing queued.
+        self.assertEqual(result.code, 3)
         self.assertIn("authenticates as somebody-else", result.err)
-        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"], ["api", "user"]])
+        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"], ["api", "-i"]])
         self.assertFalse((self.fx.state_dir / "scan.json").exists())
 
     def test_the_token_reaches_no_file_or_output(self):
@@ -827,6 +842,33 @@ class CommandLineTest(Case):
         self.assertEqual(self.fx.scan().code, 1)
         self.assertTrue((self.fx.state_dir / "scan-cooldown").exists())
 
+    def cooldown(self):
+        return int((self.fx.state_dir / "scan-cooldown").read_text())
+
+    def test_identification_honours_retry_after_on_a_429(self):
+        self.simple()
+        self.world.rule("user", status=429, headers={"Retry-After": "1800"},
+                        stderr="gh: Too Many Requests (HTTP 429)")
+        self.assertEqual(self.fx.scan().code, 1)
+        self.assertEqual(self.cooldown(), NOW + 1800)
+
+    def test_identification_refused_for_rate_by_a_403_waits_as_told(self):
+        self.simple()
+        for headers, until in (({"Retry-After": "1800"}, NOW + 1800),
+                               ({"X-RateLimit-Remaining": "0",
+                                 "X-RateLimit-Reset": str(NOW + 2400)}, NOW + 2400)):
+            self.fx.cool_off()
+            self.world.rule("user", status=403, headers=headers, times=1,
+                            stderr="gh: You have exceeded a secondary rate limit (HTTP 403)")
+            self.assertEqual(self.fx.scan().code, 1, headers)
+            self.assertEqual(self.cooldown(), until, headers)
+
+    def test_identification_refused_by_another_403_starts_no_cooldown(self):
+        self.simple()
+        self.world.rule("user", status=403, stderr="gh: Resource not accessible (HTTP 403)")
+        self.assertEqual(self.fx.scan().code, 1)
+        self.assertFalse((self.fx.state_dir / "scan-cooldown").exists())
+
     def test_another_account_than_the_states_is_refused(self):
         self.simple()
         self.fx.scan()
@@ -837,7 +879,7 @@ class CommandLineTest(Case):
         self.assertEqual(result.code, 3)
         self.assertIn("state/scan.json", result.err)
         self.assertEqual((self.fx.state_dir / "scan.json").read_bytes(), before)
-        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"], ["api", "user"]])
+        self.assertEqual([c[:2] for c in self.fx.calls()], [["auth", "token"], ["api", "-i"]])
 
     def test_the_same_account_in_another_case_is_the_same(self):
         self.simple()
@@ -1229,9 +1271,9 @@ class NewTest(Case):
     def test_the_first_scan_announces_nothing(self):
         self.simple()
         self.file("me/app", 3)
-        result = self.fx.scan(notify="detail")
+        result = self.fx.scan(notify="counts")
         self.assertEqual((result.new, result.found), ([], []))
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
         self.assertTrue(self.fx.entry("me/app")["baselined"])
 
     def test_a_new_item_stays_new_until_a_person_has_seen_it(self):
@@ -1343,9 +1385,9 @@ class ActivityTest(Case):
         self.fx.later()
         self.world.row("me/app")["issues"].append(item)
         item.update(createdAt=iso(self.fx.now), updatedAt=iso(self.fx.now))
-        back = self.fx.scan(notify="detail")
+        back = self.fx.scan(notify="counts")
         self.assertEqual((back.new, back.items["me/app#1"]["changes"]), ([], ["reopened"]))
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
         self.assertEqual(self.fx.entry("me/app")["done"], [])
 
     def test_reopened_before_it_was_seen_closed(self):
@@ -1539,21 +1581,20 @@ class ShortListingTest(Case):
 
     def test_a_notification_that_is_sent_says_so(self):
         said = "The repository list has been incomplete for over 24h"
-        for number, mode in ((30, "counts"), (31, "detail")):
-            self.world.data["scopes"] = "repo"
-            self.fx.scan(notify=mode)
-            self.fx.delivered(notify=mode)
-            self.world.data["scopes"] = "public_repo"
-            self.fx.later()
-            self.file("me/app", number)
-            self.fx.scan(notify=mode)
-            self.assertNotIn(said, self.fx.pending(notify=mode))
-            self.fx.later(2 * DAY)
-            self.fx.scan(notify=mode)
-            self.assertIn(said, self.fx.pending(notify=mode).splitlines()[-1])
-            self.fx.delivered(notify=mode)
-            # Nothing new: health says it, the scan sends no message of its own.
-            self.assertEqual(self.fx.pending(notify=mode), "")
+        self.world.data["scopes"] = "repo"
+        self.fx.scan(notify="counts")
+        self.fx.delivered(notify="counts")
+        self.world.data["scopes"] = "public_repo"
+        self.fx.later()
+        self.file("me/app", 30)
+        self.fx.scan(notify="counts")
+        self.assertNotIn(said, self.fx.pending(notify="counts"))
+        self.fx.later(2 * DAY)
+        self.fx.scan(notify="counts")
+        self.assertIn(said, self.fx.pending(notify="counts").splitlines()[-1])
+        self.fx.delivered(notify="counts")
+        # Nothing new: health says it, the scan sends no message of its own.
+        self.assertEqual(self.fx.pending(notify="counts"), "")
 
 
 class ConfirmTest(Case):
@@ -1616,6 +1657,29 @@ class ConfirmTest(Case):
                 self.fx.scan()
                 asked.append(sum(self.looked_up(), []))
         self.assertEqual(asked, [["1", "2"], ["3", "4"]])
+
+    def test_lookups_never_sent_for_a_spent_budget_are_not_stamped(self):
+        self.world.rule(type="items", omit=[1, 2, 3, 4])
+        original = scan.Api.graphql
+
+        def then_out_of_time(api, query, variables):
+            reply = original(api, query, variables)
+            if "issueOrPullRequest" in query:
+                api.gh.deadline = time.monotonic() - 1
+            return reply
+
+        with mock.patch.object(scan, "CONFIRM_CAP", 4), mock.patch.object(scan, "CONFIRM_BATCH", 2):
+            with mock.patch.object(scan.Api, "graphql", then_out_of_time):
+                self.fx.scan()
+            self.assertEqual(self.looked_up(), [["1", "2"]])
+            items = self.fx.entry("me/a")["items"]
+            self.assertEqual({n for n in items if "looked" in items[n]}, {"1", "2"})
+            # So the two never asked go first next time, however short the budget.
+            with mock.patch.object(scan, "CONFIRM_CAP", 2):
+                self.fx.forget_calls()
+                self.fx.later()
+                self.fx.scan()
+        self.assertEqual(self.looked_up(), [["3", "4"]])
 
     def test_nothing_missing_asks_nothing(self):
         self.fx.scan()
@@ -1814,7 +1878,7 @@ class OwnLoginsTest(Case):
     def setUp(self):
         super().setUp()
         self.world.repo("me/app")
-        self.fx.scan(notify="detail")
+        self.fx.scan(notify="counts")
         self.fx.later()
         self.file("me/app", 1, author="Second-Me", created=self.fx.now - 10)
         self.file("me/app", 2, author="alice", created=self.fx.now - 500)
@@ -1825,11 +1889,11 @@ class OwnLoginsTest(Case):
         return [(i["number"], i["who"]) for i in items]
 
     def test_they_rank_and_report_as_us_and_do_not_alert(self):
-        config = {"notify": "detail", "own_logins": ["second-me"]}
+        config = {"notify": "counts", "own_logins": ["second-me"]}
         self.assertEqual(self.who(**config), [(2, "other"), (3, "bot"), (1, "us")])
         self.assertIn("by Second-Me (us)", self.fx.run(**config).text)
-        self.assertEqual([row["author"] for row in self.fx.state()["outbox"]], ["alice"])
-        self.assertNotIn("me/app#1", self.fx.pending(**config))
+        self.assertEqual([row["author"] for row in self.fx.state()["queued"]], ["alice"])
+        self.assertIn("1 new item from other people", self.fx.pending(**config))
 
     def test_a_change_of_the_list_applies_to_stored_items(self):
         self.assertEqual(self.who()[0], (1, "other"))
@@ -1843,15 +1907,16 @@ class OwnLoginsTest(Case):
         self.assertIn((1, "us"), self.who(own_logins=["second-me"]))
 
     def test_a_queued_notification_is_filtered_again_before_it_is_sent(self):
-        self.fx.scan(notify="detail")
-        config = {"notify": "detail", "own_logins": ["second-me"]}
-        self.assertIn("me/app#1", self.fx.pending(notify="detail"))
+        self.fx.scan(notify="counts")
+        config = {"notify": "counts", "own_logins": ["second-me"]}
+        self.assertIn("2 new items from other people", self.fx.pending(notify="counts"))
         # No scan since the list changed: delivery filters by itself.
-        message = self.fx.pending(**config)
-        self.assertNotIn("me/app#1", message)
-        self.assertIn("me/app#2", message)
+        self.assertIn("1 new item from other people", self.fx.pending(**config))
         self.fx.delivered(**config)
         self.assertEqual(self.fx.pending(**config), "")
+        # Held back, not dropped: removing the login sends it after all.
+        self.assertEqual(self.fx.queued(), ["me/app#1"])
+        self.assertIn("1 new item from other people", self.fx.pending(notify="counts"))
 
     def test_the_counts_message_leaves_them_out(self):
         self.fx.scan(notify="counts")
@@ -2405,7 +2470,7 @@ class PartialFailureTest(Case):
         self.base()
         full = list(self.world.data["user"])
         self.world.data["user"] = [self.world.key("me/app")]
-        result = self.fx.scan(notify="detail")
+        result = self.fx.scan(notify="counts")
         self.assertEqual(result.doc["verdict"], "complete")
         self.assertEqual(result.coverage["no_longer_listed"], [{"repo": "me/lib", "items": 2}])
         self.assertNotIn("me/lib#5", result.items)
@@ -2423,11 +2488,11 @@ class PartialFailureTest(Case):
     def excluded_and_back(self, **config):
         self.base()
         self.file("me/lib", 7)
-        self.fx.scan(notify="detail")
-        self.assertIn("me/lib#7", self.fx.pending(notify="detail"))
-        result = self.fx.scan(notify="detail", **config)
+        self.fx.scan(notify="counts")
+        self.assertIn("me/lib#7", self.fx.queued())
+        result = self.fx.scan(notify="counts", **config)
         self.assertNotIn("me/lib#5", result.items)
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
         self.fx.later(DAY)
         self.world.issue("me/lib", 8, created=self.fx.now - 100)
         self.fx.later(DAY)
@@ -2514,16 +2579,16 @@ class StateTest(Case):
 
     def test_a_ledger_with_a_damaged_number_or_queue_is_refused(self):
         self.simple()
-        self.fx.scan(notify="detail")
+        self.fx.scan(notify="counts")
         self.fx.later()
         self.file("me/app", 3)
-        self.fx.scan(notify="detail")
+        self.fx.scan(notify="counts")
         path = self.fx.state_dir / "scan.json"
         good = path.read_text()
-        self.assertEqual(len(json.loads(good)["outbox"]), 1)
+        self.assertEqual(len(json.loads(good)["queued"]), 1)
 
         def queued(state, value):
-            state["outbox"][0]["number"] = value
+            state["queued"][0]["number"] = value
 
         def numbered(state, value):
             items = next(iter(state["repos"].values()))["items"]
@@ -2540,12 +2605,19 @@ class StateTest(Case):
 
         def queued_field(field):
             def change(state, value):
-                state["outbox"][0][field] = value
+                state["queued"][0][field] = value
             return change
+
+        def source(state, value):
+            state["sources"]["user"] = value
+
+        def baseline(state, value):
+            state["baseline_at"] = value
 
         for change, value in ((queued, 0), (queued, True), (numbered, "0"), (numbered, "007"),
                               (done, 0), (done, "3"), (done, True),
-                              (queued_field("found"), "soon"), (queued_field("author"), None),
+                              (queued_field("kind"), "gist"), (queued_field("author"), None),
+                              (source, "not a date"), (source, None), (baseline, "soon"),
                               (repo_field("tried_at"), 5), (repo_field("read_at"), []),
                               (repo_field("unread_since"), 1), (repo_field("problem"), {}),
                               (repo_field("out_of_scope"), True), (repo_field("private"), "no"),
@@ -2558,6 +2630,22 @@ class StateTest(Case):
             result = self.fx.scan()
             self.assertEqual(result.code, 3, (change.__name__, value))
             self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []), value)
+
+    def test_a_damaged_source_time_is_refused_before_it_reaches_a_cutoff(self):
+        self.simple()
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        state = json.loads(path.read_text())
+        state["sources"]["user"] = "not a date"
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        # A repository new to the ledger would take its cutoff from that time.
+        self.world.repo("me/empty")
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual(result.code, 3)
+        self.assertIn("state/scan.json cannot be read", result.err)
+        self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
 
     def test_a_leftover_temporary_is_removed(self):
         self.simple()
@@ -2624,7 +2712,7 @@ class StateTest(Case):
 
 
 class NotifyTest(Case):
-    def news(self, notify):
+    def news(self, notify="counts"):
         self.simple()
         self.fx.scan(notify=notify)
         self.fx.later()
@@ -2636,10 +2724,24 @@ class NotifyTest(Case):
         self.fx.scan(notify=notify)
 
     def test_counts_names_no_repository(self):
-        self.news("counts")
+        self.news()
         message = self.fx.pending(notify="counts")
         self.assertEqual(message, "meute scan: 3 new items from other people (2 issues, 1 PR) "
                                   "in 2 repositories. See: meute scan")
+
+    def test_no_message_names_a_repository_author_title_number_or_link(self):
+        self.news()
+        self.world.data["scopes"] = "public_repo"
+        self.fx.later(2 * DAY)
+        self.fx.scan(notify="counts")
+        self.fx.later(2 * DAY)
+        self.fx.scan(notify="counts")
+        message = self.fx.pending(notify="counts")
+        self.assertIn("incomplete for over 24h", message)
+        for word in ("me/", "app", "lib", "alice", "bob", "carol", "secret", "#", "http",
+                     "github.com"):
+            self.assertNotIn(word, message)
+        self.assertEqual(re.findall(r"\d+", message), ["3", "2", "1", "2", "24"])
 
     def test_counts_singular(self):
         self.simple()
@@ -2651,100 +2753,132 @@ class NotifyTest(Case):
                          "meute scan: 1 new item from other people (1 issue) in 1 repository. "
                          "See: meute scan")
 
-    def test_detail_names_items_and_no_titles(self):
-        self.news("detail")
-        message = self.fx.pending(notify="detail")
-        self.assertEqual(len(message.splitlines()), 3)
-        self.assertIn("me/app#3 issue by alice https://github.com/me/app/issues/3", message)
-        self.assertIn("me/lib#8 pr by carol https://github.com/me/lib/pull/8", message)
-        self.assertNotIn("secret title", message)
+    def test_a_queued_item_keeps_only_what_a_count_needs(self):
+        self.news()
+        self.assertEqual({frozenset(row) for row in self.fx.state()["queued"]},
+                         {frozenset({"repo", "number", "kind", "author"})})
 
-    def test_a_repository_that_is_no_longer_listed_is_not_described(self):
-        self.news("detail")
-        self.assertIn("me/lib#7", self.fx.pending(notify="detail"))
+    def test_detail_is_refused_not_downgraded(self):
+        self.news()
+        for verb in ("pending", "delivered"):
+            code, out, err = self.fx.call(verb, "--state-dir", str(self.fx.state_dir),
+                                          "--config", json.dumps({**self.fx.config,
+                                                                  "notify": "detail"}))
+            self.assertEqual((code, out), (1, ""), verb)
+            self.assertIn("scan.notify must be counts", err)
+        result = self.fx.scan(notify="detail")
+        self.assertEqual((result.code, result.text), (1, ""))
+        self.assertEqual(len(self.fx.queued()), 3)
+
+    def test_a_repository_that_is_no_longer_listed_is_not_counted(self):
+        self.news()
         self.world.data["user"].remove(self.world.key("me/lib"))
         self.fx.later()
-        self.fx.scan(notify="detail")
+        self.fx.scan(notify="counts")
         self.assertEqual(self.fx.state()["repos"][str(self.world.row("me/lib")["id"])]
                          ["out_of_scope"], "unlisted")
-        message = self.fx.pending(notify="detail")
-        self.assertNotIn("me/lib", message)
-        self.assertIn("me/app#3", message)
+        self.assertIn("1 new item from other people (1 issue) in 1 repository",
+                      self.fx.pending(notify="counts"))
 
     def test_it_stays_queued_until_delivered_and_never_repeats(self):
-        self.news("detail")
-        message = self.fx.pending(notify="detail")
-        self.assertEqual(self.fx.pending(notify="detail"), message)
-        self.fx.view(notify="detail")
-        self.assertEqual(self.fx.scan(notify="detail").new, [])
-        self.assertEqual(self.fx.pending(notify="detail"), message,
+        self.news()
+        message = self.fx.pending(notify="counts")
+        self.assertEqual(self.fx.pending(notify="counts"), message)
+        self.fx.view(notify="counts")
+        self.assertEqual(self.fx.scan(notify="counts").new, [])
+        self.assertEqual(self.fx.pending(notify="counts"), message,
                          "viewing must not consume a notification")
-        self.fx.delivered(notify="detail")
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.fx.delivered(notify="counts")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
         self.fx.later()
-        self.fx.scan(notify="detail")
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.fx.scan(notify="counts")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
 
-    def test_fifty_to_a_message_oldest_first(self):
+    def test_every_queued_item_goes_in_one_message(self):
         self.world.repo("me/app")
-        self.fx.scan(notify="detail")
+        self.fx.scan(notify="counts")
         for number in range(1, 121):
             self.fx.later(60)
             self.file("me/app", number)
             if number in (1, 70, 120):
-                self.fx.scan(notify="detail")
-        seen = []
-        for size in (50, 50, 20):
-            lines = self.fx.pending(notify="detail").splitlines()
-            self.assertEqual(len(lines), size)
-            seen += [int(l.split()[0].split("#")[1]) for l in lines]
-            self.fx.delivered(notify="detail")
-        self.assertEqual(sorted(seen), list(range(1, 121)))
-        self.assertEqual(seen[0], 1)
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+                self.fx.scan(notify="counts")
+        self.assertIn("120 new items", self.fx.pending(notify="counts"))
+        self.fx.delivered(notify="counts")
+        self.assertEqual((self.fx.pending(notify="counts"), self.fx.queued()), ("", []))
 
-    def test_a_queue_is_sent_only_under_the_settings_it_was_verified_under(self):
-        self.news("detail")
-        for changed in ({"account": "someone-else"}, {"account": "me"}, {"notify": "counts"},
-                        {"alert": "another-transport"}):
-            config = {"notify": "detail", **changed}
-            self.assertEqual(self.fx.pending(**config), "", changed)
-            self.fx.delivered(**config)
-        self.assertEqual(len(self.fx.state()["outbox"]), 3)
-        self.assertTrue(self.fx.pending(notify="detail"))
-
-    def test_a_scan_that_identified_the_account_binds_the_new_settings(self):
-        self.news("detail")
-        self.world.rule("rest", path="user/repos", status=500)
-        self.assertEqual(self.fx.scan(notify="counts").code, 1)
-        self.assertIn("3 new items", self.fx.pending(notify="counts"))
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+    def test_nothing_is_counted_for_another_pinned_account(self):
+        self.news()
+        for account in ("someone-else", "SOMEONE-ELSE"):
+            self.assertEqual(self.fx.pending(notify="counts", account=account), "")
+            self.fx.delivered(notify="counts", account=account)
+        self.assertEqual(len(self.fx.queued()), 3)
+        self.assertIn("3 new items", self.fx.pending(notify="counts", account="ME"))
 
     def test_without_notify_nothing_is_queued_and_enabling_sends_no_backlog(self):
         self.news(None)
-        self.assertEqual(self.fx.state()["outbox"], [])
-        self.fx.scan(notify="detail")
-        self.assertEqual(self.fx.pending(notify="detail"), "")
+        self.assertEqual(self.fx.state()["queued"], [])
+        self.fx.scan(notify="counts")
+        self.assertEqual(self.fx.pending(notify="counts"), "")
 
     def test_disabling_drops_what_was_queued(self):
-        self.news("detail")
+        self.news()
+        self.assertEqual(self.fx.pending(), "")
         self.fx.scan()
-        self.assertEqual(self.fx.state()["outbox"], [])
+        self.assertEqual(self.fx.state()["queued"], [])
 
-    def test_a_repository_excluded_since_is_not_named_even_if_no_scan_ran(self):
+    def test_a_repository_excluded_since_is_not_counted_even_if_no_scan_ran(self):
         # A scan that fails never reaches the listing, yet delivery follows it.
-        self.news("detail")
-        message = self.fx.pending(notify="detail", exclude=["me/lib"])
-        self.assertIn("me/app#3", message)
-        self.assertNotIn("me/lib", message)
-        self.fx.delivered(notify="detail", exclude=["me/lib"])
-        self.assertEqual(self.fx.pending(notify="detail", exclude=["me/lib"]), "")
+        self.news()
+        self.assertIn("1 new item from other people (1 issue) in 1 repository",
+                      self.fx.pending(notify="counts", exclude=["me/lib"]))
+        self.fx.delivered(notify="counts", exclude=["me/lib"])
+        self.assertEqual(self.fx.pending(notify="counts", exclude=["me/lib"]), "")
+        self.assertEqual(sorted(self.fx.queued()), ["me/lib#7", "me/lib#8"])
 
-    def test_a_renamed_repository_is_named_as_it_is_now(self):
-        self.news("detail")
-        self.world.row("me/app")["full_name"] = "me/renamed"
-        self.fx.scan(notify="detail")
-        self.assertIn("me/renamed#3", self.fx.pending(notify="detail"))
+
+class OldLedgerTest(Case):
+    """Ledgers written while notifications could name items one by one."""
+
+    def ledger(self, mode, bound=True):
+        self.simple()
+        self.fx.scan(notify="counts")
+        self.fx.later()
+        self.file("me/app", 3)
+        self.file("me/lib", 7, author="bob")
+        self.fx.scan(notify="counts")
+        path = self.fx.state_dir / "scan.json"
+        state = json.loads(path.read_text())
+        rows = state.pop("queued")
+        state["outbox"] = [{**row, "found": iso(self.fx.now)} for row in rows]
+        if bound:
+            state["bound"] = {"account": "me", "pin": "", "notify": mode, "alert": "x" * 64}
+        path.write_text(json.dumps(state))
+        return path
+
+    def test_it_loads_and_its_queue_is_never_sent(self):
+        for mode, bound in (("detail", True), ("counts", True), (None, False)):
+            with self.subTest(mode=mode, bound=bound):
+                self.setUp()
+                path = self.ledger(mode, bound)
+                self.assertEqual(self.fx.pending(notify="counts"), "")
+                self.fx.delivered(notify="counts")
+                self.assertIn("outbox", json.loads(path.read_text()))
+                result = self.fx.scan(notify="counts")
+                self.assertEqual(result.code, 0, result.err)
+                self.assertEqual(self.fx.pending(notify="counts"), "")
+                state = self.fx.state()
+                self.assertEqual(state["queued"], [])
+                self.assertFalse({"outbox", "bound"} & set(state))
+                # Only the queue is gone: the items and their marks are kept.
+                self.assertEqual(sorted(result.new), ["me/app#3", "me/lib#7"])
+
+    def test_it_still_queues_what_is_new_after_it(self):
+        self.ledger("detail")
+        self.fx.later()
+        self.file("me/app", 9)
+        self.fx.scan(notify="counts")
+        self.assertEqual(self.fx.queued(), ["me/app#9"])
+        self.assertIn("1 new item from other people", self.fx.pending(notify="counts"))
 
 
 class OutputTest(Case):
@@ -2863,7 +2997,8 @@ class ManifestTest(unittest.TestCase):
                {"account": secret}, {"include": "me/*"}, {"include": []}, {"include": ["me"]},
                {"include": ["a/b/c"]}, {"exclude": ["me/[ab]"]}, {"exclude": [3]},
                {"exclude": None}, {"calendar": ""}, {"calendar": "a\nb"}, {"calendar": 5},
-               {"notify": "all"}, {"notify": True}, {"notify": None},
+               {"notify": "all"}, {"notify": True}, {"notify": None}, {"notify": "detail"},
+               {"notify": "Detail"},
                {"own_logins": "me"}, {"own_logins": None}, {"own_logins": [3]},
                {"own_logins": [""]}, {"own_logins": ["two words"]}, {"own_logins": ["x[bot]"]},
                {"own_logins": ["me", secret]}, {"own_logins": secret},
@@ -2877,6 +3012,13 @@ class ManifestTest(unittest.TestCase):
             done = self.run_manifest("scan", path)
             self.assertEqual((done.returncode, done.stdout), (2, ""), section)
             self.assertNotIn(secret, done.stderr + validate.stderr)
+
+    def test_notify_detail_is_refused_by_name(self):
+        path = self.write(scan={"notify": "detail"}, policy={"alert_cmd": "cat"})
+        done = self.run_manifest("scan", path)
+        self.assertEqual((done.returncode, done.stdout), (2, ""))
+        self.assertIn("scan.notify: detail is no longer offered", done.stderr)
+        self.assertIn("counts only", done.stderr)
 
     def test_notify_without_an_alert_command_warns(self):
         done = self.run_manifest("validate", self.write(scan={"notify": "counts"}))
@@ -3089,7 +3231,7 @@ class CommandTest(unittest.TestCase):
             stuck.communicate(timeout=60)
         self.assertEqual(stuck.returncode, 0)
 
-    def alerting(self, notify="detail", extra=""):
+    def alerting(self, notify="counts", extra=""):
         sent = self.fx.dir / "sent"
         flag = self.fx.dir / "broken"
         command = (f"{extra}cat > {self.fx.dir}/msg; test ! -e {flag} || exit 7; "
@@ -3100,6 +3242,9 @@ class CommandTest(unittest.TestCase):
         self.world.issue("me/app", 3, created=self.fx.now - 60)
         return sent, flag
 
+    def command_line(self):
+        return yaml.safe_load((self.root / "repos.yaml").read_text())["policy"]["alert_cmd"]
+
     def test_a_failed_alert_keeps_the_item_and_a_good_one_sends_it_once(self):
         sent, flag = self.alerting()
         flag.write_text("")
@@ -3107,13 +3252,17 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("scan: policy.alert_cmd failed (exit 7)", done.stderr)
         self.assertFalse(sent.exists())
-        self.assertEqual(len(self.fx.state()["outbox"]), 1)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
         flag.unlink()
-        self.assertEqual(self.meute("--notify").returncode, 0)
-        self.assertIn("me/app#3 issue by alice", sent.read_text())
-        self.assertEqual(self.fx.state()["outbox"], [])
+        done = self.meute("--notify")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # bin/meute declares MANIFEST readonly; nothing in the scan assigns it.
+        self.assertNotIn("readonly", done.stderr)
+        self.assertEqual(sent.read_text(), "meute scan: 1 new item from other people (1 issue) "
+                                           "in 1 repository. See: meute scan\n")
+        self.assertEqual(self.fx.state()["queued"], [])
         self.meute("--notify")
-        self.assertEqual(sent.read_text().count("me/app#3"), 1)
+        self.assertEqual(sent.read_text().count("new item"), 1)
 
     def test_a_missing_alert_command_keeps_the_item(self):
         self.manifest({"notify": "counts"})
@@ -3122,7 +3271,7 @@ class CommandTest(unittest.TestCase):
         self.world.issue("me/app", 3, created=self.fx.now - 60)
         done = self.meute("--notify")
         self.assertIn("scan: policy.alert_cmd is not set", done.stderr)
-        self.assertEqual(len(self.fx.state()["outbox"]), 1)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
 
     def test_a_failed_scan_still_delivers_what_is_queued(self):
         sent, flag = self.alerting()
@@ -3130,55 +3279,102 @@ class CommandTest(unittest.TestCase):
         self.world.rule("user", stderr="gh: boom")
         done = self.meute("--notify")
         self.assertEqual(done.returncode, 1)
-        self.assertIn("me/app#3", sent.read_text())
+        self.assertIn("1 new item", sent.read_text())
 
-    def test_a_repinned_scan_that_fails_sends_nothing_old(self):
+    def test_notify_detail_is_refused_before_any_call(self):
         sent, flag = self.alerting()
         self.assertEqual(self.meute("--json").returncode, 0)
-        command = yaml.safe_load((self.root / "repos.yaml").read_text())["policy"]["alert_cmd"]
-        # The new account's token lookup fails, before the state is compared.
-        self.manifest({"notify": "detail", "account": "second"}, alert=command)
+        self.manifest({"notify": "detail"}, alert=self.command_line())
+        self.fx.forget_calls()
+        done = self.meute("--notify")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("detail is no longer offered", done.stderr)
+        self.assertEqual((self.fx.calls(), sent.exists()), ([], False))
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+
+    def test_a_pin_that_is_not_the_ledgers_account_sends_nothing_old(self):
+        sent, flag = self.alerting()
+        self.assertEqual(self.meute("--json").returncode, 0)
+        command = self.command_line()
+        # Another account pinned, whose token lookup fails: its scan cannot run,
+        # and what is queued is the ledger account's, not its.
+        self.manifest({"notify": "counts", "account": "second"}, alert=command)
         self.assertEqual(self.meute("--notify").returncode, 1)
         self.assertFalse(sent.exists())
-        self.assertEqual(len(self.fx.state()["outbox"]), 1)
-        self.world.rule("user", stderr="gh: boom")
-        for section, alert in (({"notify": "counts"}, command),
-                               ({"notify": "detail"}, f"{command}; true")):
-            self.manifest(section, alert=alert)
-            self.assertEqual(self.meute("--notify").returncode, 1)
-            self.assertFalse(sent.exists(), (section, alert))
-        # The settings it was queued under, in an outage: sent.
-        self.manifest({"notify": "detail"}, alert=command)
-        self.assertEqual(self.meute("--notify").returncode, 1)
-        self.assertIn("me/app#3", sent.read_text())
-
-    def test_settings_changed_while_waiting_for_the_lock_are_read_together(self):
-        detail_to = self.fx.dir / "detail-destination"
-        counts_to = self.fx.dir / "counts-destination"
-        self.manifest({"notify": "detail"}, alert=f"cat >> {detail_to}")
+        # The ledger's own account pinned, but its token now belongs to another
+        # login: refused like a state that is someone else's, and nothing sent.
+        self.world.data["tokens"]["me"] = PINNED
+        self.world.data[f"login of {PINNED}"] = "someone-else"
+        self.manifest({"notify": "counts", "account": "me"}, alert=command)
+        before = (self.root / "state" / "scan.json").read_bytes()
+        done = self.meute("--notify")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("authenticates as someone-else", done.stderr)
+        self.assertFalse(sent.exists())
+        self.assertEqual((self.root / "state" / "scan.json").read_bytes(), before)
+        self.world.data[f"login of {PINNED}"] = "me"
         self.assertEqual(self.meute("--notify").returncode, 0)
-        self.fx.later()
-        self.world.issue("me/app", 3, created=self.fx.now - 60)
-        with open(self.root / "state" / "scan.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            waiting = subprocess.Popen(self.command("--notify"), stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.PIPE, text=True,
-                                       env=self.environ(MEUTE_SCAN_LOCK_WAIT="30"))
-            self.assertIn("waiting for another scan", waiting.stderr.readline())
-            self.manifest({"notify": "counts"}, alert=f"cat >> {counts_to}")
-        _, err = waiting.communicate(timeout=60)
-        self.assertEqual(waiting.returncode, 0, err)
-        self.assertFalse(detail_to.exists())
-        sent = counts_to.read_text()
-        self.assertIn("1 new item from other people", sent)
-        self.assertNotIn("me/app", sent)
+        self.assertIn("1 new item", sent.read_text())
 
-    def test_the_manifest_copy_is_removed(self):
+    def test_settings_changed_while_waiting_for_the_lock_are_read_after_it(self):
+        first_to = self.fx.dir / "first-destination"
+        later_to = self.fx.dir / "later-destination"
+        self.manifest({"notify": "counts"}, alert=f"cat >> {first_to}")
+        self.assertEqual(self.meute("--notify").returncode, 0)
+        for section, expect in (({"notify": "counts"}, True), ({}, False)):
+            self.fx.later()
+            self.world.issue("me/app", int(self.fx.now % 1000) + 10, created=self.fx.now - 60)
+            later_to.unlink(missing_ok=True)
+            with open(self.root / "state" / "scan.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                waiting = subprocess.Popen(self.command("--notify"), stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.PIPE, text=True,
+                                           env=self.environ(MEUTE_SCAN_LOCK_WAIT="30"))
+                self.assertIn("waiting for another scan", waiting.stderr.readline())
+                self.manifest(section, alert=f"cat >> {later_to}")
+            _, err = waiting.communicate(timeout=60)
+            self.assertEqual(waiting.returncode, 0, err)
+            self.assertNotIn("readonly", err)
+            self.assertFalse(first_to.exists(), section)
+            if expect:
+                sent = later_to.read_text()
+                self.assertIn("1 new item from other people", sent)
+                self.assertNotIn("me/app", sent)
+            else:
+                # Notifications turned off while it waited: nothing sent, queue dropped.
+                self.assertFalse(later_to.exists())
+                self.assertEqual(self.fx.state()["queued"], [])
+
+    def test_nothing_is_left_in_tmpdir(self):
         self.manifest({"notify": "counts"}, alert="cat > /dev/null")
         tmp = self.fx.dir / "tmp"
         tmp.mkdir()
         self.assertEqual(self.meute("--notify", TMPDIR=str(tmp)).returncode, 0)
         self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_core_files_are_off_before_the_first_child(self):
+        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if hard == 0:
+            self.skipTest("core files are off for this whole test run already")
+        probe, seen = self.fx.dir / "probe", self.fx.dir / "core-limit"
+        probe.mkdir()
+        # `date` is the first command bin/meute runs.
+        real = subprocess.run(["sh", "-c", "command -v date"], capture_output=True,
+                              text=True).stdout.strip()
+        (probe / "date").write_text(f"#!/bin/sh\nulimit -S -c >> {seen}\nexec {real} \"$@\"\n")
+        (probe / "date").chmod(0o755)
+
+        def soft_unlimited():
+            resource.setrlimit(resource.RLIMIT_CORE, (hard, hard))
+
+        env = self.environ()
+        env["PATH"] = f"{probe}{os.pathsep}{env['PATH']}"
+        for args, off in ((["scan", "--json"], True), (["help"], False)):
+            seen.unlink(missing_ok=True)
+            subprocess.run([str(self.root / "bin" / "meute"), *args], capture_output=True,
+                           env=env, timeout=60, preexec_fn=soft_unlimited)
+            # Only the scan turns them off; every other command is left alone.
+            self.assertEqual(seen.read_text().split()[0] == "0", off, args)
 
     def test_the_alert_command_gets_no_github_token(self):
         names = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")

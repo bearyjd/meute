@@ -369,7 +369,7 @@ scan:
   exclude: ["acme/legacy-*", "*/*-mirror"]   # default none; wins over include
   own_logins: [your-second-login]   # your other accounts; default none
   calendar: hourly             # OnCalendar for the timer; the default
-  notify: counts               # counts | detail; leave out to send nothing
+  notify: counts               # counts only; leave out to send nothing
 policy:
   alert_cmd: "curl -fsS --data-binary @- https://ntfy.sh/<topic>"
 ```
@@ -391,7 +391,14 @@ reads. Either way the scan's `gh` calls get the pinned environment described
 there (no proxy or `gh` setting of yours), and the state
 belongs to one account: a scan authenticating as another login is refused and the
 state is left as it is (move `state/scan.json` aside to start a new baseline; a
-renamed account needs that too).
+renamed account needs that too). So is a pinned scan whose token turns out to
+belong to another login, and neither sends anything queued.
+
+The token, and any you export, is in the scan's memory and environment while it
+runs. `meute scan` sets the soft core file limit to 0 on its first line, before it
+starts any other process, and `meute-scan.service` sets `LimitCORE=0`, so no core
+file from it or its children holds the token. That cannot cover the shell that
+started `meute`, nor a system crash handler that ignores the limit.
 
 `own_logins` lists your other GitHub accounts, compared without regard to case.
 Their items count as yours: ordered and reported as `us`, not notified, and held
@@ -511,28 +518,26 @@ With `notify:` set, each new item opened by someone else (not a bot, not you or
 one of your `own_logins`) is queued when it is first found, whether or not you
 have looked at it.
 `meute scan --notify` sends the queue to `policy.alert_cmd` on stdin, the same
-command `health` uses, with a 60 s limit:
+command `health` uses, with a 60 s limit, as one line of counts:
 
-- `counts` names no repository:
-  `meute scan: 3 new items from other people (2 issues, 1 PR) in 2 repositories. See: meute scan`
-- `detail` sends one line per item, `owner/repo#12 issue by login <url>`, oldest
-  first, 50 per message with the rest on later runs. Titles are never sent. This
-  puts your private repository names on your transport.
+`meute scan: 3 new items from other people (2 issues, 1 PR) in 2 repositories. See: meute scan`
+
+`counts` is the only form: no message names a repository, an author, a title, a
+number or a link. A manifest that asks for `notify: detail` is refused with an
+error rather than quietly downgraded, and a state file from before this rule loads
+with whatever it had queued dropped unsent.
 
 If the repository list has been incomplete for over 24 h (as `health` counts it,
 below), a message that is being sent says so in a last line. `--notify` sends no
 message for that alone; `meute health --alert` does.
 
-The queue is bound to the account the last scan verified and to `scan.account`,
-`scan.notify` and `policy.alert_cmd` as they were then. A scan reads all three
-from one copy of the manifest, taken once it holds the scan lock, so a manifest
-edited while it waited cannot pair one version's `notify` with another's
-command. After any of them changes,
-nothing is sent until a scan has verified the account under the new settings. With
-them unchanged, a scan that cannot reach GitHub still sends what is queued (without
-`account:`, it cannot tell then whether `gh`'s active account has changed). The
-command runs without `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
-`GITHUB_ENTERPRISE_TOKEN`; anything else in the scan's environment it inherits.
+A scan reads the `scan:` section again once it holds the scan lock, and the
+message goes to `policy.alert_cmd` as the manifest says when it is sent. A scan
+that cannot reach GitHub still sends what is queued, but nothing is sent while
+`scan.account` names another login than the state's, or after the pinned token
+authenticated as someone else. The command runs without `GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`; anything else
+in the scan's environment it inherits.
 
 Items leave the queue only when the command exits 0, so **make it exit non-zero
 when it fails to send**: `curl -fsS`, not `curl -s`, which exits 0 on an HTTP

@@ -168,8 +168,9 @@ print('\n'.join(sorted(seen)))
 }
 
 # Whether systemd takes <calendar> for OnCalendar: what install-timers refuses
-# a scan.calendar by, and what health and doctor report it by.
-calendar_valid() { systemd-analyze calendar "$1" >/dev/null 2>&1; }
+# a calendar by, and what health and doctor report it by. A value that begins
+# with "-" is refused unasked: systemd-analyze would read it as an option.
+calendar_valid() { [[ "$1" != -* ]] && systemd-analyze calendar -- "$1" >/dev/null 2>&1; }
 
 cmd_install_timers() {
   command -v systemctl >/dev/null || die "systemd is not available on this machine"
@@ -177,23 +178,27 @@ cmd_install_timers() {
   mkdir -p "$unit_dir"
   local path_line; path_line="$(unit_path_line)"
   fleet_load_policy || die "install-timers: could not read policy from ${MANIFEST}"
-  # The scan: section and its calendar are checked before any unit is touched.
+  # Every calendar, and the scan: section, is checked before any unit is touched.
+  local slot cal
+  for slot in daily weekly; do
+    cal="$POLICY_DAILY_CALENDAR"
+    [[ "$slot" == weekly ]] && cal="$POLICY_WEEKLY_CALENDAR"
+    calendar_valid "$cal" \
+      || die "install-timers: policy.${slot}_calendar ${cal@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar -- ${cal@Q}); no unit was changed"
+  done
   local scan scan_calendar=""
   scan="$(scan_config)" || die "install-timers: fix the manifest's scan: section; no unit was changed"
   if [[ "$(jq -r '.configured' <<< "$scan")" == true ]]; then
     scan_calendar="$(jq -r '.calendar' <<< "$scan")"
     calendar_valid "$scan_calendar" \
-      || die "install-timers: scan.calendar ${scan_calendar@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar ${scan_calendar@Q})"
+      || die "install-timers: scan.calendar ${scan_calendar@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar -- ${scan_calendar@Q})"
   fi
-  local slot
   for slot in daily weekly; do
     # Cadence comes from the manifest. "daily" is the slot's name, not a
     # promise about frequency: a fleet of thirty repos at one item a day
     # sees each repo monthly, so the operator sets how often the slot fires.
-    local cal="$POLICY_DAILY_CALENDAR"
+    cal="$POLICY_DAILY_CALENDAR"
     [[ "$slot" == weekly ]] && cal="$POLICY_WEEKLY_CALENDAR"
-    systemd-analyze calendar "$cal" >/dev/null 2>&1 \
-      || die "install-timers: policy.${slot}_calendar ${cal@Q} is not a valid OnCalendar spec (try: systemd-analyze calendar ${cal@Q})"
     cat > "${unit_dir}/meute-${slot}.service" <<UNIT
 [Unit]
 Description=meute fleet runner (${slot} slot)
@@ -279,6 +284,8 @@ Environment=PATH=${path_line}
 ExecStart=${MEUTE_ROOT}/bin/meute scan --notify
 Nice=10
 TimeoutStartSec=1500
+# It holds a GitHub token: no core file from its first process on.
+LimitCORE=0
 UNIT
   cat > "${unit_dir}/meute-scan.timer" <<UNIT
 [Unit]

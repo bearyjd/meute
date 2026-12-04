@@ -381,9 +381,8 @@ tasks:
 #   own_logins: [your-second-login]   # your other accounts: counted as you,
 #                                 # never alerted. Does not change who scans.
 #   calendar: hourly              # OnCalendar of meute-scan.timer
-#   notify: counts                # new items from other people, through
-#                                 # policy.alert_cmd: counts names no repository,
-#                                 # detail names them. Leave out for none.
+#   notify: counts                # new items from other people, counted, through
+#                                 # policy.alert_cmd; never a name. Leave out for none.
 
 repos: []
 
