@@ -13,8 +13,6 @@ Usage: gh_triage.py collect <outdir> [--account LOGIN] [--budget SECONDS]
 With --account, every GitHub call runs as that login on github.com: its token is
 read with `gh auth token`, held by this process and its gh children only, and the
 login it authenticates as must match. gh's active account is left as it is.
-Without it, the github.com token gh would use at the start is held the same way
-(see Gh.hold), in an otherwise unchanged environment.
 
 Writes into <outdir>:
     summary.md   the Coverage lines, exact totals and one line per repository
@@ -154,29 +152,6 @@ class Gh:
         self.env = {**kept(PINNED_KEEPS), **QUIET, "GH_TOKEN": token, "GH_HOST": "github.com",
                     **dict.fromkeys(("HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                                      "XDG_STATE_HOME", "XDG_CACHE_HOME"), home)}
-
-    def hold(self) -> None:
-        """Unpinned: hold the github.com token gh would use right now (an
-        exported GH_TOKEN or GITHUB_TOKEN, else the active login's), so a
-        `gh auth switch` while this process runs changes nothing it reads.
-        Unlike pin(), the shell's environment, gh config, proxy and all, stays
-        as it is: only GH_TOKEN is set. Left alone when GH_HOST names another
-        host, or gh gives no usable github.com token: the run then goes on as
-        it always did, as whatever gh resolves for each call."""
-        host = os.environ.get("GH_HOST", "")
-        if host and host.casefold() != "github.com":
-            return
-        try:
-            token = self.run("auth", "token", "--hostname", "github.com").strip()
-        except GhError:
-            return
-        if not TOKEN_RE.fullmatch(token):
-            return
-        # As in pin(): no core file from this process or a gh it starts.
-        _, hard = resource.getrlimit(resource.RLIMIT_CORE)
-        resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
-        self.token = token
-        self.env = {**self.env, "GH_TOKEN": token}
 
     def hide(self, text: str) -> str:
         """Whatever gh printed, without the pinned token."""
@@ -477,8 +452,6 @@ def collect(outdir: str, budget: float, account: str | None = None) -> str:
     gh, cov = Gh(budget), Coverage()
     if account is not None:
         gh.pin(account)
-    else:
-        gh.hold()
     now = datetime.now(timezone.utc)
     login, owners, repos, org_status = enumerate_repos(gh, cov, account)
     raw = {(repo, kind): list_items(gh, cov, repo, kind)
