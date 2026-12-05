@@ -784,19 +784,33 @@ Safety model: it binds `127.0.0.1` by default (loopback only). Every request
 needs the exact Host (below), but a client chooses its own Host header, so that
 is not authentication. The per-process token is: every GET except `/` and
 `/static/` (the inbox, finding bodies, the plan, run status and the page's
-beacons) needs the token in an `X-Meute-Token` header or the `meute_t_<port>`
-cookie that opening the startup link sets, which the page's own requests send.
-Every POST needs the token header (the cookie alone is refused) plus the
-Origin check. So another local user, or anyone who can reach a public bind,
-reads and changes nothing without the token. Start refuses while the fleet is
+beacons) needs the token in an `X-Meute-Token` header, and every POST needs it
+too plus the Origin check. So another local user, or anyone who can reach a
+public bind, reads and changes nothing without the token.
+
+How the page gets the token: only `/?t=<token>`, the startup link, returns the
+page with the token in it. The page keeps it in the tab's `sessionStorage`,
+removes `?t=` from the address bar, and sends the header on every request it
+makes. A reload therefore keeps working; any other `/` gets the page without the
+token, which says to open the startup link. A new tab, or a tab left open across
+a server restart, needs the link again (it is printed in the terminal; the
+token changes each start). No cookie is set or accepted: browsers send a
+cookie to every port on the same hostname, so any other service on
+`127.0.0.1` (or the bound address) would have received the token, while
+`sessionStorage` belongs to this scheme, host and port only. What it does not
+protect against: a script running inside the page could read the token from
+storage, as it could already read it from the page itself. That is why report
+text, which is untrusted, is only ever rendered as text and the
+Content-Security-Policy allows no inline script. A cookie left by an older
+`meute web` is ignored; it held that process's token, which no longer works. Start refuses while the fleet is
 paused or a run is already going, and the runner's own quota floor still
 applies. To bind off loopback, pass both `--host <addr>` and `--insecure-public`
 (IPv4 only; IPv6 hosts are rejected). `<addr>` must be the specific address the
 browser will use, such as a LAN or tailnet IP: wildcard binds (`0.0.0.0`, `0`,
 `*`) are rejected, because the Host check would refuse every request. The
 `--insecure-public` flag acknowledges that the server speaks plain HTTP with
-no login: the token in the startup link and the cookie cross the network
-unencrypted, and anyone who sees them can read and triage findings **and start
+no login: the token in the startup link and in every request header crosses
+the network unencrypted, and anyone who sees them can read and triage findings **and start
 fleet runs that spend your Claude/Codex quota**. A tailnet address (encrypted
 by the tailnet) is the sensible way to use it from a phone.
 
@@ -818,7 +832,8 @@ trust domain and authorize each request at the gateway. Its GET routes are
 The status is the serving process's controller observation. It includes
 staged queue counts and the configured finding reference. The finding opens
 as plain text from a regular report of up to 4 MiB. This listener has no
-token by design (it refuses the inbox's token and cookie): the gateway is
+token by design (it refuses the inbox's token header and its old
+`meute_t_<port>` cookie): the gateway is
 its authentication, so anything that can reach the loopback port past the
 gateway can read that one finding and the status. Continue to use
 `meute web` for interactive triage and run controls.

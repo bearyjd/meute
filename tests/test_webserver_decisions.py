@@ -257,8 +257,12 @@ class PageDecisionLogicTests(unittest.TestCase):
         js = web_file("app.js")
         load = js[js.index("async function refresh()"):js.index("// ---- wiring")]
         self.assertNotIn("submitDecision", load)
-        self.assertNotIn("sessionStorage", js)
+        # Nothing about a decision is stored for a reload to resend: the only
+        # browser storage is the access token, in sessionStorage (#90 D).
         self.assertNotIn("localStorage", js)
+        self.assertEqual(js.count("sessionStorage"), 2)  # a comment and sessionStore()
+        self.assertEqual(js.count("setItem("), 1)
+        self.assertIn("store.setItem(TOKEN_KEY, meta)", js)
 
 
 if __name__ == "__main__":

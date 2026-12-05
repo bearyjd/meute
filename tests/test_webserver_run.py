@@ -210,10 +210,13 @@ class RunPageTests(WebTestCase):
         self.assertNotIn("checked = true", js.split("function setAllChecked")[0])
 
     def test_run_js_sends_token_header(self):
-        self.assertIn("X-Meute-Token", web_file("run.js"))
+        # Through app.js's api(), which adds X-Meute-Token (test_webserver.PageTests).
+        js = web_file("run.js")
+        self.assertIn("await api(url, opts)", js)
+        self.assertNotIn("fetch(", js)
 
     def test_index_loads_run_js(self):
-        resp, raw = self.request("GET", "/", headers={"Cookie": f"meute_t_{self.port}={self.token}"})
+        resp, raw = self.request("GET", f"/?t={self.token}")
         self.assertIn('<script src="/static/run.js" defer>', raw.decode())
         resp, raw = self.request("GET", "/static/run.js")
         self.assertEqual(resp.status, 200)
