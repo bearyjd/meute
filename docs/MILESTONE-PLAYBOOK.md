@@ -69,5 +69,3 @@ Investigate every finding. Fix confirmed defects and add a regression test where
 ## Resume a run
 
 Start from the current PR and GitHub state. Reuse test and review evidence tied to the same candidate. If a push or merge returned an uncertain result, check the remote state before retrying. Continue with independent in-scope slices when a dependency permits it. If progress stops, report the last verified SHA, the remaining acceptance criteria, and the specific decision, access, or failing check needed to resume.
-
-For the first Meute run, use **3.1b** as the target once its acceptance criteria are available. [PR #75](https://github.com/bearyjd/meute/pull/75) establishes 3.1a as the merged CLI foundation and names web receipt wiring as 3.1b. A run through **3.4** needs the scope and acceptance criteria for each run-control slice.
