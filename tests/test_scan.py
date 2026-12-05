@@ -10,6 +10,7 @@ import os
 import pty
 import resource
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -32,6 +33,11 @@ import scan  # noqa: E402
 NOW = 1_800_000_000
 HOUR = 3600
 DAY = 86400
+
+
+def q(path):
+    """A path as one shell word: TMPDIR may hold a space."""
+    return shlex.quote(str(path))
 
 
 def iso(epoch):
@@ -2697,6 +2703,32 @@ class StateTest(Case):
         self.assertIn("state/scan.json cannot be read", result.err)
         self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
 
+    def test_a_sequence_counter_below_an_item_revision_is_refused(self):
+        self.simple()
+        self.fx.scan()
+        self.fx.later()
+        self.file("me/app", 3)
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        state = json.loads(path.read_text())
+        revs = [item["rev"] for repo in state["repos"].values()
+                for item in repo["items"].values()]
+        self.assertGreater(max(revs), 0)
+        # The next bump would hand out a revision an item already has, and a
+        # print acknowledged at that revision would clear the wrong one.
+        state["seq"] = max(revs) - 1
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        self.fx.forget_calls()
+        result = self.fx.scan()
+        self.assertEqual(result.code, 3)
+        self.assertIn("state/scan.json cannot be read", result.err)
+        self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []))
+        # The counter at the highest revision is fine.
+        state["seq"] = max(revs)
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.fx.scan().code, 0)
+
     def test_a_leftover_temporary_is_removed(self):
         self.simple()
         (self.fx.state_dir / ".scan.json.dead").write_text("x")
@@ -3273,8 +3305,8 @@ class CommandTest(unittest.TestCase):
         printing, release = self.fx.dir / "printing", self.fx.dir / "release"
         # Only the first print waits: the second scan prints through it too.
         (self.fx.bin / "cat").write_text(
-            f"#!/bin/sh\nif mkdir {printing} 2>/dev/null; then\n"
-            f"  while [ ! -e {release} ]; do sleep 0.1; done\nfi\nexec /bin/cat \"$@\"\n")
+            f"#!/bin/sh\nif mkdir {q(printing)} 2>/dev/null; then\n"
+            f"  while [ ! -e {q(release)} ]; do sleep 0.1; done\nfi\nexec /bin/cat \"$@\"\n")
         (self.fx.bin / "cat").chmod(0o755)
         stuck = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, env=self.environ())
@@ -3295,8 +3327,9 @@ class CommandTest(unittest.TestCase):
     def alerting(self, notify="counts", extra=""):
         sent = self.fx.dir / "sent"
         flag = self.fx.dir / "broken"
-        command = (f"{extra}cat > {self.fx.dir}/msg; test ! -e {flag} || exit 7; "
-                   f"cat {self.fx.dir}/msg >> {sent}")
+        message = q(self.fx.dir / "msg")
+        command = (f"{extra}cat > {message}; test ! -e {q(flag)} || exit 7; "
+                   f"cat {message} >> {q(sent)}")
         self.manifest({"notify": notify}, alert=command)
         self.assertEqual(self.meute("--notify").returncode, 0)
         self.fx.later()
@@ -3380,7 +3413,7 @@ class CommandTest(unittest.TestCase):
     def test_settings_changed_while_waiting_for_the_lock_are_read_after_it(self):
         first_to = self.fx.dir / "first-destination"
         later_to = self.fx.dir / "later-destination"
-        self.manifest({"notify": "counts"}, alert=f"cat >> {first_to}")
+        self.manifest({"notify": "counts"}, alert=f"cat >> {q(first_to)}")
         self.assertEqual(self.meute("--notify").returncode, 0)
         for section, expect in (({"notify": "counts"}, True), ({}, False)):
             self.fx.later()
@@ -3392,7 +3425,7 @@ class CommandTest(unittest.TestCase):
                                            stderr=subprocess.PIPE, text=True,
                                            env=self.environ(MEUTE_SCAN_LOCK_WAIT="30"))
                 self.assertIn("waiting for another scan", waiting.stderr.readline())
-                self.manifest(section, alert=f"cat >> {later_to}")
+                self.manifest(section, alert=f"cat >> {q(later_to)}")
             _, err = waiting.communicate(timeout=60)
             self.assertEqual(waiting.returncode, 0, err)
             self.assertNotIn("readonly", err)
@@ -3416,15 +3449,15 @@ class CommandTest(unittest.TestCase):
         edited = self.fx.dir / "edited.yaml"
         edited.write_text(yaml.safe_dump(data))
         (front / "gh").write_text(
-            f"#!/bin/sh\n[ ! -e {edited} ] || mv -f {edited} {self.root / 'repos.yaml'}\n"
-            f"exec {self.fx.bin / 'gh'} \"$@\"\n")
+            f"#!/bin/sh\n[ ! -e {q(edited)} ] || mv -f {q(edited)} {q(self.root / 'repos.yaml')}\n"
+            f"exec {q(self.fx.bin / 'gh')} \"$@\"\n")
         (front / "gh").chmod(0o755)
         return f"{front}{os.pathsep}{self.fx.env()['PATH']}"
 
     def test_a_manifest_edited_during_the_scan_is_read_whole_at_delivery(self):
         old_to = self.fx.dir / "old-destination"
         new_to = self.fx.dir / "new-destination"
-        self.manifest({"notify": "counts"}, alert=f"cat >> {old_to}")
+        self.manifest({"notify": "counts"}, alert=f"cat >> {q(old_to)}")
         self.assertEqual(self.meute("--notify").returncode, 0)
         self.fx.later()
         self.world.issue("me/app", 3, created=self.fx.now - 60)
@@ -3432,15 +3465,15 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(len(self.fx.state()["queued"]), 1)
         # Notifications turned off and the destination changed mid-scan: neither
         # manifest asked for counts to go to the new destination.
-        path = self.edit_during_scan({}, f"cat >> {new_to}")
+        path = self.edit_during_scan({}, f"cat >> {q(new_to)}")
         done = self.meute("--notify", PATH=path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("readonly", done.stderr)
         self.assertFalse(old_to.exists())
         self.assertFalse(new_to.exists())
         # Still on, with a new destination: it goes there, as the manifest now says.
-        self.manifest({"notify": "counts"}, alert=f"cat >> {old_to}")
-        path = self.edit_during_scan({"notify": "counts"}, f"cat >> {new_to}")
+        self.manifest({"notify": "counts"}, alert=f"cat >> {q(old_to)}")
+        path = self.edit_during_scan({"notify": "counts"}, f"cat >> {q(new_to)}")
         self.fx.later()
         done = self.meute("--notify", PATH=path)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -3463,7 +3496,7 @@ class CommandTest(unittest.TestCase):
         # `date` is the first command bin/meute runs.
         real = subprocess.run(["sh", "-c", "command -v date"], capture_output=True,
                               text=True).stdout.strip()
-        (probe / "date").write_text(f"#!/bin/sh\nulimit -S -c >> {seen}\nexec {real} \"$@\"\n")
+        (probe / "date").write_text(f"#!/bin/sh\nulimit -S -c >> {q(seen)}\nexec {q(real)} \"$@\"\n")
         (probe / "date").chmod(0o755)
 
         def soft_unlimited():
@@ -3481,7 +3514,7 @@ class CommandTest(unittest.TestCase):
     def test_the_alert_command_gets_no_github_token(self):
         names = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
         seen = self.fx.dir / "env"
-        sent, _ = self.alerting(extra=f"env > {seen}; ")
+        sent, _ = self.alerting(extra=f"env > {q(seen)}; ")
         done = self.meute("--notify", MEUTE_KEPT="yes",
                           **{name: f"fixture-{name.lower()}" for name in names})
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -3503,7 +3536,7 @@ class CommandTest(unittest.TestCase):
 
     def test_the_alert_command_does_not_inherit_the_lock(self):
         fds = self.fx.dir / "fds"
-        sent, _ = self.alerting(extra=f"ls -l /proc/self/fd > {fds}; ")
+        sent, _ = self.alerting(extra=f"ls -l /proc/self/fd > {q(fds)}; ")
         self.assertEqual(self.meute("--notify").returncode, 0)
         self.assertTrue(sent.exists())
         self.assertNotIn("scan.lock", fds.read_text())
@@ -3512,7 +3545,7 @@ class CommandTest(unittest.TestCase):
         probe = self.fx.dir / "probe"
         lock = self.root / "state" / "scan.lock"
         sent, _ = self.alerting(
-            extra=f"flock -n {lock} true && echo free > {probe} || echo held > {probe}; ")
+            extra=f"flock -n {q(lock)} true && echo free > {q(probe)} || echo held > {q(probe)}; ")
         self.assertEqual(self.meute("--notify").returncode, 0)
         self.assertEqual(probe.read_text().strip(), "held")
 
