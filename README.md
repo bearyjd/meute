@@ -792,9 +792,13 @@ How the page gets the token: only `/?t=<token>`, the startup link, returns the
 page with the token in it. The page keeps it in the tab's `sessionStorage`,
 removes `?t=` from the address bar, and sends the header on every request it
 makes. A reload therefore keeps working; any other `/` gets the page without the
-token, which says to open the startup link. A new tab, or a tab left open across
-a server restart, needs the link again (it is printed in the terminal; the
-token changes each start). No cookie is set or accepted: browsers send a
+token, which says to open the startup link. `sessionStorage` belongs to the tab:
+a tab you open yourself and point at the address needs the link again (it is
+printed in the terminal), while a duplicated tab, or one the page opens, starts
+with a copy and works. A tab left open across a server restart needs the link
+again: the token changes each start. If the page script does not run (scripts
+disabled, `app.js` failed to load), `?t=` stays in the address bar; the page then
+says so, and the address should not be bookmarked or shared. No cookie is set or accepted: browsers send a
 cookie to every port on the same hostname, so any other service on
 `127.0.0.1` (or the bound address) would have received the token, while
 `sessionStorage` belongs to this scheme, host and port only. What it does not

@@ -28,7 +28,9 @@ WAIT = 90
 DRIVER_COMMON = r"""
 "use strict";
 (() => {
-const log = (m) => fetch("/api/test-log?msg=" + encodeURIComponent(m));
+// api() is app.js's fetch, which adds X-Meute-Token: every route but / and
+// /static/ refuses a request without it (#90 D: there is no cookie).
+const log = (m) => api("/api/test-log?msg=" + encodeURIComponent(m));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const q = (id) => document.getElementById(id);
 async function until(fn, what) {
@@ -74,7 +76,7 @@ LOST_REPLY = r"""
 
 STALE = r"""
   await open("One");
-  const r = await fetch("/api/test-bump");  // someone else decides the finding meanwhile
+  const r = await api("/api/test-bump");  // someone else decides the finding meanwhile
   if (!r.ok) throw new Error("bump failed");
   q("resolve-message").value = "fixed in the browser";
   q("act-resolve").click();
@@ -91,6 +93,33 @@ STALE = r"""
   await until(() => q("decision-text").textContent.startsWith("receipt "), "the receipt");
   await log("receipt:" + q("decision-text").textContent);
 """
+
+# #90 D: the token reaches the page once, from the startup link. After a reload
+# (GET / without ?t=, so the served page holds no token) the page must still
+# read the inbox and a finding with the copy app.js kept in sessionStorage.
+RELOAD = r"""
+  const meta = () => document.querySelector('meta[name="meute-token"]').content.length;
+  await open("One");
+  if (!sessionStorage.getItem("meute-test-reloaded")) {
+    await log("first:search=" + location.search + " meta=" + (meta() > 0) + " token=" + (TOKEN.length > 0));
+    sessionStorage.setItem("meute-test-reloaded", "1");
+    location.reload();
+    await new Promise(() => {});  // this page is going away
+  }
+  await log("reloaded:search=" + location.search + " meta=" + meta() + " token=" + (TOKEN.length > 0)
+    + " notice=" + q("notice").textContent);
+"""
+
+
+class DriverScripts(unittest.TestCase):
+    """Runs without a browser: the page sends its token only through api()."""
+
+    def test_driver_requests_carry_the_token(self):
+        for name, js in (("common", DRIVER_COMMON), ("lost reply", LOST_REPLY), ("stale", STALE),
+                         ("reload", RELOAD)):
+            self.assertNotIn("fetch(", js, name)
+        self.assertIn('api("/api/test-log', DRIVER_COMMON)
+        self.assertIn('api("/api/test-bump")', STALE)
 
 
 class BrowserDecisions(DecisionWebTestCase):
@@ -171,6 +200,12 @@ class BrowserDecisions(DecisionWebTestCase):
         self.assertEqual(len(self.fx.rows_for(f"{REPORT_A}#1")), 1)
         self.assertEqual(len(self.fx.receipt_files()), 1)
         self.assertGreaterEqual(self.inbox.dump_calls, 2)  # load, then refresh after the receipt
+
+    def test_reload_keeps_working_without_the_startup_link(self):
+        log = self.drive(RELOAD)
+        self.assertIn("first:search= meta=true token=true", log)  # ?t= already gone
+        self.assertIn("reloaded:search= meta=0 token=true notice=", log)
+        self.assertGreaterEqual(self.inbox.dump_calls, 2)  # the inbox, read before and after
 
     def test_stale_revision_requires_review_then_a_new_key(self):
         log = self.drive(STALE)

@@ -228,6 +228,20 @@ class PageTests(WebTestCase):
             self.assertNotIn("document.cookie", js)
             self.assertNotIn("localStorage", js)
 
+    def test_page_says_what_to_do_when_app_js_does_not_run(self):
+        # Without app.js, ?t= stays in the address bar: the static page says so
+        # (no inline script or style, so the CSP still applies), and app.js
+        # replaces that text as soon as it runs.
+        resp, raw = self.request("GET", f"/?t={self.token}")
+        page = raw.decode()
+        boot = page[page.index('<div id="notice"'):page.index("</div>", page.index('<div id="notice"'))]
+        self.assertIn("did not run", boot)
+        self.assertIn("access token", boot)
+        self.assertIn("<noscript>", page)
+        js = self.web("app.js")
+        replace = js.index('history.replaceState(null, "", "/")')
+        self.assertIn('$("notice").textContent = "";', js[replace:js.index("window.onerror")])
+
     def test_page_drops_the_startup_link_from_the_address(self):
         self.assertIn('history.replaceState(null, "", "/")', self.web("app.js"))
 

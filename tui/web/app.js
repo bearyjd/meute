@@ -30,11 +30,13 @@ function sessionStore() {
   try { return window.sessionStorage; } catch (e) { return null; }
 }
 const TOKEN = pageToken(document.querySelector('meta[name="meute-token"]').content, sessionStore());
-// Take the startup link's ?t= out of the address bar and this history entry.
-if (location.search) history.replaceState(null, "", "/");
 const NO_TOKEN = "open the link printed in the terminal where meute web started";
 const api = (url, opts) => fetch(url, withToken(opts, TOKEN));
 const $ = (id) => document.getElementById(id);
+// Take the startup link's ?t= out of the address bar and this history entry,
+// then clear index.html's "the page script did not run" text.
+if (location.search) history.replaceState(null, "", "/");
+$("notice").textContent = "";
 // Beacons: tell the server the page rendered, or why it did not (tests/test_browser_smoke.py).
 const beacon = (url) => { api(url, { keepalive: true }).catch(() => {}); };
 window.onerror = (msg, src, line) => {
