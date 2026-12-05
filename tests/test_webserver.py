@@ -328,6 +328,64 @@ class TokenTests(WebTestCase):
         self.assertEqual(self.inbox.calls, [])
 
 
+class ReadAuthTests(WebTestCase):
+    """GET routes that return report data, run state or record beacons need
+    the token header or the meute_t_<port> cookie: a forged Host alone, from
+    another local user or a reachable peer, must not read the inbox."""
+
+    from webtest_helpers import FakeRun as run_factory  # noqa: E731
+
+    PROTECTED = ("/api/inbox", "/api/finding?id=r1&n=1", "/api/plan", "/api/run/status",
+                 "/api/client-ready?page=inbox", "/api/client-error?msg=x")
+
+    def cookie(self, port=None, value=None):
+        return {"Cookie": f"meute_t_{port or self.port}={value or self.token}"}
+
+    def test_reads_without_credentials_are_403_and_nothing_runs(self):
+        for path in self.PROTECTED + ("/nope",):
+            resp, raw = self.request("GET", path, token=False)
+            self.assertEqual(resp.status, 403, path)
+            self.assertNotIn(b"body of", raw, path)
+        self.assertEqual(self.inbox.dump_calls, 0)
+        self.assertEqual(self.run.calls, [])
+        self.assertEqual(self.server.client_events, [])
+
+    def test_reads_with_wrong_credentials_are_403(self):
+        bad = ({"X-Meute-Token": "nope"}, {"X-Meute-Token": ""}, {"X-Meute-Token": "\u00e9"},
+               self.cookie(value="nope"), self.cookie(port=1), {"Cookie": 'a="b'})
+        for hdrs in bad:
+            for path in self.PROTECTED:
+                resp, _ = self.request("GET", path, headers=hdrs, token=False)
+                self.assertEqual(resp.status, 403, (hdrs, path))
+        # The bootstrap ?t= is for GET / only; it does not open the API.
+        resp, _ = self.request("GET", f"/api/inbox?t={self.token}", token=False)
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(self.inbox.dump_calls, 0)
+
+    def test_reads_with_the_browser_cookie_succeed(self):
+        for path in self.PROTECTED:
+            resp, _ = self.request("GET", path, headers=self.cookie(), token=False)
+            self.assertEqual(resp.status, 200, path)
+        resp, raw = self.request("GET", "/api/finding?id=r1&n=2", headers=self.cookie(), token=False)
+        self.assertEqual(raw.decode(), "body of r1#2")
+
+    def test_reads_with_the_token_header_succeed(self):
+        for path in self.PROTECTED:
+            resp, _ = self.request("GET", path, headers={"X-Meute-Token": self.token}, token=False)
+            self.assertEqual(resp.status, 200, path)
+
+    def test_page_and_static_assets_stay_open(self):
+        resp, raw = self.request("GET", "/", token=False)
+        self.assertEqual(resp.status, 403)  # its own no-cookie page, not the API refusal
+        self.assertIn("open the link printed in the terminal", raw.decode())
+        resp, _ = self.request("GET", f"/?t={self.token}", token=False)
+        self.assertEqual(resp.status, 303)
+        for name in webserver.STATIC_TYPES:
+            resp, _ = self.request("GET", "/static/" + name, token=False)
+            self.assertIn(resp.status, (200, 404), name)
+            self.assertNotEqual(resp.status, 403, name)
+
+
 class RequestLogTests(WebTestCase):
     def test_request_logs_omit_bootstrap_token(self):
         target = f"/?t={self.token}"

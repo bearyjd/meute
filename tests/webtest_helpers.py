@@ -100,7 +100,9 @@ class WebTestCase(unittest.TestCase):
     def request(self, method, path, body=None, headers=None, host="default", token=True):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         hdrs = dict(headers or {})
-        if token and method == "POST":
+        # An authenticated client by default: every route but GET / and
+        # /static/ needs the token header (or, in a browser, the cookie).
+        if token and method in ("GET", "POST"):
             hdrs.setdefault("X-Meute-Token", self.token)
         conn.putrequest(method, path, skip_host=True)
         conn.putheader("Host", f"127.0.0.1:{self.port}" if host == "default" else host)

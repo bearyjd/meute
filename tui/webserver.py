@@ -8,9 +8,13 @@ decisions.run_decide, the durable transaction `meute resolve|dismiss
 drift from the CLI. Every request needs an exact Host match and is refused
 when the browser marks it cross-site or same-site (Sec-Fetch-Site): another
 site's <img> or no-cors fetch sends the right Host, and POST /api/plan/start
-runs a full scan. POSTs also need a per-process token and (when sent) an exact Origin
-match. The token is printed as a startup link (/?t=...); opening it sets an
-HttpOnly cookie, and only GET / with that cookie embeds the token. Report
+runs a full scan. The Host header is client-chosen, so it is not
+authentication: every GET except / and /static/ also needs the per-process
+token (X-Meute-Token) or its cookie, and POSTs need the token header (a
+cookie is not enough) and, when sent, an exact Origin match. The token is
+printed as a startup link (/?t=...); opening it sets an HttpOnly cookie,
+which the page's own same-origin fetches send, and only GET / with that
+cookie embeds the token. Report
 text is untrusted: this module only ever serves it as text/plain or inside
 JSON.
 
@@ -419,11 +423,21 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Meute-Token", "")
         return hmac.compare_digest(token.encode(), self.server.token.encode())
 
+    def _read_ok(self, path: str) -> bool:
+        """GET / (it checks its own bootstrap link or cookie) and /static/
+        (no data) are open; every other GET, known route or not, needs the
+        token header or the cookie, so a forged Host alone reads nothing."""
+        if path == "/" or path.startswith("/static/"):
+            return True
+        return has_cookie(self) or token_ok(self, self.headers.get("X-Meute-Token", ""))
+
     def _dispatch(self, method: str) -> None:
         try:
             if not self._guard(method):
                 return self.send_error_json(403, "forbidden")
             url = urlsplit(self.path)
+            if method == "GET" and not self._read_ok(url.path):
+                return self.send_error_json(403, "forbidden")
             fn = route(method, url.path)
             if fn is None:
                 return self.send_error_json(404, "not found")

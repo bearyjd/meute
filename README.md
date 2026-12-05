@@ -780,17 +780,25 @@ key, revision and text, so the decision applies at most once. On
 **Reviewed** before a new decision (with a new key). Reloading the page only
 reads the current state; it never resubmits. Promote is unchanged.
 
-Safety model: it binds `127.0.0.1` by default (loopback only). Every POST needs
-a per-process token plus Host/Origin checks. Start refuses while the fleet is
+Safety model: it binds `127.0.0.1` by default (loopback only). Every request
+needs the exact Host (below), but a client chooses its own Host header, so that
+is not authentication. The per-process token is: every GET except `/` and
+`/static/` (the inbox, finding bodies, the plan, run status and the page's
+beacons) needs the token in an `X-Meute-Token` header or the `meute_t_<port>`
+cookie that opening the startup link sets, which the page's own requests send.
+Every POST needs the token header (the cookie alone is refused) plus the
+Origin check. So another local user, or anyone who can reach a public bind,
+reads and changes nothing without the token. Start refuses while the fleet is
 paused or a run is already going, and the runner's own quota floor still
 applies. To bind off loopback, pass both `--host <addr>` and `--insecure-public`
 (IPv4 only; IPv6 hosts are rejected). `<addr>` must be the specific address the
 browser will use, such as a LAN or tailnet IP: wildcard binds (`0.0.0.0`, `0`,
 `*`) are rejected, because the Host check would refuse every request. The
-`--insecure-public` flag acknowledges that anyone who can
-reach the listener can triage findings **and start fleet runs that spend your
-Claude/Codex quota**. A tailnet address is the sensible way to use it from a
-phone.
+`--insecure-public` flag acknowledges that the server speaks plain HTTP with
+no login: the token in the startup link and the cookie cross the network
+unencrypted, and anyone who sees them can read and triage findings **and start
+fleet runs that spend your Claude/Codex quota**. A tailnet address (encrypted
+by the tailnet) is the sensible way to use it from a phone.
 
 Host rule: the server accepts only the exact bound `host:port` as the Host
 header. With the default bind, browse to `127.0.0.1:<port>`; with
@@ -809,7 +817,10 @@ trust domain and authorize each request at the gateway. Its GET routes are
 (`/fleet/finding/repo/report/1` in this example).
 The status is the serving process's controller observation. It includes
 staged queue counts and the configured finding reference. The finding opens
-as plain text from a regular report of up to 4 MiB. Continue to use
+as plain text from a regular report of up to 4 MiB. This listener has no
+token by design (it refuses the inbox's token and cookie): the gateway is
+its authentication, so anything that can reach the loopback port past the
+gateway can read that one finding and the status. Continue to use
 `meute web` for interactive triage and run controls.
 
 Known limitation: if a scheduled timer finishes the same staged item between

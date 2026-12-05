@@ -3800,7 +3800,7 @@ PY3
   done
 }
 
-# The web inbox has a token and Host/Origin guards but no login, and it can
+# The web inbox needs its token on every data route but has no login or TLS, and it can
 # start fleet runs. Pin the CLI boundary so an accidental --host does not
 # expose it on a shared network.
 test_web_bind_guard() {
