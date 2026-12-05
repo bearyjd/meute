@@ -51,30 +51,21 @@ scan_cleanup() {
 
 scan_py() { python3 "${MEUTE_ROOT}/lib/scan.py" "$@" --state-dir "$STATE_DIR"; }
 
-# scan_settle <deliver>: after a scan has run, under the lock. The manifest may
-# have changed during the GitHub phase, so it is read again, from one copy taken
-# now: with notify: off in it (or no scan: section) the queue is dropped, as a
-# scan that started with it off would have dropped it, so turning it back on
-# before the next scan sends no old counts. With <deliver> 1 (--notify) and
-# notify on, the queued notification is sent. It is counts only (lib/scan.py),
-# so it goes to whatever policy.alert_cmd says when it is sent: the scan:
-# settings that choose what is sent and the command it goes to come from that
-# same copy, so a pair no manifest held is never used. Items leave the queue
-# only after the command exits 0. The command is the owner's transport and has
-# no use for a GitHub token, so it gets none of gh's.
-scan_settle() {
-  local deliver="$1" text config copy="${SCAN_WORK}/manifest"
+# scan_deliver: send the queued notification, under the lock. It is counts only
+# (lib/scan.py), so it goes to whatever policy.alert_cmd says when it is sent.
+# The manifest may have changed during the GitHub phase: the scan: settings
+# that choose what is sent and the command it goes to are read together, from
+# one copy of it taken now, so a pair no manifest held is never used. Items
+# leave the queue only after the command exits 0. The command is the owner's
+# transport and has no use for a GitHub token, so it gets none of gh's.
+scan_deliver() {
+  local text config copy="${SCAN_WORK}/manifest"
   if ! cp -- "$MANIFEST" "$copy" 2>/dev/null \
      || ! config="$(python3 "$MANIFEST_PY" scan "$copy" 2>/dev/null)"; then
-    (( ! deliver )) \
-      || note "scan: the manifest cannot be read now; the notification stays queued for the next run"
+    note "scan: the manifest cannot be read now; the notification stays queued for the next run"
     return 0
   fi
-  if [[ "$(jq -r '.configured and .notify == "counts"' <<< "$config")" != true ]]; then
-    scan_py drop --config "$config" || note "scan: could not drop the queued notifications"
-    return 0
-  fi
-  (( deliver )) || return 0
+  [[ "$(jq -r '.configured' <<< "$config")" == true ]] || return 0
   text="$(scan_py pending --config "$config")" || { note "scan: could not read the queued notifications"; return 0; }
   [[ -n "$text" ]] || return 0
   if ( unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
@@ -123,7 +114,7 @@ cmd_scan() {
   # Also after a failed scan, so a GitHub outage cannot hold a message back.
   # Not after 3: that state belongs to someone else or cannot be read, or the
   # token is not the pinned account's.
-  (( rc == 3 )) || scan_settle "$notify"
+  (( ! notify || rc == 3 )) || scan_deliver
   scan_unlock
   if [[ -f "${SCAN_WORK}/text" ]]; then cat -- "${SCAN_WORK}/text" || printed=0; fi
   (( rc == 0 )) || exit 1

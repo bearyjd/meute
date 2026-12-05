@@ -16,7 +16,7 @@ limited or stopped short cannot lose an item or mark it new twice.
 Usage:
     scan.py run --state-dir DIR --config JSON --out DIR [--new] [--json] [--notify]
     scan.py clear --state-dir DIR --acks FILE
-    scan.py pending|delivered|drop --state-dir DIR --config JSON
+    scan.py pending|delivered --state-dir DIR --config JSON
     scan.py health --state-dir DIR
 
 `--config` is what `manifest.py scan` prints. `run` writes <out>/text (what
@@ -1774,23 +1774,6 @@ def delivered(args) -> int:
     return 0
 
 
-def drop(args) -> int:
-    """Empty the queue when this config asks for no notification: the manifest
-    as read once a scan has run, so notify turned off while GitHub was being
-    read drops the queue as a scan starting with it off does. Anything else
-    leaves the queue alone."""
-    config = config_of(args)
-    if config.get("configured") and config["notify"] == "counts":
-        return 0
-    state_dir = Path(args.state_dir)
-    state = load(state_dir)
-    if state is None or not state["queued"]:
-        return 0
-    state["queued"] = []
-    save(state_dir, state)
-    return 0
-
-
 def health(args) -> int:
     """Tab-separated: the last good scan (epoch or -), the repositories unread
     for over a day, and 1 where the repository list has been short that long."""
@@ -1815,7 +1798,6 @@ def main(argv=None) -> int:
                                  ("clear", clear, ("--acks",)),
                                  ("pending", pending, ("--config",)),
                                  ("delivered", delivered, ("--config",)),
-                                 ("drop", drop, ("--config",)),
                                  ("health", health, ())):
         one = sub.add_parser(verb, allow_abbrev=False)
         one.set_defaults(handler=handler)

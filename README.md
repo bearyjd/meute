@@ -557,11 +557,7 @@ A scan reads the `scan:` section again once it holds the scan lock. When it come
 to send, it reads the manifest once more, and both whether to send (the `scan:`
 section and its `notify:`) and where (`policy.alert_cmd`) come from that one
 reading: a manifest changed while GitHub was being read is followed whole, so with
-`notify:` removed meanwhile nothing is sent, whatever the new destination, and the
-queue is dropped. Every scan, `--notify` or not, reads the manifest that way once
-it has run, so `notify:` turned off during a scan and back on before the next one
-sends no old counts. A manifest that cannot be read at that point leaves the queue
-as it is. A scan
+`notify:` removed meanwhile nothing is sent, whatever the new destination. A scan
 that cannot reach GitHub still sends what is queued, but nothing is sent while
 `scan.account` names another login than the state's, or after the pinned token
 authenticated as someone else. The command runs without `GH_TOKEN`,
@@ -574,9 +570,8 @@ error and would drop the message. Delivery is **at least once**: a message alrea
 sent is sent again after a crash or a timeout once the command had sent it, and
 when the state cannot be written afterwards (a full or read-only `state/`), on
 every run until a write succeeds. Without `notify:`, nothing is queued, so
-enabling it later sends no backlog; removing it drops what was queued at the end
-of the next scan that gets past checking the login (or the one running), even one
-whose repository listing fails.
+enabling it later sends no backlog; removing it drops what was queued at the next
+scan that gets past checking the login, even one whose repository listing fails.
 
 ### Timer and health
 

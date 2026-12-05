@@ -3044,23 +3044,6 @@ class NotifyTest(Case):
         self.assertEqual(len(self.fx.queued()), 3)
         self.assertIn("3 new items", self.fx.pending(notify="counts", account="ME"))
 
-    def test_drop_empties_the_queue_only_for_a_config_without_notify(self):
-        self.simple()
-        self.fx.scan(notify="counts")
-        self.fx.later()
-        self.file("me/app", 3)
-        self.fx.scan(notify="counts")
-
-        def drop(**config):
-            code, _, _ = self.fx.call("drop", "--state-dir", str(self.fx.state_dir), "--config",
-                                      json.dumps({**self.fx.config, **config}))
-            self.assertEqual(code, 0)
-
-        drop(notify="counts")
-        self.assertEqual(self.fx.queued(), ["me/app#3"])
-        drop(notify=None)
-        self.assertEqual(self.fx.queued(), [])
-
     def test_without_notify_nothing_is_queued_and_enabling_sends_no_backlog(self):
         self.news(None)
         self.assertEqual(self.fx.state()["queued"], [])
@@ -3636,46 +3619,14 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn("readonly", done.stderr)
         self.assertFalse(old_to.exists())
         self.assertFalse(new_to.exists())
-        # And what was queued is dropped, as at a scan that starts with it off.
-        self.assertEqual(self.fx.state()["queued"], [])
         # Still on, with a new destination: it goes there, as the manifest now says.
         self.manifest({"notify": "counts"}, alert=f"cat >> {q(old_to)}")
         path = self.edit_during_scan({"notify": "counts"}, f"cat >> {q(new_to)}")
         self.fx.later()
-        self.world.issue("me/app", 4, created=self.fx.now - 60)
         done = self.meute("--notify", PATH=path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(old_to.exists())
         self.assertIn("1 new item from other people", new_to.read_text())
-
-    def test_notify_turned_off_during_a_scan_and_back_on_sends_no_old_counts(self):
-        sent = self.fx.dir / "sent"
-        for number, args in ((10, ["--notify"]), (11, ["--json"]), (12, [])):
-            with self.subTest(args=args):
-                sent.unlink(missing_ok=True)
-                self.manifest({"notify": "counts"}, alert=f"cat >> {q(sent)}")
-                self.assertEqual(self.meute("--notify").returncode, 0)
-                self.fx.later()
-                self.world.issue("me/app", number, created=self.fx.now - 60)
-                self.assertEqual(self.meute("--json").returncode, 0)
-                self.assertEqual(len(self.fx.state()["queued"]), 1)
-                # Turned off while GitHub is read; back on before the next scan.
-                path = self.edit_during_scan({}, f"cat >> {q(sent)}")
-                self.assertEqual(self.meute(*args, PATH=path).returncode, 0)
-                self.assertEqual(self.fx.state()["queued"], [])
-                self.manifest({"notify": "counts"}, alert=f"cat >> {q(sent)}")
-                self.fx.later()
-                self.assertEqual(self.meute("--notify").returncode, 0)
-                self.assertFalse(sent.exists())
-
-    def test_a_manifest_unreadable_at_delivery_keeps_the_queue(self):
-        sent, _ = self.alerting()
-        path = self.edit_during_scan({"notify": "counts"}, "true")
-        (self.fx.dir / "edited.yaml").write_text("version: [unclosed\n")
-        done = self.meute("--notify", PATH=path)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("stays queued", done.stderr)
-        self.assertEqual(len(self.fx.state()["queued"]), 1)
 
     def test_nothing_is_left_in_tmpdir(self):
         self.manifest({"notify": "counts"}, alert="cat > /dev/null")
