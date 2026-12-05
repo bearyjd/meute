@@ -368,7 +368,6 @@ class Reply:
         self.failed = failed
         self.split = split          # worth asking again in smaller pieces
         self.remaining = None
-        self.sent = False           # the call reached GitHub, whatever it answered
 
     def outside(self, size: int) -> list:
         """Errors that no alias of a `size`-alias call owns."""
@@ -410,12 +409,7 @@ class Api:
         self.reset = ""             # when GitHub says the GraphQL points return
         self.cooldown = 0.0         # epoch before which a later scan must not ask
         self.withheld: set = set()  # organisations a single sign-on header named
-
-    @property
-    def dispatched(self) -> int:
-        """gh processes started, whatever they answered. Counted by Gh.call
-        itself, as it refuses to start one once the deadline has passed."""
-        return self.gh.started
+        self.dispatched = 0         # calls that reached gh, whatever they answered
 
     def stop(self, why: str) -> None:
         self.stopped = self.stopped or why
@@ -448,6 +442,9 @@ class Api:
             self.stop(spent)
         if self.stopped:
             raise GhError(self.stopped)
+        # Gh.call refuses before starting gh once the deadline has passed.
+        if time.monotonic() < self.gh.deadline:
+            self.dispatched += 1
         try:
             return self.gh.call("api", *args)
         except GhError:
@@ -515,19 +512,15 @@ class Api:
         args = ["graphql", "-i", "--hostname", "github.com", "-f", f"query={query}"]
         for name, value in variables.items():
             args += ["-f", f"{name}={value}"]
-        before = self.dispatched
         try:
             code, out, err = self.call(*args)
         except GhError as exc:
-            reply = Reply(failed=str(exc), split=str(exc) == "timed out")
-            reply.sent = self.dispatched > before
-            return reply
+            return Reply(failed=str(exc), split=str(exc) == "timed out")
         status, headers, raw = parse_response(out)
         body = mapping(self.gh.scrub(decoded(raw if status else out)))
         listed = body.get("errors")
         errors = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
         reply = Reply(mapping(body.get("data")), errors)
-        reply.sent = True
         # gh exits 1 on any GraphQL error and still prints the data it got.
         diagnostics = err if code else ""
         said = [str(text) for text in
@@ -793,6 +786,7 @@ def counts_query(batch: list) -> tuple[str, dict]:
 def items_query(batch: list) -> tuple[str, dict]:
     selections, cursors = [], {}
     for index, unit in enumerate(batch):
+        unit.target.attempted = True
         after = ""
         if unit.cursor:
             cursors[f"c{index}"], after = unit.cursor, f",after:$c{index}"
@@ -831,9 +825,7 @@ def accept_counts(api: Api, reply: Reply, size: int, index: int, target: Target,
     if not why and not all(is_count(count) for count in counts):
         why = "the counts did not answer"
     if why:
-        # Had its turn only if the call went out: one refused at the deadline
-        # keeps its place at the front of the next scan's line.
-        target.attempted = target.attempted or reply.sent
+        target.attempted = True
         target.problem = api.stopped or why
         return False
     target.counted = True
@@ -956,8 +948,6 @@ def accept_page(api: Api, me: str, reply: Reply, size: int, index: int, unit: Un
                 retrying: bool) -> bool:
     """Take one page in. True when the unit has another page to ask for."""
     alias = f"r{index}"
-    # Asked for only once the call went out, not when it was built.
-    unit.target.attempted = unit.target.attempted or reply.sent
     repo, identity = repository_in(reply, alias, unit.target)
     connection = mapping(repo.get(unit.field))
     nodes = nodes_of(connection)
@@ -1024,8 +1014,7 @@ def ask(api: Api, batches: list, build, accept, shrink) -> None:
             else:
                 again[0].problem = (reply.failed or message_of(reply.errors)
                                     or "GitHub could not answer even a small query")
-                owner = getattr(again[0], "target", again[0])
-                owner.attempted = owner.attempted or reply.sent
+                getattr(again[0], "target", again[0]).attempted = True
         api.tally(reply, len(batch))
     for batch in waiting:
         for entry in batch:

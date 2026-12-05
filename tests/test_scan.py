@@ -534,21 +534,6 @@ def variables(argv):
     return out
 
 
-@contextlib.contextmanager
-def expiring_before(chosen):
-    """The deadline passes just before gh would start, for the calls `chosen`
-    picks: after the scan's own check, inside Gh.call's."""
-    original = gh_triage.Gh.call
-
-    def call(gh, *args):
-        if chosen(args):
-            gh.deadline = time.monotonic() - 1
-        return original(gh, *args)
-
-    with mock.patch.object(gh_triage.Gh, "call", call):
-        yield
-
-
 def asked(argv):
     """The repositories one GraphQL call names."""
     fields = variables(argv)
@@ -1022,52 +1007,6 @@ class PackingTest(Case):
         self.assertEqual([variables(q).get("c0") for q in queries],
                          [None, base64.b64encode(b"o:100").decode(),
                           base64.b64encode(b"o:200").decode()])
-
-    def test_a_page_never_sent_leaves_the_repository_untried(self):
-        # Never tried goes first next time: a page gh refused at the deadline
-        # must not send this repository to the back of the line.
-        self.fill("me/busy", issues=3)
-        self.fill("me/other", issues=3)
-        self.fx.scan()
-        before = {name: self.fx.entry(name)["tried_at"] for name in ("me/busy", "me/other")}
-        self.fx.later()
-        self.fx.forget_calls()
-        with expiring_before(lambda args: any("orderBy" in a for a in args)):
-            result = self.fx.scan()
-        self.assertEqual(result.doc["verdict"], "failed")
-        self.assertEqual(self.fx.queries("items"), [])
-        for name in ("me/busy", "me/other"):
-            self.assertEqual(self.fx.entry(name)["tried_at"], before[name], name)
-
-    def test_a_page_built_after_the_deadline_leaves_the_repository_untried(self):
-        self.fill("me/busy", issues=3)
-        self.fx.scan()
-        before = self.fx.entry("me/busy")["tried_at"]
-        self.fx.later()
-        self.fx.forget_calls()
-        original = scan.Api.graphql
-
-        def late(api, query, variables):
-            if "orderBy" in query:
-                api.gh.deadline = time.monotonic() - 1
-            return original(api, query, variables)
-
-        with mock.patch.object(scan.Api, "graphql", late):
-            self.fx.scan()
-        self.assertEqual(self.fx.queries("items"), [])
-        self.assertEqual(self.fx.entry("me/busy")["tried_at"], before)
-
-    def test_counts_never_sent_leave_the_repository_untried(self):
-        self.fill("me/busy", issues=3)
-        self.fx.scan()
-        before = self.fx.entry("me/busy")["tried_at"]
-        self.fx.later()
-        self.fx.forget_calls()
-        with expiring_before(lambda args: any("totalCount}" in a and "orderBy" not in a
-                                              for a in args)):
-            self.fx.scan()
-        self.assertEqual(self.fx.queries("counts"), [])
-        self.assertEqual(self.fx.entry("me/busy")["tried_at"], before)
 
     def test_counts_go_fifty_to_a_query(self):
         for index in range(120):
@@ -1750,16 +1689,6 @@ class ConfirmTest(Case):
                 self.fx.later()
                 self.fx.scan()
         self.assertEqual(self.looked_up(), [["3", "4"]])
-
-    def test_a_lookup_refused_by_gh_at_the_deadline_is_not_stamped(self):
-        # The deadline passes between the scan's own check and gh's: gh is
-        # never started, so nothing was asked.
-        self.world.rule(type="items", omit=[1, 2])
-        with expiring_before(lambda args: any("issueOrPullRequest" in a for a in args)):
-            self.fx.scan()
-        self.assertEqual(self.looked_up(), [])
-        items = self.fx.entry("me/a")["items"]
-        self.assertEqual({n for n in items if "looked" in items[n]}, set())
 
     def test_nothing_missing_asks_nothing(self):
         self.fx.scan()
