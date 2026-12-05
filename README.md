@@ -486,21 +486,10 @@ a lapse, and for as long as a shortfall or a failing listing lasts, a repository
 given (a newly joined organisation, say) can therefore announce everything filed in
 it since that cutoff. With a permanent shortfall the cutoff never moves: fix the
 token or authorise single sign-on. A repository that left the listing and returns
-keeps the cutoff it had.
-
-A token that sends no `X-OAuth-Scopes` (fine-grained or app) lists only what it
-was granted, and GitHub does not say what else there is. Such a scan moves the
-listing times on as usual, so a re-included repository still brings no backlog,
-but a repository first seen afterwards, under any token, counts from the last
-time your own listing counted before the first such scan (or from the first
-scan). So what was filed while it was hidden is announced, and nothing older.
-That lasts until a scan lists everything (which such a token never does): a
-repository granted after a year of such scans announces that year's items. One
-first seen while excluded and later included counts the same way. What GitHub
-hides **without saying so** under a token with scopes (an organisation that
-restricts the token and is missing from your organisations from the start)
-cannot be told from new access: when it first appears, what was filed before the
-previous scan stays silent.
+keeps the cutoff it had. What GitHub hides **without saying so** (an organisation
+that restricts the token and is missing from your organisations from the start, a
+repository not granted to a fine-grained token) cannot be told from new access:
+when it first appears, what was filed before the previous scan stays silent.
 
 ### What a failed read does
 
