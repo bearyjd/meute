@@ -47,12 +47,14 @@ import receipt_keys  # noqa: E402
 from report import ReportError  # noqa: E402
 
 sys.path.insert(0, HERE)
+import managed_web  # noqa: E402
 import runctl  # noqa: E402
 
 WEB_DIR = os.path.join(HERE, "web")
 STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
+    "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 PLACEHOLDER = (
@@ -167,7 +169,9 @@ def get_index(h: "Handler", query: dict) -> None:
             page = f.read()
     except FileNotFoundError:
         page = PLACEHOLDER
-    h.send_bytes(200, page.replace("__TOKEN__", token).encode(),
+    page = page.replace("__TOKEN__", token).replace(
+        "__MANAGED_ENABLED__", "yes" if h.server.managed_credentials else "no")
+    h.send_bytes(200, page.encode(),
                  "text/html; charset=utf-8", {"Referrer-Policy": "no-referrer"})
 
 
@@ -266,6 +270,60 @@ def post_run_stop(h: "Handler", query: dict) -> None:
 
 def get_run_status(h: "Handler", query: dict) -> None:
     call_run(h, "status")
+
+
+MANAGED_PATH = "/api/v1/managed/"
+MANAGED_ROUTES = {
+    ("GET", "session"): None,
+    ("GET", "runs"): "read",
+    ("GET", "run"): "read",
+    ("GET", "inbox"): "read",
+    ("GET", "finding"): "read",
+    ("POST", "start"): "start",
+    ("POST", "stop"): "stop",
+}
+
+
+def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
+    if not h.server.managed_credentials or (method, name) not in MANAGED_ROUTES:
+        return h.send_error_json(404, "not found")
+    identity = managed_web.authenticate(h.server.managed_credentials,
+                                        h.headers.get("Authorization", ""))
+    if identity is None:
+        return h.send_error_json(401, "managed operator credential required")
+    operator, scopes = identity
+    scope = MANAGED_ROUTES[method, name]
+    if scope and scope not in scopes:
+        return h.send_error_json(403, "operator permission required")
+    controller = h.server.managed_controller
+    try:
+        if name == "session":
+            return h.send_json(200, {"operator": operator, "scopes": sorted(scopes)})
+        if name == "inbox":
+            return get_inbox(h, query)
+        if name == "finding":
+            return get_finding(h, query)
+        if name == "runs":
+            return h.send_json(200, {"runs": controller.call("list")})
+        if name == "run":
+            values = query.get("id", [])
+            if len(values) != 1 or not managed_web.RUN_ID.fullmatch(values[0]):
+                raise BadRequest("a managed run id is required")
+            return h.send_json(200, controller.call("status", values[0]))
+        payload = h.read_json()
+        id_field = "selection_id" if name == "start" else "run_id"
+        if not isinstance(payload, dict) or set(payload) != {id_field, "request_key"}:
+            raise BadRequest(f"expected {id_field} and request_key")
+        target, key = payload[id_field], payload["request_key"]
+        if not isinstance(target, str) or not managed_web.RUN_ID.fullmatch(target):
+            raise BadRequest(f"invalid {id_field}")
+        if not isinstance(key, str) or not receipt_keys.KEY_RE.fullmatch(key):
+            raise BadRequest("invalid request key")
+        run = controller.call(name, target, "--operator", operator, "--key", key)
+        pending = run["phase"] in {"launching", "stopping"}
+        h.send_json(202 if pending else 200, run)
+    except managed_web.CommandError as exc:
+        h.send_json(exc.status, {"ok": False, "error": exc.code, "message": str(exc)})
 
 
 CLIENT_PAGES = ("inbox", "run")
@@ -385,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("body is not valid JSON") from None
 
     # -- guard --
-    def _guard(self, method: str) -> bool:
+    def _guard(self, method: str, *, managed: bool = False) -> bool:
         expect = f"{self.server.bound_host}:{self.server.server_port}"
         if self.headers.get("Host") != expect:
             return False
@@ -396,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin != f"http://{expect}":
             return False
+        if managed:
+            return True  # Managed requests use their own Authorization header.
         token = self.headers.get("X-Meute-Token", "")
         return hmac.compare_digest(token.encode(), self.server.token.encode())
 
@@ -410,9 +470,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         try:
-            if not self._guard(method):
-                return self.send_error_json(403, "forbidden")
             url = urlsplit(self.path)
+            managed = url.path.startswith(MANAGED_PATH)
+            if not self._guard(method, managed=managed):
+                return self.send_error_json(403, "forbidden")
+            if managed:
+                return managed_request(self, method, url.path[len(MANAGED_PATH):], parse_qs(url.query))
             if method == "GET" and not self._read_ok(url.path):
                 return self.send_error_json(403, "forbidden")
             fn = route(method, url.path)
@@ -532,7 +595,8 @@ def validate_fleet_finding(value: str) -> None:
         raise ValueError("expected a finding identity of the form repo/report#number")
 
 
-def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None):
+def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None,
+                managed_credentials=None, managed_controller=None):
     """Build (server, token). port=0 picks a free port: read server.server_port.
 
     run_mod defaults to a RunController for ROOT; constructing one runs nothing.
@@ -542,6 +606,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
         validate_fleet_finding(finding)
         if host != "127.0.0.1":
             raise ValueError("managed Fleet requires the 127.0.0.1 loopback bind")
+    if managed_credentials and (host != "127.0.0.1" or finding is not None):
+        raise ValueError("managed operator controls require their own 127.0.0.1 web server")
     server = Server((host, port), FleetHandler if finding is not None else Handler)
     server.daemon_threads = True
     server.slots = threading.BoundedSemaphore(MAX_THREADS)
@@ -553,6 +619,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.inbox_mod = inbox_mod
     server.meute_root = root if root is not None else ROOT
     server.operator = WEB_OPERATOR
+    server.managed_credentials = managed_credentials
+    server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
     server.run_mod = run_mod if run_mod is not None else runctl.RunController(ROOT)
     return server, server.token
 
@@ -563,12 +631,17 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8642)
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
+    ap.add_argument("--managed-credentials", metavar="FILE",
+                    help="enable managed-run operator controls on 127.0.0.1")
     args = ap.parse_args()
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
     os.umask(0o077)
     try:
-        server, token = make_server(args.host, args.port, finding=args.fleet_finding)
+        credentials = (managed_web.load_credentials(args.managed_credentials)
+                       if args.managed_credentials else None)
+        server, token = make_server(args.host, args.port, finding=args.fleet_finding,
+                                    managed_credentials=credentials)
     except ValueError as e:
         ap.error(str(e))
     except OSError as e:
