@@ -104,3 +104,18 @@ class ManagedWebTests(WebTestCase):
             self.assertEqual(credentials[digest], ("alice", {"stop"}))
             with self.assertRaisesRegex(ValueError, "127.0.0.1"):
                 webserver.make_server("0.0.0.0", 0, managed_credentials=credentials)
+
+    def test_reconcile_permission_is_separate_from_stop(self):
+        denial, _ = self.request("POST", PREFIX + "reconcile", STOP, headers("alice"), token=False)
+        self.assertEqual(denial.status, 403)
+        self.controller.call.assert_not_called()
+        self.server.managed_credentials[hashlib.sha256(CLIENT_TOKENS["alice"].encode()).hexdigest()] = (
+            "alice", frozenset({"read", "reconcile"}))
+        self.controller.call.return_value = {
+            "id": RUN_ID, "phase": "unconfirmed",
+            "reconciliation": {"operator": "alice", "evidence": "cgroup-drained"},
+        }
+        response, raw = self.request("POST", PREFIX + "reconcile", STOP, headers("alice"), token=False)
+        self.assertEqual((response.status, json.loads(raw)["phase"]), (200, "unconfirmed"))
+        self.controller.call.assert_called_once_with("reconcile", RUN_ID, "--operator", "alice",
+                                                    "--key", "stop-example")

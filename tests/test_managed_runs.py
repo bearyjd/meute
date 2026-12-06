@@ -115,3 +115,94 @@ class ManagedRunsTests(unittest.TestCase):
             self.assertFalse(managed.view(managed.run_row(db, run_id))["scratch_cleanup_pending"])
             self.assertFalse(target.exists())
             self.assertTrue(other.exists())
+
+    def test_unconfirmed_run_blocks_manual_scheduled_and_runner_admission(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='unconfirmed' WHERE id=?", (run_id,))
+            with self.assertRaises(managed.FleetHeld):
+                managed.launch(db, slot="weekly")
+            with self.assertRaises(managed.FleetHeld):
+                managed.launch(db, selection="a" * 32, key="manual-start")
+            with self.assertRaises(managed.FleetHeld):
+                managed.require_admission(db, ignore=run_id)
+        self.assertEqual(self.spawn.call_count, 1)
+
+    def test_reconcile_requires_drain_and_preserves_unconfirmed_result(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='unconfirmed', invocation='expected',
+                              cgroup='/test', hierarchy=?, reason='job result was lost' WHERE id=?""",
+                           (managed.cgroup_hierarchy(), run_id))
+            info = {"LoadState": "loaded", "InvocationID": "expected", "ControlGroup": "",
+                    "ActiveState": "inactive", "MainPID": "0", "Job": ""}
+            with patch.object(managed, "show_unit", return_value=info):
+                with patch.object(managed, "empty", return_value=False):
+                    with self.assertRaisesRegex(managed.Refused, "reconciliation-evidence"):
+                        managed.reconcile(db, run_id, "operator", "reconcile-example")
+                self.assertEqual(managed.held_run(db), run_id)
+                with patch.object(managed, "empty", return_value=True):
+                    result = managed.reconcile(db, run_id, "operator", "reconcile-example")
+            self.assertEqual(result["phase"], "unconfirmed")
+            self.assertIsNone(result["proof"])
+            self.assertEqual(result["reason"], "job result was lost")
+            self.assertEqual(result["reconciliation"]["evidence"], "cgroup-drained")
+            self.assertEqual(result["reconciliation"]["operator"], "operator")
+            self.assertIsNone(managed.held_run(db))
+            self.assertNotEqual(managed.launch(db, slot="daily")["id"], run_id)
+            with patch.object(managed, "drained_evidence") as proof:
+                replay = managed.reconcile(db, run_id, "operator", "reconcile-example")
+            proof.assert_not_called()
+            self.assertEqual(replay, result)
+
+    def test_reconcile_refuses_a_different_invocation_even_if_empty(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='unconfirmed', invocation='expected',
+                              cgroup='/test', hierarchy=? WHERE id=?""",
+                           (managed.cgroup_hierarchy(), run_id))
+            info = {"LoadState": "loaded", "InvocationID": "different", "ActiveState": "inactive",
+                    "MainPID": "0", "Job": ""}
+            with (patch.object(managed, "show_unit", return_value=info),
+                  patch.object(managed, "empty", return_value=True) as empty):
+                with self.assertRaisesRegex(managed.Refused, "reconciliation-evidence"):
+                    managed.reconcile(db, run_id, "operator", "reconcile-example")
+            empty.assert_not_called()
+            self.assertEqual(managed.held_run(db), run_id)
+
+    def test_reconcile_requires_matching_machine_for_reboot_proof(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='unconfirmed', boot='old', machine=NULL WHERE id=?",
+                           (run_id,))
+            with self.assertRaisesRegex(managed.Refused, "reconciliation-evidence"):
+                managed.reconcile(db, run_id, "operator", "reconcile-example")
+            with managed.write(db):
+                db.execute("UPDATE runs SET machine=? WHERE id=?", (managed.machine_identity(), run_id))
+            result = managed.reconcile(db, run_id, "operator", "reconcile-example")
+            self.assertEqual(result["reconciliation"]["evidence"], "same-host-reboot")
+
+    def test_reconcile_key_cannot_bind_to_a_second_run(self):
+        with managed.database() as db:
+            daily = managed.launch(db, slot="daily")["id"]
+            weekly = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='unconfirmed'")
+            response = managed.reconcile(db, daily, "operator", "reconcile-example")
+            self.assertEqual(response["reconciliation"]["evidence"], "admission-closed")
+            with self.assertRaisesRegex(managed.Refused, "key-conflict"):
+                managed.reconcile(db, weekly, "operator", "reconcile-example")
+            self.assertEqual(managed.held_run(db), weekly)
+
+    def test_invalid_reconciliation_record_never_releases_hold(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            for record in ("{}", "true", "damaged"):
+                with managed.write(db):
+                    db.execute("UPDATE runs SET phase='unconfirmed', reconciliation=? WHERE id=?",
+                               (record, run_id))
+                self.assertEqual(managed.held_run(db), run_id)

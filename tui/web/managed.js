@@ -69,11 +69,14 @@ if (document.body.dataset.managedEnabled === "yes") {
     if (next === last) return;
     last = next;
     runs.replaceChildren();
+    const held = rows.some((run) => run.fleet_hold);
+    start.disabled = held;
+    if (held) runs.append(el("li", "The fleet is held while a managed run is stopping or awaits reconciliation."));
     if (!rows.length) runs.append(el("li", "No managed runs yet."));
     for (const run of rows) {
       const item = el("li");
       const type = (run.origin === "scheduled" ? "Scheduled " : "Manual ") + run.slot;
-      const state = phases[run.phase] || run.phase;
+      const state = run.reconciliation ? "Unconfirmed · reconciled" : (phases[run.phase] || run.phase);
       const outcome = run.phase === "finished" && run.exit_code ? " (exit " + run.exit_code + ")" : "";
       item.append(el("span", type + " · " + state + outcome + " "), el("code", run.id));
       if (run.reason) item.append(el("div", run.reason, "muted"));
@@ -86,6 +89,18 @@ if (document.body.dataset.managedEnabled === "yes") {
           if (busy || session !== identity) return;
           if (window.confirm("Stop " + type.toLowerCase() + " run " + run.id + "?")) {
             void submit("stop", "run_id", run.id);
+          }
+        });
+        item.append(" ", button);
+      }
+      if (run.phase === "unconfirmed" && !run.reconciliation && identity.scopes.includes("reconcile")) {
+        const button = el("button", "Reconcile run");
+        button.type = "button";
+        button.setAttribute("aria-label", "Reconcile " + type + " run " + run.id);
+        button.addEventListener("click", () => {
+          if (busy || session !== identity) return;
+          if (window.confirm("Verify that run " + run.id + " has drained and release its hold?")) {
+            void submit("reconcile", "run_id", run.id);
           }
         });
         item.append(" ", button);
@@ -120,7 +135,8 @@ if (document.body.dataset.managedEnabled === "yes") {
       store.setItem(entry, key);
       const result = await call(identity.token, action, { [field]: id, request_key: key });
       if (session === identity) {
-        notice.textContent = (phases[result.phase] || result.phase) + " · " + result.id;
+        const state = result.reconciliation ? "Reconciled" : (phases[result.phase] || result.phase);
+        notice.textContent = state + " · " + result.id;
       }
     } catch (err) {
       if (session === identity) notice.textContent = err.message + " You can retry the same action.";
@@ -164,7 +180,7 @@ if (document.body.dataset.managedEnabled === "yes") {
 
   startForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!busy && window.confirm("Start this staged host run?")) {
+    if (!busy && !start.disabled && window.confirm("Start this staged host run?")) {
       void submit("start", "selection_id", selection.value.trim());
     }
   });

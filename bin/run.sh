@@ -260,6 +260,13 @@ main() {
   runlock_acquire "$LOCK_FILE" "${STATE_DIR}/lock-info" "$SLOT" "${FORCE_REPO}${FORCE_TASK:+/$FORCE_TASK}" "$WAIT_LOCK" \
     || skip lock "another run holds the lock"
   (( ! WAIT_LOCK )) || hold_gate   # a hold set while we waited for the lock
+  # A managed run may have lost its runner while its workload survives.
+  if [[ -e "${STATE_DIR}/managed-runs/runs.sqlite3" || -L "${STATE_DIR}/managed-runs/runs.sqlite3" ]]; then
+    local managed_hold
+    managed_hold="$(/usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" _gate \
+      --current="${MEUTE_MANAGED_RUN_ID:-}" 9>&- 2>&1)" \
+      || die "managed fleet admission refused: ${managed_hold}"
+  fi
   sweep_stale || true   # lib/sweep.sh: what a killed run left behind
 
   python3 "$MANIFEST_PY" validate "$MANIFEST" >/dev/null || die "manifest failed validation"

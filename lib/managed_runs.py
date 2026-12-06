@@ -26,12 +26,20 @@ import run_selections as selections
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "state"
 TERMINAL = {"finished", "stopped", "unconfirmed"}
+RECONCILIATION_EVIDENCE = {"admission-closed", "cgroup-drained", "same-host-reboot"}
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+MACHINE_ID = Path("/etc/machine-id")
 CGROUP = Path("/sys/fs/cgroup")
 
 
 class Refused(ValueError):
     pass
+
+
+class FleetHeld(Refused):
+    def __init__(self, run_id):
+        super().__init__("fleet-held")
+        self.run_id = run_id
 
 
 @contextmanager
@@ -58,16 +66,20 @@ def database(*, readonly=False):
                 policy TEXT NOT NULL, launch_hash TEXT, invocation TEXT, cgroup TEXT,
                 hierarchy TEXT, exit_code INTEGER, proof TEXT,
                 scratch_pending INTEGER NOT NULL DEFAULT 0,
-                reason TEXT
+                reason TEXT, machine TEXT, reconciliation TEXT
             );
             CREATE TABLE IF NOT EXISTS requests (
                 id TEXT PRIMARY KEY, target TEXT NOT NULL, run_id TEXT NOT NULL
             );
         """)
         with write(db):
-            if not any(column["name"] == "scratch_pending"
-                       for column in db.execute("PRAGMA table_info(runs)")):
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(runs)")}
+            if "scratch_pending" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN scratch_pending INTEGER NOT NULL DEFAULT 0")
+            if "machine" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN machine TEXT")
+            if "reconciliation" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN reconciliation TEXT")
         yield db
 
 
@@ -87,10 +99,49 @@ def run_row(db, run_id):
     return row
 
 
+def reconciliation(row):
+    value = row["reconciliation"] if "reconciliation" in row.keys() else None
+    if not value:
+        return None
+    try:
+        record = json.loads(value)
+    except ValueError:
+        return None
+    if (not isinstance(record, dict) or not isinstance(record.get("operator"), str)
+            or not receipts.OPERATOR_RE.fullmatch(record["operator"])
+            or not isinstance(record.get("evidence"), str)
+            or record["evidence"] not in RECONCILIATION_EVIDENCE
+            or type(record.get("observed_at")) is not int):
+        return None
+    return record
+
+
+def held_run(db, *, ignore=""):
+    if db is None:
+        return None
+    for row in db.execute("""SELECT * FROM runs WHERE phase IN ('stopping', 'unconfirmed')
+                             ORDER BY created, id"""):
+        if row["phase"] == "stopping":
+            if row["id"] != ignore:
+                return row["id"]
+        elif reconciliation(row) is None:
+            return row["id"]
+    return None
+
+
+def require_admission(db, *, ignore=""):
+    blocker = held_run(db, ignore=ignore)
+    if blocker is not None:
+        raise FleetHeld(blocker)
+
+
 def view(row):
+    reconciled = reconciliation(row)
     return {key: row[key] for key in
             ("id", "origin", "slot", "phase", "created", "exit_code", "reason")} | {
         "proof": json.loads(row["proof"]) if row["proof"] else None,
+        "reconciliation": reconciled,
+        "fleet_hold": row["phase"] == "stopping" or (row["phase"] == "unconfirmed" and not reconciled),
         "scratch_cleanup_pending": "scratch_pending" in row.keys() and bool(row["scratch_pending"]),
         "can_stop": row["phase"] in {"launching", "running"} and row["exit_code"] is None,
     }
@@ -159,6 +210,7 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
             existing = prior(db, binding, selection)
             if existing:
                 return view(run_row(db, existing))
+            require_admission(db)
             if not receipts.writes_enabled(str(STATE)):
                 raise Refused("writes-disabled")
             record, entry = check_selection(selection, operator, manifest, policy)
@@ -174,12 +226,13 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
                                  (slot,)).fetchone()
             if pending:
                 return view(pending)
+            require_admission(db)
         run_id = selections.run_id(selection) if manual else uuid.uuid4().hex
         db.execute("""INSERT INTO runs (id, origin, slot, operator, selection, boot, phase,
-                   created, manifest, policy, launch_hash)
-                   VALUES (?, ?, ?, ?, ?, ?, 'launching', ?, ?, ?, ?)""",
+                   created, manifest, policy, launch_hash, machine)
+                   VALUES (?, ?, ?, ?, ?, ?, 'launching', ?, ?, ?, ?, ?)""",
                    (run_id, origin, slot, operator, selection, BOOT_ID.read_text().strip(),
-                    int(time.time()), manifest, policy, launch_hash))
+                    int(time.time()), manifest, policy, launch_hash, machine_identity()))
         if binding:
             db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, selection, run_id))
     try:
@@ -207,9 +260,17 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
 def show_unit(run_id):
     response = subprocess.run(
         ["systemctl", "--user", "show", unit(run_id), "-p", "InvocationID",
-         "-p", "MainPID", "-p", "ControlGroup", "-p", "ActiveState"],
+         "-p", "MainPID", "-p", "ControlGroup", "-p", "ActiveState",
+         "-p", "LoadState", "-p", "Job"],
         check=True, capture_output=True, text=True, timeout=4)
     return dict(line.split("=", 1) for line in response.stdout.splitlines())
+
+
+def machine_identity():
+    value = MACHINE_ID.read_text().strip()
+    if not selections.ID_RE.fullmatch(value):
+        raise Refused("machine identity is unavailable")
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
 def cgroup_hierarchy():
@@ -239,6 +300,11 @@ def worker(db, run_id):
         if not row["launch_hash"] or not hmac.compare_digest(
                 row["launch_hash"], hashlib.sha256(nonce).hexdigest()):
             raise Refused("worker credential does not match the launch")
+        blocker = held_run(db)
+        if blocker is not None:
+            db.execute("""UPDATE runs SET phase='finished', exit_code=75, launch_hash=NULL, reason=?
+                          WHERE id=?""", (f"fleet held by run {blocker}", run_id))
+            return 75
         args = [str(ROOT / "bin/run.sh"), row["slot"], "--runtime", "host"]
         if row["selection"]:
             record, _ = check_selection(row["selection"], row["operator"], row["manifest"], row["policy"])
@@ -350,6 +416,54 @@ def stop_unit(row):
         bus.close()
 
 
+def drained_evidence(row):
+    if row["machine"] is not None and row["machine"] != machine_identity():
+        raise Refused("reconciliation-evidence-unavailable")
+    if row["boot"] != BOOT_ID.read_text().strip():
+        if row["machine"] is not None:
+            return "same-host-reboot"
+        raise Refused("reconciliation-evidence-unavailable")
+    if not row["invocation"] and not row["cgroup"] and row["launch_hash"]:
+        # Work cannot begin before durable admission. The unconfirmed phase
+        # closes admission even if the manager is slow to deliver an old start.
+        return "admission-closed"
+    if (not row["invocation"] or not row["cgroup"] or
+            row["hierarchy"] != cgroup_hierarchy()):
+        raise Refused("reconciliation-evidence-unavailable")
+    try:
+        info = show_unit(row["id"])
+        inactive = (info.get("ActiveState") in {"inactive", "failed"} and
+                    info.get("MainPID") == "0" and info.get("Job") in {"", "0"})
+        if not inactive:
+            raise Refused("reconciliation-evidence-unavailable")
+        collected = info.get("LoadState") == "not-found" and info.get("InvocationID") == ""
+        matched = (info.get("LoadState") == "loaded" and info.get("InvocationID") == row["invocation"]
+                   and info.get("ControlGroup") in {"", row["cgroup"]})
+        if (collected or matched) and empty(row["cgroup"]):
+            return "cgroup-drained"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise Refused("reconciliation-evidence-unavailable")
+
+
+def reconcile(db, run_id, operator, key):
+    binding = request_id(operator, "run.reconcile", key)
+    with write(db):
+        replay = prior(db, binding, run_id)
+        row = run_row(db, run_id)
+        if replay:
+            return view(row)
+        if row["phase"] != "unconfirmed":
+            raise Refused("run-not-unconfirmed")
+        if reconciliation(row) is None:
+            proof = drained_evidence(row)
+            record = {"operator": operator, "evidence": proof, "observed_at": int(time.time())}
+            db.execute("""UPDATE runs SET reconciliation=?, launch_hash=NULL, scratch_pending=1
+                          WHERE id=?""", (json.dumps(record), run_id))
+        db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, run_id, run_id))
+    return view(run_row(db, run_id))
+
+
 def recover(db):
     lock_path = STATE / "managed-runs" / "recover.lock"
     with lock_path.open("a") as lock:
@@ -361,8 +475,9 @@ def recover(db):
         cleanup_scratch(db)
 
 
-def cleanup_scratch(db):
-    pending = db.execute("SELECT id FROM runs WHERE scratch_pending=1").fetchall()
+def cleanup_scratch(db, *, only=None):
+    pending = db.execute("SELECT id FROM runs WHERE scratch_pending=1 AND (id=? OR ? IS NULL)",
+                         (only, only)).fetchall()
     if not pending:
         return
     with (STATE / ".lock").open("a") as lock:
@@ -403,7 +518,9 @@ def recover_locked(db):
         reason = None
         proof = None
         try:
-            if row["boot"] != BOOT_ID.read_text().strip():
+            if row["machine"] is not None and row["machine"] != machine_identity():
+                phase, reason = "unconfirmed", "run identity belongs to a different machine"
+            elif row["boot"] != BOOT_ID.read_text().strip():
                 phase, reason = "unconfirmed", "boot changed before proof was recorded"
             elif row["invocation"] and row["hierarchy"] != cgroup_hierarchy():
                 phase, reason = "unconfirmed", "cgroup hierarchy differs from launch"
@@ -447,13 +564,17 @@ def main():
     start.add_argument("selection")
     stop = actions.add_parser("stop")
     stop.add_argument("run_id")
-    for action in (start, stop):
+    reconcile_cli = actions.add_parser("reconcile")
+    reconcile_cli.add_argument("run_id")
+    for action in (start, stop, reconcile_cli):
         action.add_argument("--operator", default="local")
         action.add_argument("--key", required=True)
     actions.add_parser("list")
     status = actions.add_parser("status")
     status.add_argument("run_id")
     actions.add_parser("recover")
+    gate = actions.add_parser("_gate")
+    gate.add_argument("--current", default="")
     scheduled = actions.add_parser("scheduled")
     scheduled.add_argument("slot", choices=("daily", "weekly"))
     scheduled.add_argument("--runtime-limit", type=int, default=2400)
@@ -467,7 +588,10 @@ def main():
                 from gi.repository import GLib  # noqa: F401
             except ImportError as exc:
                 raise Refused("managed launches require the system D-Bus and GLib modules") from exc
-        with database(readonly=args.action in {"list", "status"}) as db:
+        with database(readonly=args.action in {"list", "status", "_gate"}) as db:
+            if args.action == "_gate":
+                require_admission(db, ignore=args.current)
+                return 0
             if args.action == "_worker":
                 return worker(db, args.run_id)
             if args.action == "recover":
@@ -477,6 +601,10 @@ def main():
                 result = launch(db, selection=args.selection, operator=args.operator, key=args.key)
             elif args.action == "stop":
                 result = request_stop(db, args.run_id, args.operator, args.key)
+            elif args.action == "reconcile":
+                reconcile(db, args.run_id, args.operator, args.key)
+                cleanup_scratch(db, only=args.run_id)
+                result = view(run_row(db, args.run_id))
             elif args.action == "status":
                 result = view(run_row(db, args.run_id))
             elif args.action == "list":
@@ -499,6 +627,9 @@ def main():
                 return 1
         print(json.dumps(result))
         return 0
+    except FleetHeld as exc:
+        print(json.dumps({"error": str(exc), "run_id": exc.run_id}), file=sys.stderr)
+        return 1
     except (OSError, ValueError, sqlite3.Error, selections.Rejected) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

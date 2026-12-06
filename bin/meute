@@ -62,7 +62,7 @@
 #                                 manifest task (state/run-selections/); refused (writes-disabled)
 #                                 unless state/fleet-writes.enabled passes. It STARTS NOTHING:
 #                                 no run, no queue entry, and the scheduler never reads it
-#   managed-run <start|stop|list|status|recover>
+#   managed-run <start|stop|list|status|reconcile|recover>
 #                                 local managed host-run prototype, with JSON results
 #   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
 #   select cancel <id> --operator O

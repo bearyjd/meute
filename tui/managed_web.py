@@ -12,7 +12,7 @@ import subprocess
 import receipt_keys
 
 
-SCOPES = frozenset({"read", "start", "stop"})
+SCOPES = frozenset({"read", "start", "stop", "reconcile"})
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -79,6 +79,11 @@ class Controller:
             "unknown run": (404, "not-found", "Run not found"),
             "key-conflict": (409, "key-conflict", "Request key was used for different input"),
             "writes-disabled": (403, "writes-disabled", "Managed starts are disabled"),
+            "fleet-held": (409, "fleet-held", "A managed run is holding the fleet"),
+            "run-not-unconfirmed": (409, "run-not-unconfirmed", "The run does not need reconciliation"),
+            "reconciliation-evidence-unavailable": (
+                409, "reconciliation-evidence-unavailable", "Meute could not verify the run has drained"),
+
             "selection already consumed": (409, "selection-consumed", "Selection already started"),
             "selection configuration changed": (409, "selection-changed", "Selection configuration changed"),
             "selection is cancelled or expired": (409, "selection-inactive", "Selection is cancelled or expired"),

@@ -281,6 +281,7 @@ MANAGED_ROUTES = {
     ("GET", "finding"): "read",
     ("POST", "start"): "start",
     ("POST", "stop"): "stop",
+    ("POST", "reconcile"): "reconcile",
 }
 
 
