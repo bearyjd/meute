@@ -10,13 +10,13 @@ when the browser marks it cross-site or same-site (Sec-Fetch-Site): another
 site's <img> or no-cors fetch sends the right Host, and POST /api/plan/start
 runs a full scan. The Host header is client-chosen, so it is not
 authentication: every GET except / and /static/ also needs the per-process
-token (X-Meute-Token) or its cookie, and POSTs need the token header (a
-cookie is not enough) and, when sent, an exact Origin match. The token is
-printed as a startup link (/?t=...); opening it sets an HttpOnly cookie,
-which the page's own same-origin fetches send, and only GET / with that
-cookie embeds the token. Report
-text is untrusted: this module only ever serves it as text/plain or inside
-JSON.
+token in the X-Meute-Token header, and POSTs need it too plus, when sent, an
+exact Origin match. The token is printed as a startup link (/?t=...); only
+GET / with that exact token gets the page with the token embedded, and the
+page keeps it in sessionStorage so a reload works. No cookie is set or
+accepted: cookies are not isolated by port, so every other service on this
+hostname would receive one (#90 D). Report text is untrusted: this module
+only ever serves it as text/plain or inside JSON.
 
 The separate --fleet-finding mode serves a read-only Fleet page on loopback
 for use behind an authenticated gateway. It creates no legacy token.
@@ -35,7 +35,6 @@ import sys
 import threading
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -68,13 +67,6 @@ REVISION_RE = re.compile(r"r1:(?:absent|[0-9a-f]{64})")
 # it, never the request body: it scopes the receipt (receipt_keys.scope_hash).
 WEB_OPERATOR = "web"
 MAX_BODY = 64 * 1024
-# R17: the token is printed as a startup link; opening it sets this cookie, and
-# only a request carrying it gets the page with the token embedded.
-NO_COOKIE_PAGE = (
-    '<!doctype html><html><head><meta charset="utf-8"><title>meute</title></head>'
-    "<body><p>meute: open the link printed in the terminal "
-    "where <code>meute web</code> started.</p></body></html>"
-)
 # R22: an idle connection frees its thread after Handler.timeout seconds, and
 # connections beyond MAX_THREADS are closed instead of spawning more threads.
 MAX_THREADS = 32
@@ -157,42 +149,26 @@ def parse_act(payload: object, reasons: list[str]) -> tuple:
 
 # -------------------------------------------------------------- handlers ---
 
-def cookie_name(port: int) -> str:
-    # Cookies are not port-scoped: two servers on 127.0.0.1 must not clobber each other.
-    return f"meute_t_{port}"
-
-
 def token_ok(h: "Handler", value: str) -> bool:
     return hmac.compare_digest(value.encode(), h.server.token.encode())
 
 
-def has_cookie(h: "Handler") -> bool:
-    try:
-        jar = SimpleCookie(h.headers.get("Cookie") or "")
-    except CookieError:
-        return False
-    morsel = jar.get(cookie_name(h.server.server_port))
-    return morsel is not None and token_ok(h, morsel.value)
-
-
 def get_index(h: "Handler", query: dict) -> None:
+    """R17 / #90 D: only the startup link (/?t=<token>) gets the page with the
+    token embedded. Any other GET / (a reload, a wrong t) gets the same page
+    with an empty token: app.js then uses the copy it kept in sessionStorage,
+    which, unlike a cookie, is scoped to this port, or says to open the link.
+    No-store and no-referrer: the address holds ?t= until app.js replaces it."""
     t = (query.get("t") or [""])[0]
-    if t and token_ok(h, t):
-        cookie = f"{cookie_name(h.server.server_port)}={h.server.token}; Path=/; HttpOnly; SameSite=Strict"
-        h.send_bytes(303, b"", "text/plain; charset=utf-8",
-                     {"Location": "/", "Set-Cookie": cookie})
-        return
-    if not has_cookie(h):
-        h.send_bytes(403, NO_COOKIE_PAGE.encode(), "text/html; charset=utf-8")
-        return
+    token = h.server.token if t and token_ok(h, t) else ""
     path = os.path.join(WEB_DIR, "index.html")
     try:
         with open(path, encoding="utf-8") as f:
             page = f.read()
     except FileNotFoundError:
         page = PLACEHOLDER
-    h.send_bytes(200, page.replace("__TOKEN__", h.server.token).encode(),
-                 "text/html; charset=utf-8")
+    h.send_bytes(200, page.replace("__TOKEN__", token).encode(),
+                 "text/html; charset=utf-8", {"Referrer-Policy": "no-referrer"})
 
 
 def get_inbox(h: "Handler", query: dict) -> None:
@@ -424,12 +400,13 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(token.encode(), self.server.token.encode())
 
     def _read_ok(self, path: str) -> bool:
-        """GET / (it checks its own bootstrap link or cookie) and /static/
+        """GET / (it embeds the token only for the startup link) and /static/
         (no data) are open; every other GET, known route or not, needs the
-        token header or the cookie, so a forged Host alone reads nothing."""
+        token header, so a forged Host alone reads nothing. A cookie is never
+        a credential: other services on this hostname receive cookies too."""
         if path == "/" or path.startswith("/static/"):
             return True
-        return has_cookie(self) or token_ok(self, self.headers.get("X-Meute-Token", ""))
+        return token_ok(self, self.headers.get("X-Meute-Token", ""))
 
     def _dispatch(self, method: str) -> None:
         try:

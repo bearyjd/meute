@@ -101,7 +101,7 @@ class WebTestCase(unittest.TestCase):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         hdrs = dict(headers or {})
         # An authenticated client by default: every route but GET / and
-        # /static/ needs the token header (or, in a browser, the cookie).
+        # /static/ needs the token header; the page sends it on every fetch.
         if token and method in ("GET", "POST"):
             hdrs.setdefault("X-Meute-Token", self.token)
         conn.putrequest(method, path, skip_host=True)

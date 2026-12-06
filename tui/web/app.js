@@ -1,10 +1,44 @@
 "use strict";
 // Triage inbox. No decision logic here: every verdict is made by the server.
 // All dynamic text goes through textContent.
-const TOKEN = document.querySelector('meta[name="meute-token"]').content;
+// TOKEN-BEGIN: pure (no DOM, no fetch); tests run this block under node.
+// The server embeds the token only in the page the startup link (/?t=...)
+// returns. It is kept in sessionStorage, which is scoped to this scheme, host
+// and port and to this tab, so a reload works; there is no cookie, which every
+// other service on this hostname would receive (#90 D). Any script running in
+// this page could read it either way (it is in the page's meta tag too), so
+// report text is only ever rendered as text, and the CSP allows no inline script.
+const TOKEN_KEY = "meute-token";
+function pageToken(meta, store) {
+  try {
+    if (meta) { if (store) store.setItem(TOKEN_KEY, meta); return meta; }
+    return (store && store.getItem(TOKEN_KEY)) || "";
+  } catch (e) {
+    return meta || "";
+  }
+}
+
+// Every request the page makes carries the token header: reads, beacons, POSTs.
+function withToken(opts, token) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({}, o.headers || {}, { "X-Meute-Token": token });
+  return o;
+}
+// TOKEN-END
+
+function sessionStore() {
+  try { return window.sessionStorage; } catch (e) { return null; }
+}
+const TOKEN = pageToken(document.querySelector('meta[name="meute-token"]').content, sessionStore());
+const NO_TOKEN = "open the link printed in the terminal where meute web started";
+const api = (url, opts) => fetch(url, withToken(opts, TOKEN));
 const $ = (id) => document.getElementById(id);
+// Take the startup link's ?t= out of the address bar and this history entry,
+// then clear index.html's "the page script did not run" text.
+if (location.search) history.replaceState(null, "", "/");
+$("notice").textContent = "";
 // Beacons: tell the server the page rendered, or why it did not (tests/test_browser_smoke.py).
-const beacon = (url) => { fetch(url, { keepalive: true }).catch(() => {}); };
+const beacon = (url) => { api(url, { keepalive: true }).catch(() => {}); };
 window.onerror = (msg, src, line) => {
   beacon("/api/client-error?msg=" + encodeURIComponent(msg + " @" + src + ":" + line));
 };
@@ -29,7 +63,8 @@ function notice(msg, ok) {
 }
 
 async function getJSON(url) {
-  const r = await fetch(url);
+  const r = await api(url);
+  if (r.status === 403) throw new Error(NO_TOKEN);
   if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
   return r.json();
 }
@@ -57,9 +92,9 @@ function decisionOutcome(status, body) {
 // DECISION-END
 
 async function postAct(payload) {
-  const r = await fetch("/api/act", {
+  const r = await api("/api/act", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Meute-Token": TOKEN },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   let body = null;
@@ -144,7 +179,7 @@ async function select(i) {
   $("dismiss-message").value = "";
   $("dismiss-reason").selectedIndex = 0;
   try {
-    const r = await fetch("/api/finding?id=" + encodeURIComponent(f.report) + "&n=" + encodeURIComponent(f.n));
+    const r = await api("/api/finding?id=" + encodeURIComponent(f.report) + "&n=" + encodeURIComponent(f.n));
     if (!r.ok) throw new Error("HTTP " + r.status);
     const text = await r.text();
     if (state.rows[state.sel] === f) $("panel-body").textContent = text;
@@ -182,9 +217,9 @@ function showDecision(text, mode) {
 async function sendDecision(payload) {
   let r;
   try {
-    r = await fetch("/api/act", {
+    r = await api("/api/act", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Meute-Token": TOKEN },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
   } catch (e) {

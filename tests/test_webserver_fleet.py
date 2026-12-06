@@ -116,11 +116,9 @@ class FleetTests(unittest.TestCase):
                 token = parse_qs(route.query)["t"][0]
                 self.assertFalse(token in tokens, "legacy restart must rotate the token")
                 tokens.append(token)
-                response, _ = legacy.request("GET", f"/?t={token}")
-                self.assertEqual(response.status, 303)
-                cookie = response.getheader("Set-Cookie").split(";", 1)[0]
-                response, body = legacy.request("GET", "/", [f"Cookie: {cookie}"])
+                response, body = legacy.request("GET", f"/?t={token}")
                 self.assertEqual(response.status, 200)
+                self.assertIsNone(response.getheader("Set-Cookie"))
                 self.assertTrue(token.encode() in body, "legacy bootstrap did not authenticate")
 
                 with patch.object(webserver.secrets, "token_urlsafe", side_effect=AssertionError):

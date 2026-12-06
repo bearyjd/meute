@@ -1,7 +1,8 @@
 "use strict";
 // Run tab: review the plan, stage a queue, start/stop, watch progress.
 // No decision logic here: the server decides. All dynamic text uses
-// textContent (via el() from app.js, which loads first). Token: TOKEN from app.js.
+// textContent (via el() from app.js, which loads first). Requests go
+// through api() from app.js, which adds the token header.
 const POLL_MS = 2000;
 const PLAN_POLL_MS = 1000;
 const runUi = { groups: [], timer: null, status: null, planned: false, busy: false,
@@ -113,10 +114,9 @@ async function runCall(method, url, body) {
   const opts = { method: method, headers: {} };
   if (method === "POST") {
     opts.headers["Content-Type"] = "application/json";
-    opts.headers["X-Meute-Token"] = TOKEN;
     opts.body = JSON.stringify(body || {});
   }
-  const r = await fetch(url, opts);
+  const r = await api(url, opts);
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
   if (!r.ok || (data && data.ok === false)) {

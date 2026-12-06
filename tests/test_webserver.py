@@ -49,7 +49,7 @@ class ReadTests(WebTestCase):
             self.assertEqual(resp.status, 400, q)
 
     def test_index_embeds_token(self):
-        resp, raw = self.request("GET", "/", headers={"Cookie": f"meute_t_{self.port}={self.token}"})
+        resp, raw = self.request("GET", f"/?t={self.token}")
         self.assertEqual(resp.status, 200)
         text = raw.decode()
         self.assertIn(f'<meta name="meute-token" content="{self.token}">', text)
@@ -206,7 +206,7 @@ class PageTests(WebTestCase):
         return web_file(name)
 
     def test_index_has_token_meta_and_no_inline_script(self):
-        resp, raw = self.request("GET", "/", headers={"Cookie": f"meute_t_{self.port}={self.token}"})
+        resp, raw = self.request("GET", f"/?t={self.token}")
         page = raw.decode()
         self.assertIn(f'<meta name="meute-token" content="{self.token}">', page)
         self.assertIn('<section id="run"', page)
@@ -216,6 +216,61 @@ class PageTests(WebTestCase):
             self.assertIn("src=", m.group(1))
         self.assertNotRegex(page, r"\son[a-z]+\s*=")
         self.assertNotIn("style=", page)
+
+    def test_page_fetches_all_go_through_one_token_sending_helper(self):
+        # #90 D: no cookie, so every request the page makes (reads, beacons,
+        # POSTs) must carry X-Meute-Token. app.js has the one fetch() call.
+        app, run = self.web("app.js"), self.web("run.js")
+        self.assertEqual(app.count("fetch("), 1, "app.js: only api() may call fetch")
+        self.assertEqual(run.count("fetch("), 0, "run.js: use api() from app.js")
+        self.assertIn('"X-Meute-Token"', app[app.index("function withToken"):])
+        for js in (app, run, self.web("fleet.js")):
+            self.assertNotIn("document.cookie", js)
+            self.assertNotIn("localStorage", js)
+
+    def test_page_says_what_to_do_when_app_js_does_not_run(self):
+        # Without app.js, ?t= stays in the address bar: the static page says so
+        # (no inline script or style, so the CSP still applies), and app.js
+        # replaces that text as soon as it runs.
+        resp, raw = self.request("GET", f"/?t={self.token}")
+        page = raw.decode()
+        boot = page[page.index('<div id="notice"'):page.index("</div>", page.index('<div id="notice"'))]
+        self.assertIn("did not run", boot)
+        self.assertIn("access token", boot)
+        self.assertIn("<noscript>", page)
+        js = self.web("app.js")
+        replace = js.index('history.replaceState(null, "", "/")')
+        self.assertIn('$("notice").textContent = "";', js[replace:js.index("window.onerror")])
+
+    def test_page_drops_the_startup_link_from_the_address(self):
+        self.assertIn('history.replaceState(null, "", "/")', self.web("app.js"))
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_token_bootstrap_under_node(self):
+        js = self.web("app.js")
+        block = js[js.index("// TOKEN-BEGIN"):js.index("// TOKEN-END")]
+        script = block + """
+const mem = () => { const m = {}; return { m,
+  getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); } }; };
+const broken = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); } };
+const out = [];
+let s = mem(); out.push(pageToken("abc", s), s.m[TOKEN_KEY]);   // startup link: stored
+out.push(pageToken("", s));                                       // reload: from storage
+out.push(pageToken("new", s), s.m[TOKEN_KEY]);                    // a new link wins
+out.push(pageToken("", mem()));                                   // never opened: none
+out.push(pageToken("abc", broken), pageToken("", broken));        // storage refused
+out.push(pageToken("abc", null), pageToken("", null));            // no storage at all
+const o = withToken({ method: "POST", headers: { "Content-Type": "x" } }, "abc");
+out.push(o.headers["X-Meute-Token"], o.headers["Content-Type"], o.method);
+out.push(withToken(undefined, "t").headers["X-Meute-Token"]);
+out.push(withToken({ keepalive: true }, "t").keepalive);
+process.stdout.write(JSON.stringify(out));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                             check=True).stdout
+        self.assertEqual(json.loads(out), [
+            "abc", "abc", "abc", "new", "new", "", "abc", "", "abc", "", "abc", "x", "POST",
+            "t", True])
 
     def test_app_js_never_uses_innerhtml(self):
         js = self.web("app.js")
@@ -277,61 +332,72 @@ class FetchSiteTests(WebTestCase):
 
 
 class TokenTests(WebTestCase):
-    """R17: the token reaches only a browser that opened the startup link."""
+    """R17 / #90 D: the token reaches only a browser that opened the startup
+    link, and never in a cookie. Cookies are not isolated by port, so any other
+    service on this hostname would receive one; the page keeps the token in
+    sessionStorage, which is scoped to scheme, host AND port."""
 
-    def cookie(self):
-        return {"Cookie": f"meute_t_{self.port}={self.token}"}
+    def legacy_cookie(self, value=None):
+        return {"Cookie": f"meute_t_{self.port}={value or self.token}"}
 
-    def test_index_without_cookie_hides_token(self):
-        resp, raw = self.request("GET", "/")
-        text = raw.decode()
-        self.assertNotIn(self.token, text)
-        self.assertNotIn("meute-token", text)
-        self.assertIn("open the link printed in the terminal", text)
-        self.assertNotIn("<script", text)
+    def assert_no_token(self, raw, label=None):
+        text = raw.decode(errors="replace")
+        self.assertNotIn(self.token, text, label)
+        self.assertIn('<meta name="meute-token" content="">', text, label)
 
-    def test_startup_link_sets_cookie_and_redirects(self):
-        resp, raw = self.request("GET", f"/?t={self.token}")
-        self.assertIn(resp.status, (302, 303))
-        self.assertEqual(resp.getheader("Location"), "/")
-        self.assertNotIn(self.token, raw.decode())
-        cookie = resp.getheader("Set-Cookie") or ""
-        self.assertTrue(cookie.startswith(f"meute_t_{self.port}={self.token}"), cookie)
-        for attr in ("HttpOnly", "SameSite=Strict", "Path=/"):
-            self.assertIn(attr, cookie)
-        self.assertNotIn("Secure", cookie)
-        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
-
-    def test_wrong_t_sets_no_cookie(self):
-        for q in ("t=nope", "t=%C3%A9", "t="):
-            resp, raw = self.request("GET", "/?" + q)
-            self.assertIsNone(resp.getheader("Set-Cookie"), q)
-            self.assertNotIn(self.token, raw.decode(), q)
-            self.assertIn("open the link printed in the terminal", raw.decode(), q)
-
-    def test_wrong_or_malformed_cookie_hides_token(self):
-        for c in (f"meute_t_{self.port}=nope", f"meute_t_{self.port}=é",
-                  f"meute_t_1={self.token}", 'a="b'):
-            resp, raw = self.request("GET", "/", headers={"Cookie": c})
-            self.assertEqual(resp.status, 403, c)
-            self.assertNotIn(self.token, raw.decode(errors="replace"), c)
-
-    def test_index_with_cookie_embeds_token(self):
-        resp, raw = self.request("GET", "/", headers=self.cookie())
+    def test_startup_link_serves_the_page_with_the_token_and_no_cookie(self):
+        resp, raw = self.request("GET", f"/?t={self.token}", token=False)
         self.assertEqual(resp.status, 200)
         self.assertIn(f'<meta name="meute-token" content="{self.token}">', raw.decode())
+        self.assertIsNone(resp.getheader("Set-Cookie"))
+        # The address still holds ?t= until app.js replaces it: no Referer.
+        self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+
+    def test_index_without_the_link_is_the_page_without_the_token(self):
+        # A reload: the page loads and app.js takes the token from sessionStorage.
+        resp, raw = self.request("GET", "/", token=False)
+        self.assertEqual(resp.status, 200)
+        self.assert_no_token(raw)
+        self.assertIn('<script src="/static/app.js" defer>', raw.decode())
+        self.assertIsNone(resp.getheader("Set-Cookie"))
+
+    def test_wrong_t_gets_the_page_without_the_token(self):
+        for q in ("t=nope", "t=%C3%A9", "t=", f"t={self.token}x", f"t={self.token[:-1]}"):
+            resp, raw = self.request("GET", "/?" + q, token=False)
+            self.assertEqual(resp.status, 200, q)
+            self.assertIsNone(resp.getheader("Set-Cookie"), q)
+            self.assert_no_token(raw, q)
+
+    def test_a_cookie_never_reveals_the_token(self):
+        # The old meute_t_<port> cookie, or anything a neighbour sets, is ignored.
+        for hdrs in (self.legacy_cookie(), self.legacy_cookie("nope"), {"Cookie": 'a="b'}):
+            resp, raw = self.request("GET", "/", headers=hdrs, token=False)
+            self.assertEqual(resp.status, 200, hdrs)
+            self.assert_no_token(raw, hdrs)
+
+    def test_no_response_sets_a_cookie(self):
+        paths = ("/", f"/?t={self.token}", "/?t=nope", "/api/inbox", "/static/app.js", "/nope")
+        for path in paths:
+            for token in (True, False):
+                resp, _ = self.request("GET", path, token=token)
+                self.assertIsNone(resp.getheader("Set-Cookie"), (path, token))
+        resp, _ = self.post_act({"verb": "promote", "id": "r1", "n": 1})
+        self.assertIsNone(resp.getheader("Set-Cookie"))
 
     def test_cookie_does_not_replace_post_token(self):
         resp, _ = self.post_act({"verb": "promote", "id": "r1", "n": 1},
-                                token=False, headers=self.cookie())
+                                token=False, headers=self.legacy_cookie())
         self.assertEqual(resp.status, 403)
         self.assertEqual(self.inbox.calls, [])
 
 
 class ReadAuthTests(WebTestCase):
     """GET routes that return report data, run state or record beacons need
-    the token header or the meute_t_<port> cookie: a forged Host alone, from
-    another local user or a reachable peer, must not read the inbox."""
+    the token header: a forged Host alone, from another local user or a
+    reachable peer, must not read the inbox. A cookie is not a credential
+    (#90 D): another service on this hostname could hold one."""
 
     from webtest_helpers import FakeRun as run_factory  # noqa: E731
 
@@ -362,24 +428,27 @@ class ReadAuthTests(WebTestCase):
         self.assertEqual(resp.status, 403)
         self.assertEqual(self.inbox.dump_calls, 0)
 
-    def test_reads_with_the_browser_cookie_succeed(self):
+    def test_a_cookie_holding_the_token_does_not_authorise_reads(self):
         for path in self.PROTECTED:
             resp, _ = self.request("GET", path, headers=self.cookie(), token=False)
-            self.assertEqual(resp.status, 200, path)
-        resp, raw = self.request("GET", "/api/finding?id=r1&n=2", headers=self.cookie(), token=False)
-        self.assertEqual(raw.decode(), "body of r1#2")
+            self.assertEqual(resp.status, 403, path)
+        self.assertEqual(self.inbox.dump_calls, 0)
+        self.assertEqual(self.server.client_events, [])
 
     def test_reads_with_the_token_header_succeed(self):
         for path in self.PROTECTED:
             resp, _ = self.request("GET", path, headers={"X-Meute-Token": self.token}, token=False)
             self.assertEqual(resp.status, 200, path)
+        resp, raw = self.request("GET", "/api/finding?id=r1&n=2", token=False,
+                                 headers={"X-Meute-Token": self.token})
+        self.assertEqual(raw.decode(), "body of r1#2")
 
     def test_page_and_static_assets_stay_open(self):
         resp, raw = self.request("GET", "/", token=False)
-        self.assertEqual(resp.status, 403)  # its own no-cookie page, not the API refusal
-        self.assertIn("open the link printed in the terminal", raw.decode())
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn(self.token, raw.decode())
         resp, _ = self.request("GET", f"/?t={self.token}", token=False)
-        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.status, 200)
         for name in webserver.STATIC_TYPES:
             resp, _ = self.request("GET", "/static/" + name, token=False)
             self.assertIn(resp.status, (200, 404), name)
@@ -391,7 +460,7 @@ class RequestLogTests(WebTestCase):
         target = f"/?t={self.token}"
         with redirect_stderr(io.StringIO()) as logs:
             resp, _ = self.request("GET", target)
-            self.assertEqual(resp.status, 303)
+            self.assertEqual(resp.status, 200)
             resp, _ = self.request("GET", target, host="foreign.example:80")
             self.assertEqual(resp.status, 403)
             resp, _ = self.request("HEAD", target)
@@ -404,7 +473,7 @@ class RequestLogTests(WebTestCase):
 
         output = logs.getvalue()
         self.assertFalse(self.token in output, "bootstrap token reached stderr")
-        self.assertIn("GET / 303", output)
+        self.assertIn("GET / 200", output)
         self.assertIn("GET / 403", output)
         self.assertIn(" 501", output)
         self.assertIn(" 400", output)
