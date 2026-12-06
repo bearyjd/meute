@@ -173,6 +173,13 @@ print('\n'.join(sorted(seen)))
 calendar_valid() { [[ "$1" != -* ]] && systemd-analyze calendar -- "$1" >/dev/null 2>&1; }
 
 cmd_install_timers() {
+  local managed=0
+  if (( $# )); then
+    [[ $# == 1 && "$1" == --managed-host ]] || die "usage: meute install-timers [--managed-host]"
+    /usr/bin/python3 -c 'import dbus, yaml; from gi.repository import GLib' \
+      || die "managed host timers require the system Python D-Bus, GLib and YAML modules"
+    managed=1
+  fi
   command -v systemctl >/dev/null || die "systemd is not available on this machine"
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
@@ -203,7 +210,13 @@ cmd_install_timers() {
       die "install-timers: MEUTE_MANIFEST names ${MANIFEST}, but the scan timer would read ${default}; put the scan: section there and run install-timers without MEUTE_MANIFEST. No unit was changed"
     fi
   fi
+  local exec_start runtime_limit
   for slot in daily weekly; do
+    exec_start="${MEUTE_ROOT}/bin/run.sh ${slot}"
+    if (( managed )); then
+      runtime_limit="$(unit_timeout_start_sec)"
+      exec_start="${MEUTE_ROOT}/bin/meute managed-run scheduled ${slot} --runtime-limit ${runtime_limit}"
+    fi
     # Cadence comes from the manifest. "daily" is the slot's name, not a
     # promise about frequency: a fleet of thirty repos at one item a day
     # sees each repo monthly, so the operator sets how often the slot fires.
@@ -221,7 +234,7 @@ OnFailure=meute-alert.service
 Type=oneshot
 WorkingDirectory=${MEUTE_ROOT}
 Environment=PATH=${path_line}
-ExecStart=${MEUTE_ROOT}/bin/run.sh ${slot}
+ExecStart=${exec_start}
 $(unit_limit_lines)
 # stdout and stderr go to the journal; the runner also appends to state/log.
 UNIT
@@ -248,6 +261,28 @@ UNIT
     armed+=(scan); timers+=(meute-scan.timer)
   else
     timers_remove_scan "$unit_dir"
+  fi
+  if (( managed )); then
+    cat > "${unit_dir}/meute-managed-recover.service" <<UNIT
+[Unit]
+Description=Reconcile Meute managed host runs
+
+[Service]
+Type=oneshot
+ExecStart=${MEUTE_ROOT}/bin/meute managed-run recover
+UNIT
+    cat > "${unit_dir}/meute-managed-recover.timer" <<UNIT
+[Unit]
+Description=Check pending Meute host-run requests
+
+[Timer]
+OnCalendar=*-*-* *:*:00/15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+    armed+=(managed-recover); timers+=(meute-managed-recover.timer)
   fi
   systemctl --user daemon-reload || true
   systemctl --user enable --now "${timers[@]}" || true

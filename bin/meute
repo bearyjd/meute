@@ -8,7 +8,7 @@
 #   doctor                        is this fleet deployable? checks the real scheduling environment
 #   health [--alert]              one line per reason the fleet may have stopped; exits 1 if any.
 #                                  --alert also pipes the text to policy.alert_cmd (hourly timer)
-#   install-timers                write and enable systemd user timers for both slots, the
+#   install-timers [--managed-host] write and enable systemd user timers for both slots, the
 #                                  hourly health check, and OnFailure alerts for both run units;
 #                                  with a scan: section in the manifest, the scan timer too
 #   scan [--new] [--json]         every open issue and PR in the repositories you own, reach
@@ -62,6 +62,8 @@
 #                                 manifest task (state/run-selections/); refused (writes-disabled)
 #                                 unless state/fleet-writes.enabled passes. It STARTS NOTHING:
 #                                 no run, no queue entry, and the scheduler never reads it
+#   managed-run <start|stop|list|status|recover>
+#                                 local managed host-run prototype, with JSON results
 #   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
 #   select cancel <id> --operator O
 #                                 the selection's own operator withdraws it (idempotent)
@@ -865,6 +867,7 @@ main() {
     doctor)   cmd_doctor "$@" ;;
     health)   cmd_health "$@" ;;
     install-timers) cmd_install_timers "$@" ;;
+    managed-run) exec /usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" "$@" ;;
     install-statusline) cmd_install_statusline "$@" ;;
     reports)  cmd_reports "$@" ;;
     evidence) exec python3 "${MEUTE_ROOT}/lib/evidence.py" "$@" ;;
