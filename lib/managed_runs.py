@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -56,12 +57,17 @@ def database(*, readonly=False):
                 phase TEXT NOT NULL, created INTEGER NOT NULL, manifest TEXT NOT NULL,
                 policy TEXT NOT NULL, launch_hash TEXT, invocation TEXT, cgroup TEXT,
                 hierarchy TEXT, exit_code INTEGER, proof TEXT,
+                scratch_pending INTEGER NOT NULL DEFAULT 0,
                 reason TEXT
             );
             CREATE TABLE IF NOT EXISTS requests (
                 id TEXT PRIMARY KEY, target TEXT NOT NULL, run_id TEXT NOT NULL
             );
         """)
+        with write(db):
+            if not any(column["name"] == "scratch_pending"
+                       for column in db.execute("PRAGMA table_info(runs)")):
+                db.execute("ALTER TABLE runs ADD COLUMN scratch_pending INTEGER NOT NULL DEFAULT 0")
         yield db
 
 
@@ -85,6 +91,7 @@ def view(row):
     return {key: row[key] for key in
             ("id", "origin", "slot", "phase", "created", "exit_code", "reason")} | {
         "proof": json.loads(row["proof"]) if row["proof"] else None,
+        "scratch_cleanup_pending": "scratch_pending" in row.keys() and bool(row["scratch_pending"]),
         "can_stop": row["phase"] in {"launching", "running"} and row["exit_code"] is None,
     }
 
@@ -249,7 +256,9 @@ def worker(db, run_id):
         db.execute("""UPDATE runs SET phase='running', invocation=?, cgroup=?, hierarchy=?,
                        launch_hash=NULL, reason=NULL
                        WHERE id=?""", (invocation, cgroup, cgroup_hierarchy(), run_id))
-    env = dict(os.environ, MEUTE_MANIFEST=row["manifest"], POLICY_OVERRIDE_FILE=row["policy"])
+    temp_parent = STATE / "managed-runs" / "tmp" / run_id
+    env = dict(os.environ, MEUTE_MANIFEST=row["manifest"], POLICY_OVERRIDE_FILE=row["policy"],
+               MEUTE_MANAGED_RUN_ID=run_id, MEUTE_TMPDIR=str(temp_parent))
     env.pop("CREDENTIALS_DIRECTORY", None)
     code = subprocess.run(args, env=env).returncode
     with write(db):
@@ -349,6 +358,41 @@ def recover(db):
         except BlockingIOError:
             return
         recover_locked(db)
+        cleanup_scratch(db)
+
+
+def cleanup_scratch(db):
+    pending = db.execute("SELECT id FROM runs WHERE scratch_pending=1").fetchall()
+    if not pending:
+        return
+    with (STATE / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        for row in pending:
+            run_id = row["id"]
+            if not selections.ID_RE.fullmatch(run_id):
+                continue
+            tree = ROOT / ".worktrees" / f".managed-{run_id}"
+            temp_parent = STATE / "managed-runs" / "tmp" / run_id
+            try:
+                if tree.is_symlink() or temp_parent.is_symlink():
+                    continue
+                if tree.exists():
+                    subprocess.run([
+                        "/bin/bash", "-c",
+                        'source "$1"; note() { printf "%s\\n" "$*" >&2; }; '
+                        '_sweep_mine "$2" && _sweep_worktree "$2" exact',
+                        "cleanup", str(ROOT / "lib" / "sweep.sh"), str(tree),
+                    ], check=True, timeout=8)
+                if temp_parent.exists():
+                    shutil.rmtree(temp_parent)
+                if not tree.exists():
+                    with write(db):
+                        db.execute("UPDATE runs SET scratch_pending=0 WHERE id=?", (run_id,))
+            except (OSError, subprocess.SubprocessError):
+                continue  # Leave the obligation durable for the next recovery pass.
 
 
 def recover_locked(db):
@@ -388,10 +432,11 @@ def recover_locked(db):
                 phase = "unconfirmed"
         if phase != row["phase"] or reason != row["reason"]:
             with write(db):
-                db.execute("""UPDATE runs SET phase=?, reason=?, proof=? WHERE id=? AND phase=?
-                              AND exit_code IS ?""",
+                db.execute("""UPDATE runs SET phase=?, reason=?, proof=?, scratch_pending=?
+                              WHERE id=? AND phase=? AND exit_code IS ?""",
                            (phase, reason, json.dumps(proof) if proof else None,
-                            row["id"], row["phase"], row["exit_code"]))
+                            int(phase in {"finished", "stopped"}), row["id"], row["phase"],
+                            row["exit_code"]))
 
 
 def main():

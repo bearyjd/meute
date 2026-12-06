@@ -1,4 +1,5 @@
 """Regression checks for the host-run state machine without a user manager."""
+import fcntl
 import sys
 import tempfile
 import unittest
@@ -94,3 +95,23 @@ class ManagedRunsTests(unittest.TestCase):
             result = managed.view(managed.run_row(db, run_id))
         self.assertEqual(result["phase"], "stopped")
         self.assertEqual(result["proof"], proof)
+
+    def test_scratch_cleanup_is_durable_while_fleet_lock_is_busy(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='stopped', scratch_pending=1 WHERE id=?",
+                           (run_id,))
+            target = self.state / "managed-runs" / "tmp" / run_id
+            target.mkdir(parents=True)
+            other = target.with_name("unrelated")
+            other.mkdir()
+            with (self.state / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                managed.recover(db)
+                self.assertTrue(managed.view(managed.run_row(db, run_id))["scratch_cleanup_pending"])
+                self.assertTrue(target.exists())
+            managed.recover(db)
+            self.assertFalse(managed.view(managed.run_row(db, run_id))["scratch_cleanup_pending"])
+            self.assertFalse(target.exists())
+            self.assertTrue(other.exists())

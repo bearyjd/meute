@@ -507,7 +507,12 @@ run_entry() {
   # to be the worktree, not the repo it was cut from -- the first
   # market-comparison run had every Read/Glob of the original path denied.
   # Fixed here rather than at the call site because it is deterministic.
-  WORKTREE="${WORKTREE_DIR}/${repo}-${task}-${DATE}.$$"
+  if [[ -n "${MEUTE_MANAGED_RUN_ID:-}" ]]; then
+    [[ "$MEUTE_MANAGED_RUN_ID" =~ ^[0-9a-f]{32}$ ]] || die "invalid managed run id"
+    WORKTREE="${WORKTREE_DIR}/.managed-${MEUTE_MANAGED_RUN_ID}"
+  else
+    WORKTREE="${WORKTREE_DIR}/${repo}-${task}-${DATE}.$$"
+  fi
   # Inside the container the scratch tree is mounted at /work, so that is
   # what the prompt must call "checked out at": a host path the agent cannot
   # reach would fail every Read the template asks for.
