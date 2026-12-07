@@ -35,7 +35,7 @@ class ManagedRunsTests(unittest.TestCase):
             first = managed.launch(db, slot="daily")["id"]
             second = managed.launch(db, slot="weekly")["id"]
             self.assertEqual(managed.request_stop(db, first, "local", "stop-test")["phase"],
-                             "stopping")
+                             "stopped")
         with managed.database() as db:
             with self.assertRaisesRegex(managed.Refused, "key-conflict"):
                 managed.request_stop(db, second, "local", "stop-test")
@@ -263,3 +263,58 @@ class BoundedListingTests(unittest.TestCase):
                 with self.assertRaises(managed.Refused):
                     managed.list_runs(db, bad)
             self.assertEqual(managed.list_runs(db, 200)["runs"], [])
+
+
+class QuickStopTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(managed, "STATE", Path(temp.name) / "state"))
+        self.spawn = self.enterContext(patch.object(managed.subprocess, "run"))
+
+    def test_stop_before_any_admission_closes_without_a_hold(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            result = managed.request_stop(db, run_id, "local", "stop-test")
+            self.assertEqual(result["phase"], "stopped")
+            self.assertFalse(result["fleet_hold"])
+            self.assertEqual(result["proof"]["evidence"], "admission-closed")
+            self.assertIsNone(managed.held_run(db))
+            self.assertIsNone(managed.run_row(db, run_id)["launch_hash"])
+            replay = managed.request_stop(db, run_id, "local", "stop-test")
+            self.assertEqual(replay["phase"], "stopped")
+            # A late worker is refused before it does any work.
+            with patch.object(managed.subprocess, "run") as runner:
+                with patch.object(managed, "show_unit", return_value={
+                        "InvocationID": "x", "MainPID": str(managed.os.getpid()),
+                        "ControlGroup": "/c"}):
+                    with patch.dict(managed.os.environ, {"INVOCATION_ID": "x"}):
+                        with patch.object(managed.Path, "read_text", return_value="0::/c"):
+                            with patch.object(managed.Path, "is_file", return_value=True):
+                                with patch.object(managed.Path, "read_bytes", return_value=b"n"):
+                                    with patch.dict(managed.os.environ, {"CREDENTIALS_DIRECTORY": "/x"}):
+                                        self.assertEqual(managed.worker(db, run_id), 0)
+            runner.assert_not_called()
+            self.assertNotEqual(managed.launch(db, slot="daily")["id"], run_id)
+
+    def test_stop_after_admission_or_different_boot_or_machine_keeps_the_hold(self):
+        for column, value in (("invocation", "inv"), ("cgroup", "/c"), ("boot", "old"),
+                              ("machine", "f" * 64)):
+            with self.subTest(column=column), managed.database() as db:
+                run_id = managed.launch(db, slot="daily")["id"]
+                with managed.write(db):
+                    db.execute(f"UPDATE runs SET {column}=? WHERE id=?", (value, run_id))
+                with patch.object(managed, "stop_unit"):
+                    result = managed.request_stop(db, run_id, "local", f"stop-{column}")
+                self.assertEqual(result["phase"], "stopping")
+                self.assertEqual(managed.held_run(db), run_id)
+                with managed.write(db):
+                    db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def test_running_run_still_goes_through_stopping(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='running', invocation='i', cgroup='/c'")
+            self.assertEqual(managed.request_stop(db, run_id, "local", "stop-run")["phase"],
+                             "stopping")

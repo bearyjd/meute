@@ -355,6 +355,14 @@ def worker(db, run_id):
     return code if code >= 0 else 1
 
 
+def never_admitted(row):
+    try:
+        return (row["invocation"] is None and row["cgroup"] is None
+                and drained_evidence(row) == "admission-closed")
+    except (Refused, OSError):
+        return False
+
+
 def request_stop(db, run_id, operator, key):
     binding = request_id(operator, "run.stop", key)
     with write(db):
@@ -362,7 +370,18 @@ def request_stop(db, run_id, operator, key):
             row = run_row(db, run_id)
             db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, run_id, run_id))
             if row["phase"] in {"launching", "running"} and row["exit_code"] is None:
-                db.execute("UPDATE runs SET phase='stopping', reason=NULL WHERE id=?", (run_id,))
+                if row["phase"] == "launching" and never_admitted(row):
+                    # Same evidence the reconcile path accepts as admission-closed:
+                    # no worker has been admitted, and leaving `launching` in this
+                    # transaction makes any late worker return before doing work.
+                    proof = {"evidence": "admission-closed", "operator": operator,
+                             "observed_at": int(time.time())}
+                    db.execute("""UPDATE runs SET phase='stopped', reason=NULL, proof=?,
+                                  launch_hash=NULL WHERE id=? AND phase='launching'""",
+                               (json.dumps(proof), run_id))
+                else:
+                    db.execute("UPDATE runs SET phase='stopping', reason=NULL WHERE id=?",
+                               (run_id,))
     if run_row(db, run_id)["phase"] == "stopping":
         try:
             subprocess.run(["systemd-run", "--user", "--quiet", "--no-block", "--collect",
