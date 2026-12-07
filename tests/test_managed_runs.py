@@ -206,3 +206,60 @@ class ManagedRunsTests(unittest.TestCase):
                     db.execute("UPDATE runs SET phase='unconfirmed', reconciliation=? WHERE id=?",
                                (record, run_id))
                 self.assertEqual(managed.held_run(db), run_id)
+
+
+class BoundedListingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(managed, "STATE", Path(temp.name) / "state"))
+        self.enterContext(patch.object(managed.subprocess, "run"))
+
+    def seed(self, db, phase, created, run_id, **extra):
+        with managed.write(db):
+            db.execute("""INSERT INTO runs (id, origin, slot, operator, boot, phase, created,
+                          manifest, policy, reconciliation) VALUES (?, 'scheduled', 'daily',
+                          'local', 'b', ?, ?, 'm', 'p', ?)""",
+                       (run_id, phase, created, extra.get("reconciliation")))
+
+    def test_live_and_held_runs_are_always_listed_and_do_not_use_the_limit(self):
+        with managed.database() as db:
+            for index in range(30):
+                self.seed(db, "finished", 1000 + index, f"{index:032x}")
+            for index, phase in enumerate(("launching", "running", "stopping", "unconfirmed")):
+                self.seed(db, phase, 1 + index, f"{0xaa0 + index:032x}")
+            result = managed.list_runs(db, 5)
+        phases = [run["phase"] for run in result["runs"]]
+        self.assertEqual(len(result["runs"]), 9)
+        for phase in ("launching", "running", "stopping", "unconfirmed"):
+            self.assertIn(phase, phases)
+        self.assertEqual(phases.count("finished"), 5)
+        self.assertTrue(result["truncated"])
+        # The newest finished runs are the ones kept, newest first.
+        self.assertEqual([run["created"] for run in result["runs"]][:5], [1029, 1028, 1027, 1026, 1025])
+
+    def test_truncated_is_false_when_everything_fits(self):
+        with managed.database() as db:
+            for index in range(3):
+                self.seed(db, "stopped", 10 + index, f"{index:032x}")
+            self.assertEqual(managed.list_runs(db, 3)["truncated"], False)
+            self.assertEqual(len(managed.list_runs(db, 3)["runs"]), 3)
+            self.assertEqual(managed.list_runs(db, 2)["truncated"], True)
+
+    def test_reconciled_unconfirmed_runs_remain_listed(self):
+        record = '{"operator": "op", "evidence": "cgroup-drained", "observed_at": 1}'
+        with managed.database() as db:
+            self.seed(db, "unconfirmed", 1, "a" * 32, reconciliation=record)
+            for index in range(3):
+                self.seed(db, "finished", 100 + index, f"{index:032x}")
+            ids = [run["id"] for run in managed.list_runs(db, 1)["runs"]]
+        self.assertIn("a" * 32, ids)
+
+    def test_limit_is_validated_and_missing_database_is_empty(self):
+        with managed.database(readonly=True) as db:
+            self.assertEqual(managed.list_runs(db), {"runs": [], "truncated": False})
+        with managed.database() as db:
+            for bad in (0, 201, -1, "5", True, None):
+                with self.assertRaises(managed.Refused):
+                    managed.list_runs(db, bad)
+            self.assertEqual(managed.list_runs(db, 200)["runs"], [])

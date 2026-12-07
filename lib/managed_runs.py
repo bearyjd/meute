@@ -147,6 +147,28 @@ def view(row):
     }
 
 
+LIST_DEFAULT = 50
+LIST_MAX = 200
+# Phases a client must always see: every run that is or may be doing work, and
+# every run whose hold state is still open or recorded as unconfirmed.
+ALWAYS_LISTED = ("launching", "running", "stopping", "unconfirmed")
+
+
+def list_runs(db, limit=LIST_DEFAULT):
+    """Bounded listing: all live/held runs plus the newest others up to limit."""
+    if type(limit) is not int or not 1 <= limit <= LIST_MAX:
+        raise Refused(f"limit must be an integer from 1 to {LIST_MAX}")
+    if db is None:
+        return {"runs": [], "truncated": False}
+    marks = ", ".join("?" for _ in ALWAYS_LISTED)
+    live = db.execute(f"SELECT * FROM runs WHERE phase IN ({marks})", ALWAYS_LISTED).fetchall()
+    others = db.execute(f"""SELECT * FROM runs WHERE phase NOT IN ({marks})
+                            ORDER BY created DESC, id LIMIT ?""",
+                        (*ALWAYS_LISTED, limit + 1)).fetchall()
+    rows = sorted(live + others[:limit], key=lambda row: (-row["created"], row["id"]))
+    return {"runs": [view(row) for row in rows], "truncated": len(others) > limit}
+
+
 def request_id(operator, operation, key):
     if not receipts.OPERATOR_RE.fullmatch(operator) or not receipts.KEY_RE.fullmatch(key):
         raise Refused("invalid operator or request key")
@@ -569,7 +591,8 @@ def main():
     for action in (start, stop, reconcile_cli):
         action.add_argument("--operator", default="local")
         action.add_argument("--key", required=True)
-    actions.add_parser("list")
+    listing = actions.add_parser("list")
+    listing.add_argument("--limit", type=int, default=LIST_DEFAULT)
     status = actions.add_parser("status")
     status.add_argument("run_id")
     actions.add_parser("recover")
@@ -608,8 +631,7 @@ def main():
             elif args.action == "status":
                 result = view(run_row(db, args.run_id))
             elif args.action == "list":
-                result = [] if db is None else [
-                    view(row) for row in db.execute("SELECT * FROM runs ORDER BY created DESC")]
+                result = list_runs(db, args.limit)
             else:
                 if args.runtime_limit <= 0:
                     raise Refused("runtime limit must be positive")
