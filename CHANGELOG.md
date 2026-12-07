@@ -1,0 +1,268 @@
+# Changelog
+
+All notable changes to Meute, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+**There are no tagged releases and no GitHub releases.** `main` is the only
+line of development (302 commits, 2026-08-28 to 2026-12-06, 86 merged pull
+requests at the time of writing). The milestones below are not versions: they
+are date ranges grouped by theme, reconstructed from `git log` and the merged
+pull request titles and descriptions. Dates are the PR merge date (UTC). `#N` is
+a pull request on `bearyjd/meute`. Entries say what changes for the operator;
+where a PR description did not say, the entry stays at what the title says.
+
+Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## [Unreleased]
+
+Nothing on `main` after the last milestone below (`ea5b0d8`, 2026-12-06).
+Work that exists only on unmerged branches is not listed here; see
+[docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Milestone 7: scan, GitHub triage, hardening (2026-11-29 .. 2026-12-06)
+
+### Added
+- `meute scan`: a deterministic, model-free scanner for open issues and PRs from
+  other people across every repository the token can see. Ledger in
+  `state/scan.json`; `--new`, `--json`, `--notify`; `scan:` manifest section,
+  scan timer under `install-timers`, health and doctor checks;
+  `scan.own_logins` treats your other accounts as "us" (#86).
+- Early GitHub triage: an opt-in `triage:` manifest entry puts one account-wide
+  `gh-triage` run at the head of the daily queue and files the issues and PRs
+  that need a human as findings. The runner collects the data with fixed
+  read-only `gh` calls (`lib/gh_triage.py`) and the model only reads it (#80).
+- `account: <login>` on the `triage:` entry pins which GitHub account is read,
+  using that account's token for the collector's own calls only (#84).
+- `meute select stage|show|cancel`: immutable run selections under
+  `state/run-selections/`. Staging starts nothing and is refused unless
+  `state/fleet-writes.enabled` passes (#79).
+
+### Changed
+- The community stages no longer run `gh` themselves: no stock tier or task has
+  a `gh` allow rule; the runner collects GitHub data and the model reads it (#81).
+- `meute web` GET routes now require the access token; the front page and static
+  assets and the Fleet listener are unchanged (#89).
+- `meute web` no longer sets or accepts a session cookie. The page keeps the
+  token in the tab's `sessionStorage` and sends it as a header, so a new tab
+  needs the startup link again (#91, item D of issue #90).
+- `claude` receives its prompt on stdin instead of as an argument, so it is not
+  readable from `/proc/<pid>/cmdline` (#85, refs #51).
+
+### Security
+- Stock allow lists no longer name `git status`, `diff`, `log` or `show`, because
+  an allow rule for those also approves `--output` to any path (#82).
+- `meute scan` disables core dumps before it holds a token (#86).
+
+### Fixed
+- An absolute `etiquette:` path reached the engine as "no etiquette file"; all
+  of `state/` is now gitignored except its tracked placeholder; a flaky week
+  test; the triage footer (#83).
+- `meute scan`: a ledger whose `seq` is below an item revision is refused on
+  load; command tests pass with a space in `TMPDIR` (#88).
+
+### Internal
+- Milestone delivery playbook runbook, `docs/MILESTONE-PLAYBOOK.md` (#76).
+
+## Milestone 6: evidence, readiness and the Fleet surface (2026-11-23 .. 2026-11-28)
+
+### Added
+- `audit-intent`: an opt-in, read-only weekly task comparing documented and
+  planned features with entry points, configuration, tests and recorded
+  evidence at a pinned revision; off by default in `meute discover` and portfolio
+  planning (#63). Optional pinned claim list (`--audit-claims`) with stable claim
+  IDs (#67).
+- `meute evidence export`: bounded, versioned local snapshot built from an
+  operator-issued task binding, a native report and a completed runner log (#66),
+  with native run provenance (`--record-evidence`, `--product-task`) for one
+  explicitly selected read-only run (#68).
+- `meute readiness validate RECORD --owner-policy POLICY`: read-only check that
+  a readiness record, the operator policy, the enrolled checkout and the exact
+  branch ref agree (#71), extended in 4.2 to evaluate findings and evidence and
+  return structured per-check status; exit codes stay 0/1/2, output JSON
+  (#73, follow-up #74).
+- Durable decision receipts for `meute resolve -f` and `meute dismiss -f`
+  (`--request-key`, `--expected-revision`, `--operator`): revision-checked,
+  idempotent under lost replies. Without `--request-key` the legacy commands are
+  unchanged (#75, roadmap 3.1a).
+- Web inbox Resolve and Dismiss are durable: `POST /api/act` requires
+  `request_key` and `expected_revision` and returns 409 on a stale revision or
+  a conflicting key (#78, roadmap 3.1b; supersedes #77).
+- Opt-in managed Fleet read surface: a disposable loopback launcher
+  (`meute web --fleet-finding REPO/REPORT#N`, as it stands on `main`) that serves the controller status
+  and one configured finding read-only (#72).
+
+### Changed
+- Staged Fleet Run actions use a strict staged source across daily and weekly
+  slots and stay out of the configured-repo queue (#64).
+- The `doc-regen` README catalogue entry now says it corrects source-backed
+  factual errors and preserves authored prose (#70).
+
+### Security
+- Fleet bootstrap credentials stay out of request logs: only recognised method,
+  route and status are logged (#65).
+
+### Fixed
+- Browser smoke-test failures now report backend, exit status, missing
+  readiness beacons and client error count, without request URLs or raw browser
+  output (#69).
+- Readiness 4.2 follow-up: README wording, blob bytes, list-item table rows (#74).
+
+## Milestone 5: resilience and operations (2026-11-09 .. 2026-11-20)
+
+A run of fixes and additions from the resilience plan (items named P0.x, P1.x,
+P2.x in the PR descriptions), plus the real web page.
+
+### Added
+- `meute web` serves a real HTML page (stdlib `http.server`, no new
+  dependencies) with Findings, Drafts and Reports tabs and a Run tab (Plan, tick,
+  Enqueue, Start, live progress, Stop) instead of the Textual app in a browser;
+  `meute tui` is unchanged (#32). The Run tab drives `meute drain` (#58); the web
+  plan scan is a background job, no more 502 on slow portfolios (#59).
+- `meute drain <daily|weekly>`: run a slot unforced, fire after fire, until a
+  rotation is done or a fire declines (#55); `run.sh` gains `--wait-lock`,
+  `--source plan|staged|manifest` and `--once` (#52).
+- `meute health` with an alert hook (`policy.alert_cmd`), an hourly health timer
+  and `OnFailure` alert units (#62).
+- Host-health gate: runs skip on high load per CPU or low free disk
+  (`policy.max_load_per_cpu`, `policy.min_free_mb`; `--ignore-load` for forced
+  runs) (#57).
+- `meute policy set|show|clear`: quota and budget overrides that expire (#47).
+- `--strict-exit` / `MEUTE_STRICT_EXIT=1`: `run.sh` exit status names the
+  outcome (#39).
+- Finding fingerprints and inherited decisions, so a repeat audit does not raise
+  a dismissed item again (#46); `meute findings verify|claim`, `superseded`
+  state and `--json` (#54).
+- Quota snapshot age in the subscription gate and in `meute status` (#53).
+- Safe and targeted `plan --enqueue` (`--append`, `--replace`) and a plan
+  identity cache (#50).
+- Scope containment: `meute drain` and web-run items run in a named transient
+  user scope (#60).
+- Startup sweep of stale worktrees, scratch branches and temp dirs (#61).
+- Real-browser smoke test via ready/error beacons (#49).
+
+### Changed
+- `meute web` hands out the token by startup link and cookie rather than
+  embedding it in any `GET /`; requests have a socket timeout and a thread cap
+  (#45; the cookie was removed again in #91).
+- `meute findings` and `meute status` run in one process instead of spawning
+  per report (#34).
+- Unknown keys under `policy:` produce a warning in `run.sh --validate` and
+  `meute doctor` (#56).
+
+### Security
+- `umask 077` for `run.sh`, `meute` and the web server; redaction; a doctor
+  check for credentials embedded in a git remote (#48).
+
+### Fixed
+- Engine and quota probes no longer inherit the run lock (#33).
+- A write to the manifest is atomic (#36).
+- Every exit writes exactly one `state/log` line with a reason code (#37).
+- The status-line capture cleans its temp file (#38).
+- Run-scoped temp dir under `state/`, cleaned on every exit (#40).
+- Quota probes are time-bounded; generated units carry Nice/IO/CPU/Timeout
+  settings (#41).
+- An invalid staged plan is quarantined instead of stopping the fleet (#42).
+- Read-modify-write of `state/` key-value files is locked (#44).
+
+### Internal
+- CI runs the shell and unit suites on push and PR (#35).
+- `actions/checkout` to v7 (#43). Renovate configured (#26, merged 2026-11-09).
+
+## Milestone 4: container review and publish, PRP-004 phases 1 to 2 (2026-09-22 .. 2026-09-30)
+
+PRP-004 Phases 3 to 7 (Codex observation, review stage, publish, GitHub MCP,
+Fable spec stage) were not built; see the roadmap.
+
+### Added
+- PRP-004 phase 1: the schema for the container path: manifest fields `runtime`,
+  `image: {tag, digest}`, `network`, `push`, `auto_merge`, plus log columns (#23).
+- PRP-004 phase 2a: `lib/container.sh`, the self-contained scratch clone and
+  `meute container probe <repo>` (#27). `meute image bump <repo>`, which pins
+  an image digest into `repos.local.yaml`, arrives with the phase 1 schema (#23).
+- PRP-004 phase 2b: the engine runs inside the container boundary and the
+  phase 1 abort is removed, so a timer fire can dispatch a container for a repo
+  with `runtime: container`; `state/log` carries `runtime`, `image`, `stage` (#28).
+- Claude in a container authenticates only through the `atelier-claude-token`
+  podman secret; its absence is a refusal, not a fallback (#29).
+
+### Fixed
+- `status=error detail=success` is no longer logged for a claude failure with no
+  API status; LFS repositories work on a host without git-lfs (#30).
+- The ignore rules cover every copy of the private manifest, not two names (#24).
+
+### Internal
+- Audit of the cross-provider dispatch PRP, filed as PRP-004 (`AUDIT.md`) (#22);
+  Atelier pin verified against a real image (#25).
+- `meute status`, `discover`, `doctor`, `timers` and `statusline` moved out of
+  `bin/meute` into `lib/` (#21).
+
+## Milestone 3: portfolio plan and triage inbox (2026-09-07 .. 2026-09-20)
+
+### Added
+- The triage inbox, PRP-003 screen 1: `meute tui` in the terminal and `meute web`
+  in a browser (Textual app and `textual-serve`); promote, dismiss, resolve;
+  `meute branches --json` (#19).
+- `meute plan`: portfolio inventory with explicit read-only staging (#20).
+
+### Internal
+- Docs: suggest-features proven live; first run found and fixed real data loss
+  (#18).
+
+## Milestone 2: fleet manifest, policy and tasks (2026-09-01 .. 2026-09-06)
+
+### Added
+- Tier-2 tasks: `architecture-review` (#5) and `market-comparison`, on a new
+  web-reaching tier (#6); `suggest-features`, with findings keyed on content
+  rather than one task name (#15).
+- `meute discover [dir]`: scan a directory and add repos interactively (#7).
+- `meute resolve`: record a finding fixed directly, not promoted (#8).
+- A blocked run can say why, not just that it was blocked (#9).
+- `worktree_files`: carry gitignored build plumbing into worktrees (#14).
+- Timer cadence comes from the manifest (`policy.daily_calendar`) rather than a
+  constant in `install-timers` (#16).
+
+### Changed
+- The quota gate now measures the subscription pool it exists for (#12).
+
+### Fixed
+- The unit `PATH` is derived from what the manifest needs, not a fixed list (#3),
+  keeping the caller's own precedence (#4), and from every allowlist level (#11).
+- `meute promote` warns when the repo has no task to draft the ticket (#2).
+- The `quota-llm-usage-tracker` adapter defaulted to the wrong port (#1).
+- The tests are hermetic against an ambient `MEUTE_ROOT` (#10).
+- Web tools are allowed under `dontAsk`, and the agent is told where it is (#13).
+- `discover` records the repo's real default branch rather than the checked-out
+  one (#17).
+
+## Milestone 1: foundations, runner and timers (2026-08-28 .. 2026-08-31)
+
+About 28 commits straight to `main` (dated by commit), before pull requests were used. Reconstructed
+from commit subjects only.
+
+### Added
+- The fleet runner, `bin/run.sh`, PRP-001 phase 1: one queue item per invocation
+  (e555321). `bin/meute` review CLI with report lifecycle and `promote` (67a6acb);
+  the tier-3 `draft-ticket` template (319b2d6); tier-1 maintenance templates
+  (lint, docs, deps, conventions) (d0ecf0c); the community track `scout`,
+  `reproduce`, `draft` with an enforced agent gate (d21cf2d).
+- `meute doctor`, which checks the fleet against cron's real environment (56babfb).
+- Private fleet config via `repos.local.yaml` (0d27b71).
+- Self-budget quota source (daadcfc); weekly ceiling declared in the manifest,
+  not the crontab (2ed324b).
+- Scheduling through systemd user timers where cron does not exist (22f491d).
+- `meute branches --prune`, by content rather than by ancestry (e9a0181);
+  findings, not reports, are what is triaged (f2b7cad).
+- `meute pause` / `resume` (3c9540c); auto-pause on a real provider rate limit
+  (8cafa4c).
+- Write tiers must mutate their own guards (b032d49).
+
+### Fixed
+- The quota gate fails closed and says when it is only a stub (4b9229d).
+- Fleet output is never published: `reports/` and fleet state are gitignored
+  (30952ce).
+- Timer checks assert a timer will fire, not just that it is enabled (cb76b20).
+- A tier-3 ticket is retired once it has produced a branch (59754a5); the weekly
+  ceiling was recalibrated against real cost (a6338ef); `doctor` checked binaries
+  against a PATH nothing used (cf52879).
+
+Docs filed in this period: PRP-001 (accepted for phase 1), PRP-002 (proposed,
+gated on a measurement) and PRP-003 (screen 1 later built in Milestone 3).
