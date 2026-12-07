@@ -65,6 +65,10 @@
 #                                 no run, no queue entry, and the scheduler never reads it
 #   managed-run <start|stop|list|status|reconcile|recover>
 #                                 local managed host-run prototype, with JSON results
+#   managed-token create --operator N --scopes read,start,stop,reconcile --credentials FILE [--plaintext-file F]
+#   managed-token check --browser FILE --paseo FILE
+#                                 issue a managed API token (prints it once) / verify the
+#                                 browser and Paseo credential files share none
 #   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
 #   select cancel <id> --operator O
 #                                 the selection's own operator withdraws it (idempotent)
@@ -90,9 +94,9 @@
 #                                  --json prints the inventory and ranking as one JSON object
 #                                  defaults to this checkout's parent directory
 #   tui                           the triage inbox, in the terminal (PRP-003 screen 1)
-#   web [--host H] [--port P] [--insecure-public] [--managed-credentials FILE]
+#   web [--host H] [--port P] [--insecure-public] [--managed-credentials FILE [--distinct-from PASEO_FILE]]
 #                                  the inbox in a browser; loopback by default
-#   web --paseo-managed-credentials FILE
+#   web --paseo-managed-credentials FILE [--distinct-from BROWSER_FILE]
 #                                  the managed API on an owner-only Unix socket
 #   web --fleet-finding REPO/REPORT#N [--port P]
 #                                  a read-only Fleet view for an authenticated gateway
@@ -829,7 +833,7 @@ cmd_tui() {
 # acknowledgement. The server only accepts requests whose Host header is the
 # bound host:port, so a non-loopback bind must use the address the browser uses.
 cmd_web() {
-  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials=""
+  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials="" distinct_from=""
   while (( $# )); do
     case "$1" in
       --host) (( $# >= 2 )) || die "web: --host needs a value"; host="$2"; [[ "$host" != --* ]] || die "web: --host needs a value, got '${host}'"; shift ;;
@@ -837,6 +841,7 @@ cmd_web() {
       --insecure-public) insecure_public=1 ;;
       --managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --managed-credentials needs a file"; managed_credentials="$2"; shift ;;
       --paseo-managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --paseo-managed-credentials needs a file"; paseo_credentials="$2"; shift ;;
+      --distinct-from) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --distinct-from needs a file"; distinct_from="$2"; shift ;;
       --fleet-finding) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --fleet-finding needs a repo/report#number"; fleet_finding="$2"; shift ;;
       *) die "web: unknown argument $1" ;;
     esac
@@ -847,7 +852,9 @@ cmd_web() {
   if [[ -n "$paseo_credentials" ]]; then
     [[ "$host" == "127.0.0.1" && "$port" == "8642" && -z "$fleet_finding$managed_credentials" ]] && (( ! insecure_public )) \
       || die "web: the private Paseo listener runs separately from the browser"
-    exec python3 "${MEUTE_ROOT}/tui/webserver.py" --paseo-managed-credentials "$paseo_credentials"
+    local -a distinct_args=()
+    [[ -z "$distinct_from" ]] || distinct_args+=(--distinct-from "$distinct_from")
+    exec python3 "${MEUTE_ROOT}/tui/webserver.py" --paseo-managed-credentials "$paseo_credentials" "${distinct_args[@]}"
   fi
   if [[ -n "$managed_credentials" ]]; then
     [[ "$host" == "127.0.0.1" && -z "$fleet_finding" ]] && (( ! insecure_public )) \
@@ -872,6 +879,7 @@ cmd_web() {
   note "starting the inbox: open the link printed below, it carries the access token (Ctrl-C to stop)"
   local -a managed_args=()
   [[ -z "$managed_credentials" ]] || managed_args+=(--managed-credentials "$managed_credentials")
+  [[ -z "$distinct_from" ]] || managed_args+=(--distinct-from "$distinct_from")
   exec python3 "${MEUTE_ROOT}/tui/webserver.py" --host "$host" --port "$port" "${managed_args[@]}"
 }
 
@@ -884,6 +892,7 @@ main() {
     health)   cmd_health "$@" ;;
     install-timers) cmd_install_timers "$@" ;;
     managed-run) exec /usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" "$@" ;;
+    managed-token) exec python3 "${MEUTE_ROOT}/tui/managed_token.py" "$@" ;;
     install-statusline) cmd_install_statusline "$@" ;;
     reports)  cmd_reports "$@" ;;
     evidence) exec python3 "${MEUTE_ROOT}/lib/evidence.py" "$@" ;;

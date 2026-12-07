@@ -280,6 +280,18 @@ def get_run_status(h: "Handler", query: dict) -> None:
 
 
 MANAGED_PATH = "/api/v1/managed/"
+
+
+def list_limit(h: "Handler") -> int:
+    # Blank values count: "limit=" is invalid, not the default.
+    values = parse_qs(urlsplit(h.path).query, keep_blank_values=True).get("limit")
+    if values is None:
+        return managed_web.LIST_DEFAULT
+    if (len(values) != 1 or not re.fullmatch(r"[0-9]{1,4}", values[0])
+            or not 1 <= int(values[0]) <= managed_web.LIST_MAX):
+        raise BadRequest(f"limit must be an integer from 1 to {managed_web.LIST_MAX}")
+    return int(values[0])
+
 MANAGED_ROUTES = {
     ("GET", "session"): None,
     ("GET", "runs"): "read",
@@ -298,21 +310,22 @@ def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
     identity = managed_web.authenticate(h.server.managed_credentials,
                                         h.headers.get("Authorization", ""))
     if identity is None:
-        return h.send_error_json(401, "managed operator credential required")
+        return h.send_error_json(401, "managed operator credential required", "unauthorized")
     operator, scopes = identity
     scope = MANAGED_ROUTES[method, name]
     if scope and scope not in scopes:
-        return h.send_error_json(403, "operator permission required")
+        return h.send_error_json(403, "operator permission required", "permission-denied")
     controller = h.server.managed_controller
     try:
         if name == "session":
-            return h.send_json(200, {"operator": operator, "scopes": sorted(scopes)})
+            return h.send_json(200, {"operator": operator, "scopes": sorted(scopes),
+                                     "api_version": managed_web.API_VERSION})
         if name == "inbox":
             return get_inbox(h, query)
         if name == "finding":
             return get_finding(h, query)
         if name == "runs":
-            return h.send_json(200, {"runs": controller.call("list")})
+            return h.send_json(200, controller.call("list", "--limit", str(list_limit(h))))
         if name == "run":
             values = query.get("id", [])
             if len(values) != 1 or not managed_web.RUN_ID.fullmatch(values[0]):
@@ -435,7 +448,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status: int, obj: object) -> None:
         self.send_bytes(status, json.dumps(obj).encode(), "application/json")
 
-    def send_error_json(self, status: int, message: str) -> None:
+    managed_context = False  # managed API replies always carry a stable "error" code
+
+    def send_error_json(self, status: int, message: str, code: str | None = None) -> None:
+        if self.managed_context:
+            code = code or managed_web.STATUS_CODES.get(status, "unavailable")
+            return self.send_json(status, {"ok": False, "error": code, "message": message})
         self.send_json(status, {"ok": False, "message": message})
 
     def read_json(self) -> object:
@@ -479,7 +497,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         try:
             url = urlsplit(self.path)
-            managed = url.path.startswith(MANAGED_PATH)
+            managed = self.managed_context = url.path.startswith(MANAGED_PATH)
             if not self._guard(method, managed=managed):
                 return self.send_error_json(403, "forbidden")
             if managed:
@@ -597,6 +615,8 @@ class Server(ThreadingHTTPServer):
 
 
 class PaseoHandler(Handler):
+    managed_context = True
+
     def address_string(self):
         return "local socket"
 
@@ -740,6 +760,9 @@ def main() -> None:
                     help="enable managed-run operator controls on 127.0.0.1")
     ap.add_argument("--paseo-managed-credentials", metavar="FILE",
                     help="serve only the managed API on the private Paseo Unix socket")
+    ap.add_argument("--distinct-from", metavar="FILE",
+                    help="refuse to start if this credentials file shares a token digest "
+                         "with the other listener's credentials file")
     args = ap.parse_args()
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
@@ -750,9 +773,15 @@ def main() -> None:
             ap.error("the private Paseo listener runs separately from the browser")
         try:
             credentials = managed_web.load_credentials(args.paseo_managed_credentials)
+            if args.distinct_from:
+                managed_web.require_distinct(credentials, args.distinct_from)
             with make_paseo_server(ROOT, credentials) as server:
                 print(f"meute Paseo managed API on {server.server_address}", flush=True)
-                server.serve_forever()
+                recovery = managed_web.RecoveryLoop(server.managed_controller).start()
+                try:
+                    server.serve_forever()
+                finally:
+                    recovery.stop()
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
         except KeyboardInterrupt:
@@ -762,6 +791,8 @@ def main() -> None:
     try:
         credentials = (managed_web.load_credentials(args.managed_credentials)
                        if args.managed_credentials else None)
+        if credentials and args.distinct_from:
+            managed_web.require_distinct(credentials, args.distinct_from)
         server, token = make_server(args.host, port, finding=args.fleet_finding,
                                     managed_credentials=credentials)
     except ValueError as e:
@@ -776,11 +807,14 @@ def main() -> None:
         print(f"meute managed Fleet on {url}", flush=True)
     else:
         print(f"meute web inbox on {url}?t={token}", flush=True)
+    recovery = managed_web.RecoveryLoop(server.managed_controller).start() if credentials else None
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if recovery:
+            recovery.stop()
         server.server_close()
 
 
