@@ -1,5 +1,7 @@
 """Regression checks for the host-run state machine without a user manager."""
 import fcntl
+import json
+import unittest.mock
 import sys
 import tempfile
 import unittest
@@ -8,6 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import managed_runs as managed
+
+REAL_RESET_FAILED = managed.reset_failed
 
 
 class ManagedRunsTests(unittest.TestCase):
@@ -318,3 +322,147 @@ class QuickStopTests(unittest.TestCase):
                 db.execute("UPDATE runs SET phase='running', invocation='i', cgroup='/c'")
             self.assertEqual(managed.request_stop(db, run_id, "local", "stop-run")["phase"],
                              "stopping")
+
+
+class RetireFailedUnitTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.enterContext(patch.object(managed, "STATE", Path(temp.name) / "state"))
+        self.enterContext(patch.object(managed.subprocess, "run"))
+        self.reset = self.enterContext(patch.object(managed, "reset_failed"))
+        self.proof = {"job": "/job/1", "result": "done", "invocation": "inv", "cgroup_empty": True}
+
+    def stopped_run(self, db):
+        run_id = managed.launch(db, slot="daily")["id"]
+        with managed.write(db):
+            db.execute("""UPDATE runs SET phase='stopping', invocation='inv', cgroup='/c',
+                          hierarchy=? WHERE id=?""", (managed.cgroup_hierarchy(), run_id))
+        with patch.object(managed, "stop_unit", return_value=self.proof):
+            managed.recover_locked(db)
+        return run_id
+
+    def info(self, **fields):
+        return {"LoadState": "loaded", "InvocationID": "inv", "ActiveState": "failed",
+                "MainPID": "0", "Job": "", **fields}
+
+    def pending(self, db, run_id):
+        return managed.run_row(db, run_id)["retire_pending"]
+
+    def test_failed_unit_is_reset_by_exact_name_after_the_proof_is_durable(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("stopped", 1))
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once_with(f"meute-managed-{run_id}.service")
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["phase"], "stopped")
+
+    def test_inactive_unit_is_reset_too(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            with patch.object(managed, "show_unit", return_value=self.info(ActiveState="inactive")):
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once()
+
+    def test_wrong_invocation_is_never_reset(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            with patch.object(managed, "show_unit", return_value=self.info(InvocationID="other")):
+                managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+            self.assertEqual(self.pending(db, run_id), 0)
+
+    def test_proof_without_matching_invocation_is_never_reset(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            with managed.write(db):
+                db.execute("UPDATE runs SET proof=? WHERE id=?",
+                           ('{"invocation": "different"}', run_id))
+            with patch.object(managed, "show_unit") as show:
+                managed.retire_failed_units(db)
+            show.assert_not_called()
+            self.reset.assert_not_called()
+
+    def test_active_unit_is_never_reset(self):
+        for fields in ({"ActiveState": "active"}, {"ActiveState": "deactivating"},
+                       {"MainPID": "42"}, {"Job": "7"}):
+            with self.subTest(fields=fields), managed.database() as db:
+                run_id = self.stopped_run(db)
+                with patch.object(managed, "show_unit", return_value=self.info(**fields)):
+                    managed.retire_failed_units(db)
+                self.reset.assert_not_called()
+                with managed.write(db):
+                    db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def test_reset_error_keeps_outcome_and_retries_from_recover(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            self.reset.side_effect = OSError("bus gone")
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.recover(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("stopped", 1))
+            self.assertEqual(json.loads(row["proof"]), self.proof)
+            self.reset.side_effect = None
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.recover(db)
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(self.reset.call_count, 2)
+
+    def test_unit_already_gone_clears_the_obligation_without_a_reset(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            gone = {"LoadState": "not-found", "InvocationID": "", "ActiveState": "inactive",
+                    "MainPID": "0", "Job": ""}
+            with patch.object(managed, "show_unit", return_value=gone):
+                managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+            self.assertEqual(self.pending(db, run_id), 0)
+
+    def test_only_a_stop_proof_creates_the_obligation(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
+                              hierarchy=?, exit_code=1""", (managed.cgroup_hierarchy(),))
+            with (patch.object(managed, "show_unit", return_value=self.info()),
+                  patch.object(managed, "empty", return_value=True)):
+                managed.recover_locked(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("finished", 0))
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='stopped', retire_pending=1, proof=NULL")
+            managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+
+    def test_reset_failed_calls_only_the_exact_name_over_dbus(self):
+        import types
+        manager = unittest.mock.Mock()
+        bus = unittest.mock.Mock()
+        fake = types.SimpleNamespace(SessionBus=lambda private: bus,
+                                     Interface=lambda obj, name: manager)
+        with patch.dict(sys.modules, {"dbus": fake}):
+            REAL_RESET_FAILED("meute-managed-" + "a" * 32 + ".service")
+        manager.ResetFailedUnit.assert_called_once_with("meute-managed-" + "a" * 32 + ".service", timeout=4)
+        bus.close.assert_called_once()
+
+    def test_old_database_is_migrated_in_place(self):
+        import sqlite3
+        directory = managed.STATE / "managed-runs"
+        directory.mkdir(parents=True)
+        old = sqlite3.connect(directory / "runs.sqlite3")
+        old.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT NOT NULL, "
+                    "operator TEXT NOT NULL, selection TEXT UNIQUE, boot TEXT NOT NULL, phase TEXT NOT NULL, "
+                    "created INTEGER NOT NULL, manifest TEXT NOT NULL, policy TEXT NOT NULL, launch_hash TEXT, "
+                    "invocation TEXT, cgroup TEXT, hierarchy TEXT, exit_code INTEGER, proof TEXT, reason TEXT)")
+        old.execute("INSERT INTO runs VALUES ('a', 'manual', 'daily', 'o', NULL, 'b', 'stopped', 1, 'm', 'p', "
+                    "NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
+        old.commit()
+        old.close()
+        with managed.database() as db:
+            columns = {c["name"] for c in db.execute("PRAGMA table_info(runs)")}
+            self.assertLessEqual({"scratch_pending", "retire_pending", "machine", "reconciliation"}, columns)
+            self.assertEqual(db.execute("SELECT retire_pending FROM runs").fetchone()[0], 0)

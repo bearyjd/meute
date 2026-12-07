@@ -66,6 +66,7 @@ def database(*, readonly=False):
                 policy TEXT NOT NULL, launch_hash TEXT, invocation TEXT, cgroup TEXT,
                 hierarchy TEXT, exit_code INTEGER, proof TEXT,
                 scratch_pending INTEGER NOT NULL DEFAULT 0,
+                retire_pending INTEGER NOT NULL DEFAULT 0,
                 reason TEXT, machine TEXT, reconciliation TEXT
             );
             CREATE TABLE IF NOT EXISTS requests (
@@ -76,6 +77,8 @@ def database(*, readonly=False):
             columns = {column["name"] for column in db.execute("PRAGMA table_info(runs)")}
             if "scratch_pending" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN scratch_pending INTEGER NOT NULL DEFAULT 0")
+            if "retire_pending" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN retire_pending INTEGER NOT NULL DEFAULT 0")
             if "machine" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN machine TEXT")
             if "reconciliation" not in columns:
@@ -513,7 +516,61 @@ def recover(db):
         except BlockingIOError:
             return
         recover_locked(db)
+        retire_failed_units(db)
         cleanup_scratch(db)
+
+
+def reset_failed(name):
+    import dbus
+
+    bus = dbus.SessionBus(private=True)
+    try:
+        service = "org.freedesktop.systemd1"
+        manager = dbus.Interface(
+            bus.get_object(bus.get_name_owner(service), "/org/freedesktop/systemd1"),
+            service + ".Manager")
+        manager.ResetFailedUnit(name, timeout=4)
+    finally:
+        bus.close()
+
+
+def retire_unit(row):
+    """Reset the exact unit of one stopped run; returns a short outcome word.
+
+    Only called once the stop proof is durable. The name comes from a validated
+    run id and nothing is reset unless the unit is the same invocation that the
+    proof recorded and is not running.
+    """
+    name = unit(row["id"])
+    proof = json.loads(row["proof"]) if row["proof"] else {}
+    invocation = proof.get("invocation") if isinstance(proof, dict) else None
+    if not invocation or invocation != row["invocation"]:
+        return "no-invocation-proof"
+    info = show_unit(row["id"])
+    if info.get("LoadState") == "not-found":
+        return "gone"
+    if info.get("InvocationID") != invocation:
+        return "invocation-changed"
+    if (info.get("ActiveState") not in {"failed", "inactive"} or info.get("MainPID") != "0"
+            or info.get("Job") not in {"", "0"}):
+        return "unit-active"
+    reset_failed(name)
+    return "retired"
+
+
+def retire_failed_units(db):
+    for row in db.execute("""SELECT * FROM runs WHERE retire_pending=1
+                             AND phase='stopped' AND proof IS NOT NULL""").fetchall():
+        try:
+            outcome = retire_unit(row)
+        except Exception as exc:  # The stop outcome is final; try again next pass.
+            print(f"managed-runs: could not retire unit of run {row['id']} "
+                  f"({type(exc).__name__}); will retry", file=sys.stderr)
+            continue
+        if outcome not in {"retired", "gone"}:
+            print(f"managed-runs: left unit of run {row['id']} alone ({outcome})", file=sys.stderr)
+        with write(db):
+            db.execute("UPDATE runs SET retire_pending=0 WHERE id=?", (row["id"],))
 
 
 def cleanup_scratch(db, *, only=None):
@@ -590,11 +647,13 @@ def recover_locked(db):
                 phase = "unconfirmed"
         if phase != row["phase"] or reason != row["reason"]:
             with write(db):
-                db.execute("""UPDATE runs SET phase=?, reason=?, proof=?, scratch_pending=?
+                db.execute("""UPDATE runs SET phase=?, reason=?, proof=?, scratch_pending=?,
+                              retire_pending=?
                               WHERE id=? AND phase=? AND exit_code IS ?""",
                            (phase, reason, json.dumps(proof) if proof else None,
-                            int(phase in {"finished", "stopped"}), row["id"], row["phase"],
-                            row["exit_code"]))
+                            int(phase in {"finished", "stopped"}),
+                            int(phase == "stopped" and proof is not None), row["id"],
+                            row["phase"], row["exit_code"]))
 
 
 def main():
