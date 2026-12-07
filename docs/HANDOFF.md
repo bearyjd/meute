@@ -1,5 +1,23 @@
 # Handoff — Meute
 
+> **Superseded: this file describes 2026-09-27; see [CHANGELOG.md](../CHANGELOG.md)
+> and [docs/ROADMAP.md](ROADMAP.md) for the current state.** It is kept as a
+> point-in-time record and is not rewritten below. Checked against `main` at
+> `ea5b0d8` (2026-12-06):
+>
+> | Claim below | Now |
+> |---|---|
+> | "Merged, `#23`", "`#27`", "`#28` as `7e24a49`" | **Still true.** `7e24a49` is an ancestor of `main` (#28 merged 2026-09-28T01:40Z, which is 2026-09-27 evening in a US timezone). |
+> | Claude token secret "Built on `feat/claude-token-secret`", "Ready for a PR", "Still open: the PR" | **No longer true.** Merged as #29 (`f50be7c`, 2026-09-30). The branch still exists on `origin`. |
+> | "The live checkout is on `main` at `7e24a49`", "last run `status=ok` 2026-09-27", timers armed | **Cannot be checked from the repository** and is old. `main` is now 200+ commits past `7e24a49`; whatever the live checkout is on is the owner's to read. |
+> | "Worktree `../meute-wt-claude-secret`, not pushed" | **Stale.** Branch is on `origin` and merged via #29. |
+> | "1050 / 0" tests | **Stale.** #86/#89/#91 report `tests/test_meute.sh` at 2127 to 2142 passed and `unittest` at 770 to 777 OK. |
+> | Open: "`meute image bump` to `g9d76449`" | **Not evidenced either way.** `main` pins no image (`repos.yaml` is inert); the tests still use `agent-base:g691e067`. |
+> | "Before Phase 3: a Codex quota probe" ; "First container repo" | **Still open.** PRP-004 phases 3 to 7 are not built (no review stage or publishing on `main`). |
+> | PATs "expire **2026-12-27**" | **Not checkable here.** That date is three weeks after `ea5b0d8`. |
+> | "`git log/diff/show --output=` ... no stock list names those now" | **True since #82** (2026-11-30); the validator refuses such rules. |
+> | Claude prompt is an argument (implicit; see #51) | **Changed.** Claude gets its prompt on stdin since #85; `codex` still takes it as an argument. |
+
 **As of:** 2026-09-27 (updated after `#28` merged and the claude secret branch was built). **Repo:** `https://github.com/bearyjd/meute` (public, `main`).
 **Read first:** `docs/prp/PRP-004-container-review-publish.md` — §5 is the Atelier
 contract, §8 the open items, §11 what each phase disclosed, §12 how reviews are
@@ -54,7 +72,6 @@ run. This file says only where things stand and what to do next.
 ## How to resume
 
 - Build with an `executor` subagent from a plan in `.claude/PRPs/plans/` whose
-  "Decisions fixed before build" are binding. Review with `code-reviewer`, then
   **Codex adversarial — mandatory for any change touching the boundary or
   credentials**. 2a took four rounds, 2b five; three found things in one branch.
 - Run Codex with `< /dev/null`. Without it `codex exec` blocks on

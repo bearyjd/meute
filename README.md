@@ -4,10 +4,21 @@ Spends leftover Claude Code / Codex **subscription** quota on scheduled,
 unattended work across a portfolio of local git repositories, plus a small
 capped track of contributions to open-source projects.
 
-No daemon, no database, no web UI. `bin/run.sh` does one unit of work and exits.
-Scheduling is your cron's job.
+No daemon and no database. `bin/run.sh` does one unit of work and exits.
+Scheduling is your cron's (or systemd's) job. An optional local triage inbox
+runs separately, in the terminal (`meute tui`) or a loopback web page
+(`meute web`); the runner never needs it.
 
 Licence: AGPL-3.0. Spec: [`docs/prp/PRP-001-meute.md`](docs/prp/PRP-001-meute.md).
+
+## Project status
+
+There are no tagged releases: `main` is the only line of development. What has
+changed and when is in [CHANGELOG.md](CHANGELOG.md); what is in progress and
+what is still open is in [docs/ROADMAP.md](docs/ROADMAP.md). The container path
+(`runtime: container`, PRP-004 phases 1 to 2b) is merged; the review stage and
+publishing (phases 3 to 7) are not built, so nothing here pushes or opens a PR.
+`docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
 
 ## Requirements
 
@@ -1535,6 +1546,32 @@ code, not in prompt text.
 
 Clone the project yourself before adding it; every stage runs in a worktree of
 that clone.
+
+## Container runtime and run flags
+
+A repo with `runtime: container` runs its tasks in an Atelier image pinned by
+tag and digest (see the commented example in `repos.yaml`). It is
+opt-in: the default is `host`. The runner asserts the digest before every
+dispatch, so a rebuilt image is a step-over, not a silent change.
+
+```sh
+./bin/meute image bump <repo>        # record the digest podman has for image.tag, into repos.local.yaml
+./bin/meute container probe <repo>   # start the pinned image over a clone of the default branch
+                                     # and report uid, capabilities, /work, /out and the network
+./bin/run.sh daily --runtime host|container   # override the manifest's runtime for one run
+```
+
+Claude in a container authenticates only through the `atelier-claude-token`
+podman secret; if it is missing the run is refused, with no fallback. Design,
+contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
+`push:` and `auto_merge:` are accepted by the manifest schema but nothing acts
+on them yet: publishing is PRP-004 phase 5, not built.
+
+Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
+load check for a forced run (disk is always checked; thresholds are
+`policy.max_load_per_cpu`, default 2.0, and `policy.min_free_mb`, default 512;
+0 disables either), and `--record-evidence` with `--product-task` records one
+read-only run for `meute evidence export`.
 
 ## Engines
 
