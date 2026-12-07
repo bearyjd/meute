@@ -173,12 +173,16 @@ print('\n'.join(sorted(seen)))
 calendar_valid() { [[ "$1" != -* ]] && systemd-analyze calendar -- "$1" >/dev/null 2>&1; }
 
 cmd_install_timers() {
-  local managed=0
-  if (( $# )); then
-    [[ $# == 1 && "$1" == --managed-host ]] || die "usage: meute install-timers [--managed-host]"
+  local managed="" usage="usage: meute install-timers [--managed-host | --managed-slot daily|weekly]"
+  case "$#" in
+    0) ;;
+    1) [[ "$1" == --managed-host ]] || die "$usage"; managed=both ;;
+    2) [[ "$1" == --managed-slot && ( "$2" == daily || "$2" == weekly ) ]] || die "$usage"; managed="$2" ;;
+    *) die "$usage" ;;
+  esac
+  if [[ -n "$managed" ]]; then
     /usr/bin/python3 -c 'import dbus, yaml; from gi.repository import GLib' \
       || die "managed host timers require the system Python D-Bus, GLib and YAML modules"
-    managed=1
   fi
   command -v systemctl >/dev/null || die "systemd is not available on this machine"
   local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -213,7 +217,7 @@ cmd_install_timers() {
   local exec_start runtime_limit
   for slot in daily weekly; do
     exec_start="${MEUTE_ROOT}/bin/run.sh ${slot}"
-    if (( managed )); then
+    if [[ "$managed" == both || "$managed" == "$slot" ]]; then
       runtime_limit="$(unit_timeout_start_sec)"
       exec_start="${MEUTE_ROOT}/bin/meute managed-run scheduled ${slot} --runtime-limit ${runtime_limit}"
     fi
@@ -262,7 +266,7 @@ UNIT
   else
     timers_remove_scan "$unit_dir"
   fi
-  if (( managed )); then
+  if [[ -n "$managed" ]]; then
     cat > "${unit_dir}/meute-managed-recover.service" <<UNIT
 [Unit]
 Description=Reconcile Meute managed host runs

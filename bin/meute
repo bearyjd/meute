@@ -8,9 +8,10 @@
 #   doctor                        is this fleet deployable? checks the real scheduling environment
 #   health [--alert]              one line per reason the fleet may have stopped; exits 1 if any.
 #                                  --alert also pipes the text to policy.alert_cmd (hourly timer)
-#   install-timers [--managed-host] write and enable systemd user timers for both slots, the
-#                                  hourly health check, and OnFailure alerts for both run units;
-#                                  with a scan: section in the manifest, the scan timer too
+#   install-timers                 write and enable systemd user timers for both slots, health,
+#                                  and alerts; with a scan: section in the manifest, scan too
+#     --managed-host               manage and track both slot runs by ID
+#     --managed-slot daily|weekly  manage and track only the chosen slot by ID
 #   scan [--new] [--json]         every open issue and PR in the repositories you own, reach
 #                                  through an organisation or collaborate on, without a model:
 #                                  new and changed ones first. Marks them seen only when the
