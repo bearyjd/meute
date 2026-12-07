@@ -67,6 +67,7 @@ def database(*, readonly=False):
                 hierarchy TEXT, exit_code INTEGER, proof TEXT,
                 scratch_pending INTEGER NOT NULL DEFAULT 0,
                 retire_pending INTEGER NOT NULL DEFAULT 0,
+                retire_attempts INTEGER NOT NULL DEFAULT 0,
                 reason TEXT, machine TEXT, reconciliation TEXT
             );
             CREATE TABLE IF NOT EXISTS requests (
@@ -79,6 +80,8 @@ def database(*, readonly=False):
                 db.execute("ALTER TABLE runs ADD COLUMN scratch_pending INTEGER NOT NULL DEFAULT 0")
             if "retire_pending" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN retire_pending INTEGER NOT NULL DEFAULT 0")
+            if "retire_attempts" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN retire_attempts INTEGER NOT NULL DEFAULT 0")
             if "machine" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN machine TEXT")
             if "reconciliation" not in columns:
@@ -146,15 +149,17 @@ def view(row):
         "reconciliation": reconciled,
         "fleet_hold": row["phase"] == "stopping" or (row["phase"] == "unconfirmed" and not reconciled),
         "scratch_cleanup_pending": "scratch_pending" in row.keys() and bool(row["scratch_pending"]),
+        "retire_pending": "retire_pending" in row.keys() and bool(row["retire_pending"]),
         "can_stop": row["phase"] in {"launching", "running"} and row["exit_code"] is None,
     }
 
 
 LIST_DEFAULT = 50
 LIST_MAX = 200
-# Phases a client must always see: every run that is or may be doing work, and
-# every run whose hold state is still open or recorded as unconfirmed.
-ALWAYS_LISTED = ("launching", "running", "stopping", "unconfirmed")
+# Phases a client must always see: every run that is or may be doing work.
+# An unconfirmed run is always listed only while it still holds the fleet;
+# once reconciled it is ordinary history and counts against the limit.
+ALWAYS_LISTED = ("launching", "running", "stopping")
 
 
 def list_runs(db, limit=LIST_DEFAULT):
@@ -165,11 +170,16 @@ def list_runs(db, limit=LIST_DEFAULT):
         return {"runs": [], "truncated": False}
     marks = ", ".join("?" for _ in ALWAYS_LISTED)
     live = db.execute(f"SELECT * FROM runs WHERE phase IN ({marks})", ALWAYS_LISTED).fetchall()
-    others = db.execute(f"""SELECT * FROM runs WHERE phase NOT IN ({marks})
-                            ORDER BY created DESC, id LIMIT ?""",
-                        (*ALWAYS_LISTED, limit + 1)).fetchall()
-    rows = sorted(live + others[:limit], key=lambda row: (-row["created"], row["id"]))
-    return {"runs": [view(row) for row in rows], "truncated": len(others) > limit}
+    held, history = [], []
+    for row in db.execute("SELECT * FROM runs WHERE phase = 'unconfirmed'"):
+        (history if reconciliation(row) else held).append(row)
+    history += db.execute(f"""SELECT * FROM runs WHERE phase NOT IN ({marks}, 'unconfirmed')
+                              ORDER BY created DESC, id LIMIT ?""",
+                          (*ALWAYS_LISTED, limit + 1)).fetchall()
+    order = lambda row: (-row["created"], row["id"])
+    history.sort(key=order)
+    rows = sorted(live + held + history[:limit], key=order)
+    return {"runs": [view(row) for row in rows], "truncated": len(history) > limit}
 
 
 def request_id(operator, operation, key):
@@ -558,19 +568,33 @@ def retire_unit(row):
     return "retired"
 
 
+MAX_RETIRE_ATTEMPTS = 20
+FINAL_RETIRE_OUTCOMES = {"retired", "gone", "invocation-changed", "no-invocation-proof"}
+
+
 def retire_failed_units(db):
     for row in db.execute("""SELECT * FROM runs WHERE retire_pending=1
                              AND phase='stopped' AND proof IS NOT NULL""").fetchall():
+        run_id = row["id"]
         try:
             outcome = retire_unit(row)
         except Exception as exc:  # The stop outcome is final; try again next pass.
-            print(f"managed-runs: could not retire unit of run {row['id']} "
-                  f"({type(exc).__name__}); will retry", file=sys.stderr)
+            outcome = f"error-{type(exc).__name__}"
+        if outcome in FINAL_RETIRE_OUTCOMES:
+            if outcome not in {"retired", "gone"}:
+                print(f"managed-runs: not retiring unit of run {run_id} ({outcome}); "
+                      "it is not ours to reset", file=sys.stderr)
+            with write(db):
+                db.execute("UPDATE runs SET retire_pending=0 WHERE id=?", (run_id,))
             continue
-        if outcome not in {"retired", "gone"}:
-            print(f"managed-runs: left unit of run {row['id']} alone ({outcome})", file=sys.stderr)
+        attempts = row["retire_attempts"] + 1
+        gave_up = attempts >= MAX_RETIRE_ATTEMPTS
+        print(f"managed-runs: could not retire unit of run {run_id} ({outcome}); "
+              + (f"giving up after {attempts} attempts" if gave_up else
+                 f"attempt {attempts} of {MAX_RETIRE_ATTEMPTS}, will retry"), file=sys.stderr)
         with write(db):
-            db.execute("UPDATE runs SET retire_pending=0 WHERE id=?", (row["id"],))
+            db.execute("UPDATE runs SET retire_attempts=?, retire_pending=? WHERE id=?",
+                       (attempts, 0 if gave_up else 1, run_id))
 
 
 def cleanup_scratch(db, *, only=None):

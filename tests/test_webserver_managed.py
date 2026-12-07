@@ -334,7 +334,13 @@ class RecoveryLoopTests(unittest.TestCase):
         controller = web.Controller("/srv/meute")
         with unittest.mock.patch.object(web.subprocess, "run") as run:
             run.return_value.returncode = 0
-            self.assertTrue(controller.recover())
+            run.return_value.stderr = b"x" * 5000 + b"managed-runs: left unit alone\n"
+            with unittest.mock.patch.object(web.sys, "stderr", new=__import__("io").StringIO()) as err:
+                self.assertTrue(controller.recover())
+            self.assertIn("managed-recover: ", err.getvalue())
+            self.assertIn("left unit alone", err.getvalue())
+            self.assertLess(len(err.getvalue()), 2200)
+            run.return_value.stderr = b""
             self.assertEqual(run.call_args.args[0],
                              ["/usr/bin/python3", "/srv/meute/lib/managed_runs.py", "recover"])
             run.side_effect = web.subprocess.TimeoutExpired("x", 1)

@@ -24,7 +24,9 @@ operations and the API reference.
   (`--paseo-managed-credentials`) must not share a token. Pass
   `--distinct-from <other file>` to either listener, or run
   `meute managed-token check`, and Meute refuses to start or exits non-zero
-  when a digest appears in both files.
+  when a digest appears in both files. The check runs only at listener start
+  and only when `--distinct-from` is passed; nothing re-checks later or
+  stops you from starting a listener without it.
 - Only SHA-256 digests are stored. The token check compares digests with
   `hmac.compare_digest` and fails closed on any malformed input.
 - Writes stay gated by the owner's `state/fleet-writes.enabled` flag
@@ -105,8 +107,12 @@ are missing. Read-only commands (`list`, `status`) never migrate.
   `ResetFailedUnit` so a job that ignored TERM does not leave a `failed`
   unit behind. It only does so when the run id is a valid 32-hex id, the unit's
   InvocationID equals the proof's, and the unit is `failed` or `inactive`
-  with no job. A failure to reset is logged and retried by the next recovery
-  and never changes the stopped result.
+  with no job. While the unit is active, has a job, or the reset fails,
+  `retire_pending` stays true and each recovery pass retries, up to 20
+  attempts, then logs that it gave up (and `retire_pending` becomes false). A
+  unit that is gone or belongs to a different invocation is final: it is
+  logged and never reset. None of this changes the stopped result. Recovery's
+  messages go to the listener's stderr prefixed `managed-recover:`.
 - A stop of a **launching** run that was never admitted (no invocation or
   cgroup, same boot and machine) is closed directly as `stopped` with
   `proof.evidence = "admission-closed"` and no fleet hold: leaving `launching`
@@ -119,6 +125,12 @@ are missing. Read-only commands (`list`, `status`) never migrate.
   meute managed-run list | jq '.runs[] | select(.fleet_hold)'
   meute managed-run reconcile <run id> --operator <name> --key <unique key>
   ```
+
+## Scope of the stop operation
+
+The API can only stop runs that Meute itself started and tracks in the runs
+table (managed runs). It cannot stop an unmanaged run (for example one started
+by `bin/run.sh` or a non-managed timer), and an unknown id is `not-found`.
 
 ## Disabling
 
@@ -157,9 +169,13 @@ know: new fields can be added to any object without a version bump (the
 | `POST reconcile` | `reconcile` | `{"run_id", "request_key"}` | 200 run |
 | `GET inbox`, `GET finding` | `read` | as the browser inbox | 200 |
 
-`runs` always contains every run that is `launching`, `running`, `stopping` or
-`unconfirmed` (these do not count against `limit`) plus the newest other runs
-up to `limit`, newest first. `truncated` is true when older runs were omitted.
+`runs` always contains every run that is `launching`, `running` or `stopping`,
+and every `unconfirmed` run that has not been reconciled (still holding the
+fleet); these do not count against `limit`. All other runs, including
+`unconfirmed` runs that were already reconciled, are history: the newest of
+them are added up to `limit`, newest first. `truncated` is true when older
+history was omitted, so the response size stays bounded however many
+reconciled runs accumulate.
 `request_key` matches `[A-Za-z0-9._:-]{8,128}`; replaying the same key for the
 same target returns the stored result, and using it for a different target is
 `key-conflict`. The operator is always the authenticated one; extra body
@@ -168,7 +184,9 @@ fields are rejected.
 A run object has: `id`, `origin`, `slot`, `phase` (`launching`, `running`,
 `stopping`, `finished`, `stopped`, `unconfirmed`), `created` (epoch seconds),
 `exit_code`, `reason`, `proof`, `reconciliation`, `fleet_hold`,
-`scratch_cleanup_pending` and `can_stop`.
+`scratch_cleanup_pending`, `retire_pending` and `can_stop`. `retire_pending`
+is true while Meute still owes a reset of the run's `failed` systemd unit
+after a stop (see Stopping); a client can show it as an unretired unit.
 
 ### Errors
 

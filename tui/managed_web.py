@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import subprocess
 import tempfile
 import threading
@@ -130,8 +131,14 @@ class Controller:
     def recover(self):
         """Run the recovery pass; never raises, returns whether it completed."""
         try:
-            return subprocess.run(["/usr/bin/python3", str(self.script), "recover"],
-                                  cwd=self.root, capture_output=True, timeout=120).returncode == 0
+            process = subprocess.run(["/usr/bin/python3", str(self.script), "recover"],
+                                     cwd=self.root, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, timeout=120)
+            if process.stderr:
+                text = process.stderr[-2000:].decode("utf-8", "replace").strip()
+                print("managed-recover: " + text.replace("\n", "\nmanaged-recover: "),
+                      file=sys.stderr, flush=True)
+            return process.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 

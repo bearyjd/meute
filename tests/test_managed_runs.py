@@ -250,14 +250,23 @@ class BoundedListingTests(unittest.TestCase):
             self.assertEqual(len(managed.list_runs(db, 3)["runs"]), 3)
             self.assertEqual(managed.list_runs(db, 2)["truncated"], True)
 
-    def test_reconciled_unconfirmed_runs_remain_listed(self):
+    def test_reconciled_unconfirmed_runs_are_ordinary_history(self):
         record = '{"operator": "op", "evidence": "cgroup-drained", "observed_at": 1}'
         with managed.database() as db:
-            self.seed(db, "unconfirmed", 1, "a" * 32, reconciliation=record)
-            for index in range(3):
-                self.seed(db, "finished", 100 + index, f"{index:032x}")
-            ids = [run["id"] for run in managed.list_runs(db, 1)["runs"]]
-        self.assertIn("a" * 32, ids)
+            for index in range(700):
+                self.seed(db, "unconfirmed", 1000 + index, f"{index + 1:032x}", reconciliation=record)
+            self.seed(db, "unconfirmed", 5, "e" * 32)             # old, still holding
+            self.seed(db, "unconfirmed", 6, "f" * 32, reconciliation="damaged")  # invalid record holds
+            self.seed(db, "running", 1, "a" * 32)                 # old, live
+            result = managed.list_runs(db, 50)
+        ids = [run["id"] for run in result["runs"]]
+        self.assertEqual(len(ids), 53)
+        self.assertLess(len(json.dumps(result)), 100_000)
+        self.assertTrue({"a" * 32, "e" * 32, "f" * 32} <= set(ids))
+        self.assertTrue(result["truncated"])
+        reconciled = [run for run in result["runs"] if run["reconciliation"]]
+        self.assertEqual(len(reconciled), 50)
+        self.assertEqual(reconciled[0]["created"], 1699)
 
     def test_limit_is_validated_and_missing_database_is_empty(self):
         with managed.database(readonly=True) as db:
@@ -367,7 +376,7 @@ class RetireFailedUnitTests(unittest.TestCase):
                 managed.retire_failed_units(db)
             self.reset.assert_called_once()
 
-    def test_wrong_invocation_is_never_reset(self):
+    def test_wrong_invocation_is_final_and_never_reset(self):
         with managed.database() as db:
             run_id = self.stopped_run(db)
             with patch.object(managed, "show_unit", return_value=self.info(InvocationID="other")):
@@ -375,7 +384,7 @@ class RetireFailedUnitTests(unittest.TestCase):
             self.reset.assert_not_called()
             self.assertEqual(self.pending(db, run_id), 0)
 
-    def test_proof_without_matching_invocation_is_never_reset(self):
+    def test_proof_without_matching_invocation_is_final_and_never_reset(self):
         with managed.database() as db:
             run_id = self.stopped_run(db)
             with managed.write(db):
@@ -385,17 +394,37 @@ class RetireFailedUnitTests(unittest.TestCase):
                 managed.retire_failed_units(db)
             show.assert_not_called()
             self.reset.assert_not_called()
+            self.assertEqual(self.pending(db, run_id), 0)
 
-    def test_active_unit_is_never_reset(self):
+    def test_active_unit_is_never_reset_but_stays_pending_with_bounded_retries(self):
         for fields in ({"ActiveState": "active"}, {"ActiveState": "deactivating"},
                        {"MainPID": "42"}, {"Job": "7"}):
             with self.subTest(fields=fields), managed.database() as db:
                 run_id = self.stopped_run(db)
                 with patch.object(managed, "show_unit", return_value=self.info(**fields)):
                     managed.retire_failed_units(db)
+                    self.assertEqual(self.pending(db, run_id), 1)
+                    self.assertTrue(managed.view(managed.run_row(db, run_id))["retire_pending"])
+                    for _ in range(managed.MAX_RETIRE_ATTEMPTS - 1):
+                        managed.retire_failed_units(db)
                 self.reset.assert_not_called()
+                self.assertEqual(self.pending(db, run_id), 0)  # gave up, logged
+                self.assertEqual(managed.run_row(db, run_id)["retire_attempts"],
+                                 managed.MAX_RETIRE_ATTEMPTS)
+                self.assertFalse(managed.view(managed.run_row(db, run_id))["retire_pending"])
                 with managed.write(db):
                     db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def test_unit_that_becomes_idle_is_retired_on_a_later_pass(self):
+        with managed.database() as db:
+            run_id = self.stopped_run(db)
+            with patch.object(managed, "show_unit", return_value=self.info(ActiveState="active")):
+                managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once()
+            self.assertEqual(self.pending(db, run_id), 0)
 
     def test_reset_error_keeps_outcome_and_retries_from_recover(self):
         with managed.database() as db:
@@ -404,7 +433,8 @@ class RetireFailedUnitTests(unittest.TestCase):
             with patch.object(managed, "show_unit", return_value=self.info()):
                 managed.recover(db)
             row = managed.run_row(db, run_id)
-            self.assertEqual((row["phase"], row["retire_pending"]), ("stopped", 1))
+            self.assertEqual((row["phase"], row["retire_pending"], row["retire_attempts"]),
+                             ("stopped", 1, 1))
             self.assertEqual(json.loads(row["proof"]), self.proof)
             self.reset.side_effect = None
             with patch.object(managed, "show_unit", return_value=self.info()):
