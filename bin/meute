@@ -91,6 +91,8 @@
 #   tui                           the triage inbox, in the terminal (PRP-003 screen 1)
 #   web [--host H] [--port P] [--insecure-public] [--managed-credentials FILE]
 #                                  the inbox in a browser; loopback by default
+#   web --paseo-managed-credentials FILE
+#                                  the managed API on an owner-only Unix socket
 #   web --fleet-finding REPO/REPORT#N [--port P]
 #                                  a read-only Fleet view for an authenticated gateway
 #   help
@@ -826,13 +828,14 @@ cmd_tui() {
 # acknowledgement. The server only accepts requests whose Host header is the
 # bound host:port, so a non-loopback bind must use the address the browser uses.
 cmd_web() {
-  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials=""
+  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials=""
   while (( $# )); do
     case "$1" in
       --host) (( $# >= 2 )) || die "web: --host needs a value"; host="$2"; [[ "$host" != --* ]] || die "web: --host needs a value, got '${host}'"; shift ;;
       --port) port="${2:?--port needs a value}"; [[ "$port" != --* ]] || die "web: --port needs a value, got '${port}'"; shift ;;
       --insecure-public) insecure_public=1 ;;
       --managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --managed-credentials needs a file"; managed_credentials="$2"; shift ;;
+      --paseo-managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --paseo-managed-credentials needs a file"; paseo_credentials="$2"; shift ;;
       --fleet-finding) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --fleet-finding needs a repo/report#number"; fleet_finding="$2"; shift ;;
       *) die "web: unknown argument $1" ;;
     esac
@@ -840,6 +843,11 @@ cmd_web() {
   done
   [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) \
     || die "web: --port must be an integer 1-65535, got '${port}'"
+  if [[ -n "$paseo_credentials" ]]; then
+    [[ "$host" == "127.0.0.1" && "$port" == "8642" && -z "$fleet_finding$managed_credentials" ]] && (( ! insecure_public )) \
+      || die "web: the private Paseo listener runs separately from the browser"
+    exec python3 "${MEUTE_ROOT}/tui/webserver.py" --paseo-managed-credentials "$paseo_credentials"
+  fi
   if [[ -n "$managed_credentials" ]]; then
     [[ "$host" == "127.0.0.1" && -z "$fleet_finding" ]] && (( ! insecure_public )) \
       || die "web: managed operator controls require a loopback web server"

@@ -1,5 +1,9 @@
 """Managed API permission and request contract over a real loopback listener."""
 import hashlib
+import http.client
+import socket
+import threading
+import unittest
 import json
 from pathlib import Path
 import tempfile
@@ -119,3 +123,57 @@ class ManagedWebTests(WebTestCase):
         self.assertEqual((response.status, json.loads(raw)["phase"]), (200, "unconfirmed"))
         self.controller.call.assert_called_once_with("reconcile", RUN_ID, "--operator", "alice",
                                                     "--key", "stop-example")
+
+
+class PaseoSocketTests(unittest.TestCase):
+    def test_private_listener_serves_only_managed_api_and_keeps_first_listener(self):
+        controller = Mock()
+        controller.call.return_value = []
+        auth = headers("alice")
+        digest = hashlib.sha256(CLIENT_TOKENS["alice"].encode()).hexdigest()
+        credentials = {digest: ("alice", frozenset({"read"}))}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            address = root / "state" / "managed-api" / "meute.sock"
+            with webserver.make_paseo_server(root, credentials, managed_controller=controller) as server:
+                self.assertEqual(address.stat().st_mode & 0o777, 0o600)
+                with self.assertRaisesRegex(ValueError, "already running"):
+                    with webserver.make_paseo_server(root, credentials):
+                        self.fail("same socket was started twice")
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+                thread.start()
+                try:
+                    def request(path, extra_headers):
+                        with socket.socket(socket.AF_UNIX) as client:
+                            client.settimeout(4)
+                            client.connect(str(address))
+                            fields = {"Host": "localhost", **extra_headers}
+                            raw = "".join(f"{key}: {value}\r\n" for key, value in fields.items())
+                            client.sendall(f"GET {path} HTTP/1.0\r\n{raw}\r\n".encode())
+                            with http.client.HTTPResponse(client) as response:
+                                response.begin()
+                                return response.status, json.loads(response.read())
+                    self.assertEqual(request(PREFIX + "runs", {})[0], 401)
+                    self.assertEqual(request("/api/run/status", auth)[0], 404)
+                    self.assertEqual(request(PREFIX + "runs", {**auth, "Origin": "http://localhost"})[0], 403)
+                    self.assertEqual(request(PREFIX + "runs", auth), (200, {"runs": []}))
+                    controller.call.assert_called_once_with("list")
+                finally:
+                    server.shutdown()
+                    thread.join(5)
+            self.assertFalse(address.exists())
+
+    def test_restart_recovers_stale_socket_and_refuses_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with webserver.make_paseo_server(root, {}):
+                address = root / "state" / "managed-api" / "meute.sock"
+            with socket.socket(socket.AF_UNIX) as abandoned:
+                abandoned.bind(str(address))
+            with webserver.make_paseo_server(root, {}):
+                self.assertTrue(address.is_socket())
+            address.write_text("keep")
+            with self.assertRaisesRegex(ValueError, "refusing to replace"):
+                with webserver.make_paseo_server(root, {}):
+                    self.fail("regular file was overwritten")
+            self.assertEqual(address.read_text(), "keep")

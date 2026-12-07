@@ -26,16 +26,23 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hmac
 import json
 import os
 import re
 import secrets
+import socket
+import socketserver
+import stat
+import struct
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -567,11 +574,13 @@ class Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         # The default traceback can print request-derived exception messages.
-        sys.stderr.write(f"webserver: {client_address[0]} - request handler failed\n")
+        address = client_address[0] if isinstance(client_address, tuple) else "local socket"
+        sys.stderr.write(f"webserver: {address} - request handler failed\n")
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            sys.stderr.write(f"webserver: {MAX_THREADS} connections busy, dropped {client_address[0]}\n")
+            address = client_address[0] if isinstance(client_address, tuple) else "local socket"
+            sys.stderr.write(f"webserver: {MAX_THREADS} connections busy, dropped {address}\n")
             self.shutdown_request(request)
             return
         try:
@@ -585,6 +594,101 @@ class Server(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+
+
+class PaseoHandler(Handler):
+    def address_string(self):
+        return "local socket"
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            if (self.headers.get("Host") != "localhost" or self.headers.get("Origin") is not None
+                    or self.headers.get("Sec-Fetch-Site") is not None):
+                return self.send_error_json(403, "forbidden")
+            url = urlsplit(self.path)
+            if not url.path.startswith(MANAGED_PATH):
+                return self.send_error_json(404, "not found")
+            managed_request(self, method, url.path[len(MANAGED_PATH):], parse_qs(url.query))
+        except BadRequest as exc:
+            self.send_error_json(400, str(exc))
+        except Exception as exc:
+            self.log_message("request failed (%s)", type(exc).__name__)
+            self.send_error_json(500, "internal error")
+
+
+class PaseoServer(Server):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", 0
+
+    def verify_request(self, request, client_address):
+        try:
+            peer = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", peer)
+            return uid == os.geteuid()
+        except OSError:
+            return False
+
+
+def owned_directory(path: Path, forbidden_bits: int) -> None:
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden_bits:
+        raise ValueError("Paseo socket directories must be real, owner-owned and protected")
+
+
+@contextmanager
+def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=None):
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("Paseo's private socket requires Linux peer credentials")
+    state = Path(root).resolve() / "state"
+    directory = state / "managed-api"
+    owned_directory(state, 0o022)
+    owned_directory(directory, 0o077)
+    address = directory / "meute.sock"
+    fd = os.open(directory / "listener.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("Paseo socket lock must be a private, owner-owned file")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Paseo managed socket is already running") from None
+        try:
+            existing = address.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid():
+                raise ValueError("refusing to replace a non-owned socket path")
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(address))
+                except ConnectionRefusedError:
+                    address.unlink()
+                else:
+                    raise ValueError("Paseo managed socket is already accepting connections")
+        with PaseoServer(str(address), PaseoHandler) as server:
+            created = address.lstat()
+            try:
+                address.chmod(0o600)
+                server.slots = threading.BoundedSemaphore(MAX_THREADS)
+                server.inbox_mod = inbox_mod
+                server.managed_credentials = credentials
+                server.managed_controller = managed_controller or managed_web.Controller(root)
+                yield server
+            finally:
+                try:
+                    current = address.lstat()
+                    if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                        address.unlink()
+                except FileNotFoundError:
+                    pass
 
 
 def validate_fleet_finding(value: str) -> None:
@@ -629,26 +733,43 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
 def main() -> None:
     ap = argparse.ArgumentParser(description="meute web inbox")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8642)
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
     ap.add_argument("--managed-credentials", metavar="FILE",
                     help="enable managed-run operator controls on 127.0.0.1")
+    ap.add_argument("--paseo-managed-credentials", metavar="FILE",
+                    help="serve only the managed API on the private Paseo Unix socket")
     args = ap.parse_args()
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
     os.umask(0o077)
+    if args.paseo_managed_credentials:
+        if (args.managed_credentials or args.fleet_finding or args.port is not None
+                or args.host != "127.0.0.1"):
+            ap.error("the private Paseo listener runs separately from the browser")
+        try:
+            credentials = managed_web.load_credentials(args.paseo_managed_credentials)
+            with make_paseo_server(ROOT, credentials) as server:
+                print(f"meute Paseo managed API on {server.server_address}", flush=True)
+                server.serve_forever()
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        except KeyboardInterrupt:
+            pass
+        return
+    port = 8642 if args.port is None else args.port
     try:
         credentials = (managed_web.load_credentials(args.managed_credentials)
                        if args.managed_credentials else None)
-        server, token = make_server(args.host, args.port, finding=args.fleet_finding,
+        server, token = make_server(args.host, port, finding=args.fleet_finding,
                                     managed_credentials=credentials)
     except ValueError as e:
         ap.error(str(e))
     except OSError as e:
         if e.errno != errno.EADDRINUSE:
             raise
-        sys.stderr.write(f"meute web: port {args.port} is already in use\n")
+        sys.stderr.write(f"meute web: port {port} is already in use\n")
         sys.exit(1)
     url = f"http://{server.bound_host}:{server.server_port}/"
     if token is None:
