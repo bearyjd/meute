@@ -30,7 +30,9 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   its backup, upgrade and rollback procedure.
 - The [Meute Fleet controls](https://github.com/bearyjd/meute-fleet-plugin/pull/42)
   have merged. The [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
-  verified a stop request sent while the ledger still showed **Running**.
+  verified a stop request sent while the ledger still showed **Running**. A separate
+  [joint check on Paseo 0.19.1](MANAGED-RUN-OPERATIONS.md#tested-paseo-versions)
+  exercised both start and stop on the daemon version planned for the pilot.
   Before enrolling the live fleet, check the provider account available to the
   systemd service, choose the scopes shared by clients on the existing daemon,
   and start with a single daily slot.

@@ -24,7 +24,8 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ### Docs
 - Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md), including
   provider account selection, shared-daemon scopes and tested listener recovery
-  after a systemd user-manager restart.
+  after a systemd user-manager restart. Joint browser and Paseo verification
+  also passed on 0.19.1.
 
 ## Milestone 8: managed host runs (2026-12-08)
 

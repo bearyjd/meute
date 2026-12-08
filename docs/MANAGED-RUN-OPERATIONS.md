@@ -63,8 +63,11 @@ plugins you trust with the scopes you grant.
 
 Meute launches the provider CLI from a systemd user service under that Unix
 user. It uses the service's HOME and environment. Paseo's per-agent provider
-profile and environment overrides are independent. Verify the account visible
-to the systemd service before the first real workload.
+profile and environment overrides are independent. Before the first real
+workload, check the provider's login status in a disposable systemd user
+service with the same working directory and PATH as the target unit. For
+Claude, use `claude auth status --json` and record only the login status and
+authentication method. A status probe does not submit a prompt.
 
 ## Roll back or restore
 
@@ -87,3 +90,12 @@ and carried no proof. After recovery resumed, the result became
 verified stop receipt unchanged. A stop-only credential could not reconcile.
 A separate reconciliation credential verified that the cgroup was drained
 and reopened admission while preserving the unconfirmed outcome.
+
+## Tested Paseo versions
+
+Chromium and a disposable Paseo 0.19.1 daemon passed joint acceptance with
+Meute `5a1e5dc` and plugin main `3bf1e47`. Chromium stopped a scheduled run,
+Paseo replayed the verified receipt, and Paseo started and stopped a staged
+run that Chromium observed. The settings gate refused disabled controls and
+the stop credential could not reconcile. Earlier checks exercised these paths
+on Paseo 0.19.3. Both versions used synthetic workloads.
