@@ -1,6 +1,8 @@
 """Managed API permission and request contract over a real loopback listener."""
 import hashlib
 import http.client
+import shutil
+import subprocess
 import socket
 import threading
 import unittest
@@ -8,9 +10,10 @@ import unittest.mock
 import json
 from pathlib import Path
 import tempfile
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from webtest_helpers import WebTestCase, webserver
+from webtest_helpers import FakeRun, WebTestCase, webserver
+import managed_runs
 
 
 PREFIX = "/api/v1/managed/"
@@ -223,6 +226,55 @@ class ManagedContractTests(ManagedFixture):
                 *webserver.managed_web.MESSAGES.get(message, webserver.managed_web.UNAVAILABLE))
             response, raw = self.request("POST", PREFIX + "start", start, headers("alice"), token=False)
             self.assert_error(response, raw, status, code)
+
+
+class LostRunStoreTests(WebTestCase):
+    run_factory = FakeRun
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.meute_root = Path(temp.name) / "meute"
+        for folder in ("bin", "lib"):
+            shutil.copytree(managed_runs.ROOT / folder, self.meute_root / folder,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        super().setUp()
+
+    def test_missing_store_blocks_legacy_entry_points_until_restored(self):
+        def start():
+            response, raw = self.request("POST", "/api/run/start", {"source": "manifest"})
+            return response.status, json.loads(raw)
+
+        self.assertEqual(start()[0], 200)  # A pristine legacy checkout works.
+        self.run.calls.clear()
+        state = self.meute_root / "state"
+        with patch.object(managed_runs, "STATE", state):
+            with managed_runs.database() as db:
+                with managed_runs.write(db):
+                    db.execute("""INSERT INTO runs (id,origin,slot,operator,boot,phase,created,manifest,policy)
+                                  VALUES (?, 'scheduled','daily','fixture','fixture','unconfirmed',1,'none','none')""",
+                               (RUN_ID,))
+        status, body = start()
+        self.assertEqual((status, body["error"]), (409, "fleet-held"))
+        store = state / "managed-runs"
+        backup = self.meute_root.parent / "retained-store"
+        store.rename(backup)
+        status, body = start()
+        self.assertEqual((status, body["error"]), (503, "unavailable"))
+        result = subprocess.run([self.meute_root / "bin/run.sh", "daily", "--strict-exit", "--ignore-load"],
+                                cwd=self.meute_root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn("could not verify the managed fleet hold", result.stderr)
+        for action in ("list", "recover"):
+            managed_cli = subprocess.run(
+                [self.meute_root / "bin/meute", "managed-run", action], cwd=self.meute_root,
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(managed_cli.returncode, 1, managed_cli.stderr)
+            self.assertIn("initialized managed run store is missing", managed_cli.stderr)
+        self.assertFalse(store.exists())
+        backup.rename(store)
+        self.assertEqual(start()[0], 409)
+        self.assertEqual(self.run.calls, [])
 
 
 class CredentialTests(unittest.TestCase):

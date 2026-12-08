@@ -144,7 +144,7 @@ function buildRunSection() {
     const o = el("option", t); o.value = v; src.append(o);
   });
   bar.append(mk("run-plan", "Plan"), mk("run-all", "select all"), mk("run-none", "select none"),
-    mk("run-enqueue", "Enqueue selected"), src, mk("run-start", "Start"),
+    mk("run-enqueue", "Enqueue selected"), src, mk("run-start", "Start drain"),
     hint, mk("run-stop", "Stop after current item"));
   const help = el("p", "Tick the repos to analyse, then Enqueue selected. Enqueueing again replaces the "
     + "staged queue (it does not add to it). Nothing is ticked by default.", "muted");

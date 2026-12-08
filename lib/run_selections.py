@@ -38,10 +38,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -202,13 +205,11 @@ def config_rev(manifest_bytes: bytes, policy_bytes: bytes, policy_path: str) -> 
                           + b"\0" + policy_path.encode("utf-8")).hexdigest()
 
 
-def entry_digest(entry: dict, project: dict, task: dict, root: str) -> str:
+def entry_digest(entry: dict, project: dict, task: dict, template_bytes: bytes) -> str:
     """The runner entry with its path and template as WRITTEN in the manifest
     (not expanded against HOME or the checkout), plus the template's sha256."""
-    with open(os.path.join(root, task["template"]), "rb") as fh:
-        template_sha256 = hashlib.sha256(fh.read()).hexdigest()
     source = {**entry, "path": str(project["path"]), "template": str(task["template"]),
-              "template_sha256": template_sha256}
+              "template_sha256": hashlib.sha256(template_bytes).hexdigest()}
     return rk.payload_hash(source)
 
 
@@ -276,6 +277,7 @@ def stage(state_dir: str, manifest_path: str, *, repo: str, task: str, slot: str
         if isinstance(now, bool) or not isinstance(now, int):
             raise Rejected("bad-input", "now must be an integer epoch")
         domain = os.path.realpath(state_dir)
+        selection_database(domain)
         # domain_root is the parent of state_dir as given (MEUTE_ROOT), not of its
         # realpath: a symlinked state/ must not move template/stage resolution.
         root = os.path.dirname(os.path.abspath(state_dir))
@@ -290,9 +292,10 @@ def stage(state_dir: str, manifest_path: str, *, repo: str, task: str, slot: str
         manifest_bytes = _read_bytes(manifest_path)
         policy_bytes = _read_bytes(policy_path)
         try:
-            data = manifest.load(manifest_path)
+            data = manifest.parse_manifest(manifest_bytes.decode("utf-8"), manifest_path)
             entry, project, task_def = _validated_entry(data, root, repo, task, slot)
-            digest = entry_digest(entry, project, task_def, root)
+            with open(entry["template"], "rb") as template:
+                digest = entry_digest(entry, project, task_def, template.read())
         except (manifest.ManifestError, manifest.yaml.YAMLError, UnicodeDecodeError) as exc:
             raise Rejected("not-enrolled", f"manifest refused: {exc}") from exc
         record = {
@@ -340,10 +343,33 @@ def load(state_dir: str, sel_id: str):
     return record
 
 
+def selection_database(state_dir: str) -> Path | None:
+    state = Path(state_dir)
+    if not rk.managed_store_expected(state):
+        return None
+    path = state / "managed-runs" / "runs.sqlite3"
+    if not path.is_file():
+        raise OSError("initialized managed run database is missing or unavailable")
+    return path
+
+
+def selection_consumed(state_dir: str, sel_id: str) -> bool:
+    if os.path.lexists(run_dir(state_dir, sel_id)):
+        return True
+    path = selection_database(state_dir)
+    if path is None:
+        return False
+    # The managed start receipt claims a selection before entering systemd.
+    # A cancellation before admission can leave a receipt without a worker
+    # marker. Keep selection status consistent with that single-use claim.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT 1 FROM runs WHERE selection=?", (sel_id,)).fetchone() is not None
+
+
 def status(state_dir: str, record: dict, now: int) -> str:
     """consumed > cancelled > expired > staged; expiry compares *_epoch ints only."""
     sel_id = record["selection_id"]
-    if os.path.lexists(run_dir(state_dir, sel_id)):
+    if selection_consumed(state_dir, sel_id):
         return "consumed"
     if os.path.lexists(cancel_path(state_dir, sel_id)):
         return "cancelled"
@@ -382,15 +408,15 @@ def cancel(state_dir: str, sel_id: str, operator: str, now: int) -> tuple[int, d
         return 1, {"error": "unreadable", "detail": f"selection {sel_id} is damaged"}
     if record.get("operator") != operator:
         return 1, {"error": "operator-mismatch", "detail": "only the selection's operator may cancel it"}
-    consumed = {"error": "consumed", "detail": "the selection has started a run",
+    consumed = {"error": "consumed", "detail": "the selection has already been used to request a run",
                 "run_id": run_id(sel_id)}
-    if os.path.lexists(run_dir(state_dir, sel_id)):
+    if selection_consumed(state_dir, sel_id):
         return 1, consumed
     created = _link_once(selections_dir(state_dir), cancel_path(state_dir, sel_id),
                          {"cancelled_at": iso(now), "cancelled_at_epoch": now,
                           "operator": operator})
     # A run claimed between the check above and the link wins.
-    if os.path.lexists(run_dir(state_dir, sel_id)):
+    if selection_consumed(state_dir, sel_id):
         return 1, consumed
     return 0, _body(state_dir, record, now, cancelled=created)
 

@@ -268,6 +268,12 @@ def post_run_start(h: "Handler", query: dict) -> None:
     source = payload.get("source", "plan") if isinstance(payload, dict) else "plan"
     if not isinstance(source, str):
         raise BadRequest("source must be a string")
+    if source not in runctl.SOURCES:
+        raise BadRequest(f"source must be one of: {', '.join(runctl.SOURCES)}")
+    try:
+        h.server.managed_controller.check_admission()
+    except managed_web.CommandError as exc:
+        return h.send_json(exc.status, {"ok": False, "error": exc.code, "message": str(exc)})
     call_run(h, "start", source)
 
 
@@ -746,7 +752,7 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.operator = WEB_OPERATOR
     server.managed_credentials = managed_credentials
     server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
-    server.run_mod = run_mod if run_mod is not None else runctl.RunController(ROOT)
+    server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root)
     return server, server.token
 
 

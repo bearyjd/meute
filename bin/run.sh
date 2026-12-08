@@ -68,14 +68,24 @@ readonly MANIFEST_PY="${MEUTE_ROOT}/lib/manifest.py"
 # The harness is public; a real fleet config names private projects and says what
 # they do. repos.local.yaml is gitignored and wins when present, so you never have
 # to choose between committing your project list and using the tool.
-if [[ -n "${MEUTE_MANIFEST:-}" ]]; then
+readonly STATE_DIR="${MEUTE_ROOT}/state"
+MANAGED_SELECTION_DIR=""
+if [[ "${MEUTE_MANAGED_SELECTION:-}" == 1 ]]; then
+  [[ "${MEUTE_MANAGED_RUN_ID:-}" =~ ^[0-9a-f]{32}$ ]] || die "invalid managed run id"
+  MANAGED_SELECTION_DIR="${STATE_DIR}/managed-runs/tmp/${MEUTE_MANAGED_RUN_ID}/selection"
+fi
+readonly MANAGED_SELECTION_DIR
+if [[ -n "$MANAGED_SELECTION_DIR" ]]; then
+  readonly MANIFEST="${MANAGED_SELECTION_DIR}/manifest.yaml"
+  export MEUTE_MANIFEST="$MANIFEST"
+  export POLICY_OVERRIDE_FILE="${MANAGED_SELECTION_DIR}/policy-override"
+elif [[ -n "${MEUTE_MANIFEST:-}" ]]; then
   readonly MANIFEST="$MEUTE_MANIFEST"
 elif [[ -f "${MEUTE_ROOT}/repos.local.yaml" ]]; then
   readonly MANIFEST="${MEUTE_ROOT}/repos.local.yaml"
 else
   readonly MANIFEST="${MEUTE_ROOT}/repos.yaml"
 fi
-readonly STATE_DIR="${MEUTE_ROOT}/state"
 readonly CURSOR_FILE="${STATE_DIR}/cursor"
 readonly LOG_FILE="${STATE_DIR}/log"
 readonly LOCK_FILE="${STATE_DIR}/.lock"
@@ -260,16 +270,32 @@ main() {
   runlock_acquire "$LOCK_FILE" "${STATE_DIR}/lock-info" "$SLOT" "${FORCE_REPO}${FORCE_TASK:+/$FORCE_TASK}" "$WAIT_LOCK" \
     || skip lock "another run holds the lock"
   (( ! WAIT_LOCK )) || hold_gate   # a hold set while we waited for the lock
-  # A managed run may have lost its runner while its workload survives.
-  if [[ -e "${STATE_DIR}/managed-runs/runs.sqlite3" || -L "${STATE_DIR}/managed-runs/runs.sqlite3" ]]; then
-    local managed_hold
+  # Keep checking admission when a previously initialized store disappears.
+  if [[ -e "${STATE_DIR}/managed-runs" || -L "${STATE_DIR}/managed-runs" ||
+        -e "${STATE_DIR}/.managed-runs-initialized" || -L "${STATE_DIR}/.managed-runs-initialized" ]]; then
+    local managed_hold gate_status=0
     managed_hold="$(/usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" _gate \
-      --current="${MEUTE_MANAGED_RUN_ID:-}" 9>&- 2>&1)" \
-      || die "managed fleet admission refused: ${managed_hold}"
+      --required --current="${MEUTE_MANAGED_RUN_ID:-}" 9>&- 2>&1)" || gate_status=$?
+    if (( gate_status == 18 )); then
+      local blocking_run
+      blocking_run="$(jq -er '.run_id | select(type == "string" and test("^[0-9a-f]{32}$"))' <<< "$managed_hold")" \
+        || die "could not verify the managed fleet hold"
+      OUTCOME_CODE="managed-hold"
+      log_run "error" "reason=managed run ${blocking_run} holds the fleet"
+      (( ! OUTCOME_STRICT )) || exit "$(outcome_exit_status managed-hold)"
+      exit 1
+    fi
+    (( gate_status == 0 )) || die "could not verify the managed fleet hold"
   fi
   sweep_stale || true   # lib/sweep.sh: what a killed run left behind
 
-  python3 "$MANIFEST_PY" validate "$MANIFEST" >/dev/null || die "manifest failed validation"
+  if [[ -n "$MANAGED_SELECTION_DIR" ]]; then
+    (( RECORD_EVIDENCE )) || usage_die "a managed selection requires the forced evidence runner"
+    [[ -f "$MANIFEST" && -f "$POLICY_OVERRIDE_FILE" && -f "${MANAGED_SELECTION_DIR}/entry.json" ]] \
+      || die "managed selection snapshot is incomplete"
+  else
+    python3 "$MANIFEST_PY" validate "$MANIFEST" >/dev/null || die "manifest failed validation"
+  fi
 
   fleet_load_policy || die "could not read policy from ${MANIFEST}"
 
@@ -308,10 +334,14 @@ main() {
   if [[ "$SOURCE" == staged ]]; then
     plan_queue_unlock
     (( PLAN_MODE )) || skip no-queue "no staged plan entries for slot ${SLOT}"
+  elif [[ -n "$MANAGED_SELECTION_DIR" ]]; then
+    cat "${MANAGED_SELECTION_DIR}/entry.json" > "$queue_file" || die "managed selection entry is unavailable"
   elif (( ! PLAN_MODE )); then
     python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" > "$queue_file" || die "queue build failed"
   fi
-  fleet_load_scope || die "queue build failed"
+  # A managed selection already contains the force-selected entry. Fleet-wide
+  # scope accounting is only used for the eligibility of unforced queue entries.
+  [[ -n "$MANAGED_SELECTION_DIR" ]] || fleet_load_scope || die "queue build failed"
 
   FORCED=0
   [[ -z "$FORCE_REPO" && -z "$FORCE_TASK" ]] || FORCED=1
