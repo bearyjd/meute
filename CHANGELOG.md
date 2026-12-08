@@ -2,11 +2,8 @@
 
 All notable changes to Meute, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-**There are no tagged releases and no GitHub releases.** `main` is the only
-line of development (302 commits, 2026-08-28 to 2026-12-06, 86 merged pull
-requests at the time of writing). The milestones below are not versions: they
-are date ranges grouped by theme, reconstructed from `git log` and the merged
-pull request titles and descriptions. Dates are the PR merge date (UTC). `#N` is
+**There are no tagged releases and no GitHub releases.** Dated milestones group
+changes merged to `main`. Dates are the PR merge date (UTC). `#N` is
 a pull request on `bearyjd/meute`. Entries say what changes for the operator;
 where a PR description did not say, the entry stays at what the title says.
 
@@ -14,9 +11,29 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
-Nothing on `main` after the last milestone below (`ea5b0d8`, 2026-12-06).
-Work that exists only on unmerged branches is not listed here; see
-[docs/ROADMAP.md](docs/ROADMAP.md).
+### Fixed
+- Staged manual runs dispatch the approved manifest, policy, queue entry and
+  prompt from a private snapshot.
+- An initialized but missing run ledger blocks managed and legacy starts.
+  Browser drain starts surface an active managed hold before launching.
+- Recovery supervision starts before a managed launch claim commits. A retry
+  can reuse the claim without submitting the workload twice.
+- New launches get unique systemd service identities across checkouts. Earlier
+  runs keep their original service names through an upgrade.
+
+### Docs
+- Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md).
+
+## Milestone 8: managed host runs (2026-12-08)
+
+### Added
+- Managed manual starts from staged selections and optional managed daily and
+  weekly timers. Lifecycle controls use a private Paseo Unix socket or a
+  scoped loopback browser credential. Includes an API version, bounded run
+  history, stable refusal codes and a token tool. (#94)
+- Verified stop receipts, cancellation before admission, holds for unconfirmed
+  stops, reconciliation, periodic recovery, scratch cleanup and failed-unit
+  retirement. (#94)
 
 ## Milestone 7: scan, GitHub triage, hardening (2026-11-29 .. 2026-12-06)
 

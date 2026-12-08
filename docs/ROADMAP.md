@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `ea5b0d8` (2026-12-06). No dates are promised.
+Status of Meute as of `main` at `1efd82c` (2026-12-08).
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -19,19 +19,19 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 - Early GitHub triage and `meute scan` (#80 to #86), and the managed read
   surface for a disposable Fleet listener (#72).
 
+- Managed host runs with a scoped API, verified stop receipts, reconciliation,
+  recovery and failed-unit retirement landed in [Meute PR #94](https://github.com/bearyjd/meute/pull/94).
+
 ## In progress / in review
 
-- **Managed host mode: in review, not released.** Local, unmerged work exists on
-  the branch `managed/hardening` (head `8932353`), not on `main`. As described
-  by its author: a managed host run with a private Unix-socket API for a Paseo
-  plugin, verified systemd invocation and cgroup proof for stop, durable request
-  replay, a fleet hold for unconfirmed results, evidence-based reconcile,
-  scratch cleanup, failed-unit retirement, a token tool and a bounded run list.
-  `main` has no managed API. Nothing about it is a feature of the released or
-  merged tool until it merges. Source: the owner; branch head not checked from
-  this document.
-- No open pull requests on `bearyjd/meute` at the time of writing
-  (`gh pr list --state open`).
+- The managed-run follow-up brings the approved-input snapshot, missing-store
+  guard, independent launch recovery and per-launch service names to the
+  merged API. See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for
+  its backup, upgrade and rollback procedure.
+- The [Meute Fleet controls](https://github.com/bearyjd/meute-fleet-plugin/pull/42)
+  are still in draft. Before enrolling the live fleet, review authority on
+  the chosen shared daemon and test a single daily slot. Grant each action
+  scope only when the pilot needs it.
 
 ## Planned / open
 
