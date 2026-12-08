@@ -21,16 +21,13 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 
 ## In progress / in review
 
-- **Managed host mode: in review, not released.** Local, unmerged work exists on
-  the branch `managed/hardening` (head `8932353`), not on `main`. As described
-  by its author: a managed host run with a private Unix-socket API for a Paseo
-  plugin, verified systemd invocation and cgroup proof for stop, durable request
-  replay, a fleet hold for unconfirmed results, evidence-based reconcile,
-  scratch cleanup, failed-unit retirement, a token tool and a bounded run list.
-  `main` has no managed API. Nothing about it is a feature of the released or
-  merged tool until it merges. Source: the owner; branch head not checked from
-  this document.
-- No open pull requests on `bearyjd/meute` at the time of writing
+- Managed host mode is merged (#94, `1efd82c`); see the changelog. What is still
+  open: the Paseo plugin side that uses it is bearyjd/meute-fleet-plugin#42
+  (not merged when this was written). Not yet exercised: the listener dying
+  together with the user manager and restarting (startup recovery), and a stop
+  issued during the up-to-30-second window after a user-manager restart in
+  which a dead run still reads `running`. Source: the check run for #94.
+- No other open pull requests on `bearyjd/meute` at the time of writing
   (`gh pr list --state open`).
 
 ## Planned / open
