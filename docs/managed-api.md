@@ -83,9 +83,15 @@ key. If the caller exits before commit, SQLite rolls back the claim. A retry
 can then launch the run. After commit, the recovery service settles an
 interrupted launch without submitting a second workload.
 
-Managed listeners also run `managed-run recover` at startup and every 30
-seconds under a shared recovery lock. This resumes recovery if a per-run
-service was interrupted, including after a user-manager restart.
+Managed listeners also run `managed-run recover` at startup and then at
+30-second intervals under a shared recovery lock. This resumes recovery if
+a per-run service was interrupted, including after a user-manager restart.
+A run may still appear **Running** before the next recovery pass completes.
+A stop requested during that window can return **Stop requested** and then
+settle as **Unconfirmed** if the old systemd job can no longer supply stop
+proof. After verified reconciliation, the original outcome remains
+**Unconfirmed** and the hold is released. The recovery interval is a retry
+cadence. A busy recovery lock or an unavailable user bus can delay settlement.
 
 `install-timers --managed-host` (or `--managed-slot daily|weekly`) also
 installs `meute-managed-recover.timer`, which runs the same recovery every

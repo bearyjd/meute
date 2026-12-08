@@ -22,7 +22,9 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   runs keep their original service names through an upgrade.
 
 ### Docs
-- Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md).
+- Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md), including
+  provider account selection, shared-daemon scopes and tested listener recovery
+  after a systemd user-manager restart.
 
 ## Milestone 8: managed host runs (2026-12-08)
 

@@ -52,6 +52,20 @@ Require successful exit of both archive and database commands before relying on 
 - Compare the listener’s managed API version with the plugin’s required version. If you need new credentials, use [the managed token tool](managed-api.md#enabling-the-listener). Smoke-test the private socket and loopback browser with a read-only credential before granting action scopes.
 - A reviewed single-slot pilot uses `meute install-timers --managed-slot daily` (or `weekly`). The installer rewrites both slot units and arms both timers, with the other slot using the legacy launcher. Inspect both generated units against the maintenance record before using the installer on a customized system. Verify the selected launcher, the calendars, and the recovery timer before using live controls.
 
+## Existing Paseo daemon and provider accounts
+
+The Paseo plugin shares one Meute operator token across clients that have
+`daemon.manage` on that host. The plugin setting applies to the host. Each
+token scope bounds which actions those clients can request. Other code
+running as the same Unix user can access the listener and its local credential
+files directly. Use the existing daemon for the pilot only with clients and
+plugins you trust with the scopes you grant.
+
+Meute launches the provider CLI from a systemd user service under that Unix
+user. It uses the service's HOME and environment. Paseo's per-agent provider
+profile and environment overrides are independent. Verify the account visible
+to the systemd service before the first real workload.
+
 ## Roll back or restore
 
 1. Follow the same maintenance procedure through verified completion of active runs, holds and cleanup. A revision predating managed runs lacks the admission gate. Keep the fleet stopped until there is independent evidence that managed workloads are gone. Keep the current ledger and a fresh backup even after rolling back the code.
@@ -60,3 +74,16 @@ Require successful exit of both archive and database commands before relying on 
 4. Restore a snapshot only for lost or damaged state. Preserve the damaged files for inspection. Restore the SQLite snapshot and matching selection and configuration state while all writers are stopped. Check SQLite integrity and compare the known receipts and holds with the maintenance record. A snapshot predating later requests has lost their key bindings. Account for any later activity before permitting new work. Reopen listeners and re-arm only the units and scopes approved for the restored installation.
 
 Backing up the managed database alone cannot settle an unconfirmed run. Its stop and reconciliation evidence is still checked against the current machine and boot.
+
+
+## Tested listener restart
+
+A disposable systemd user manager and its private Meute listener restarted
+on both Meute `1efd82c` and the launch-safeguards follow-up `7882430`. With
+recovery briefly locked to reproduce the stale state, the API still listed a
+dead workload as **Running**. A stop request returned HTTP 202, held admission
+and carried no proof. After recovery resumed, the result became
+**Unconfirmed** without a recovery timer. The API replayed the earlier
+verified stop receipt unchanged. A stop-only credential could not reconcile.
+A separate reconciliation credential verified that the cgroup was drained
+and reopened admission while preserving the unconfirmed outcome.

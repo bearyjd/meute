@@ -29,9 +29,11 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   merged API. See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for
   its backup, upgrade and rollback procedure.
 - The [Meute Fleet controls](https://github.com/bearyjd/meute-fleet-plugin/pull/42)
-  are still in draft. Before enrolling the live fleet, review authority on
-  the chosen shared daemon and test a single daily slot. Grant each action
-  scope only when the pilot needs it.
+  have merged. The [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
+  verified a stop request sent while the ledger still showed **Running**.
+  Before enrolling the live fleet, check the provider account available to the
+  systemd service, choose the scopes shared by clients on the existing daemon,
+  and start with a single daily slot.
 
 ## Planned / open
 
