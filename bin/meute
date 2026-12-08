@@ -8,9 +8,10 @@
 #   doctor                        is this fleet deployable? checks the real scheduling environment
 #   health [--alert]              one line per reason the fleet may have stopped; exits 1 if any.
 #                                  --alert also pipes the text to policy.alert_cmd (hourly timer)
-#   install-timers                write and enable systemd user timers for both slots, the
-#                                  hourly health check, and OnFailure alerts for both run units;
-#                                  with a scan: section in the manifest, the scan timer too
+#   install-timers                 write and enable systemd user timers for both slots, health,
+#                                  and alerts; with a scan: section in the manifest, scan too
+#     --managed-host               manage and track both slot runs by ID
+#     --managed-slot daily|weekly  manage and track only the chosen slot by ID
 #   scan [--new] [--json]         every open issue and PR in the repositories you own, reach
 #                                  through an organisation or collaborate on, without a model:
 #                                  new and changed ones first. Marks them seen only when the
@@ -62,6 +63,12 @@
 #                                 manifest task (state/run-selections/); refused (writes-disabled)
 #                                 unless state/fleet-writes.enabled passes. It STARTS NOTHING:
 #                                 no run, no queue entry, and the scheduler never reads it
+#   managed-run <start|stop|list|status|reconcile|recover>
+#                                 local managed host-run prototype, with JSON results
+#   managed-token create --operator N --scopes read,start,stop,reconcile --credentials FILE [--plaintext-file F]
+#   managed-token check --browser FILE --paseo FILE
+#                                 issue a managed API token (prints it once) / verify the
+#                                 browser and Paseo credential files share none
 #   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
 #   select cancel <id> --operator O
 #                                 the selection's own operator withdraws it (idempotent)
@@ -87,8 +94,10 @@
 #                                  --json prints the inventory and ranking as one JSON object
 #                                  defaults to this checkout's parent directory
 #   tui                           the triage inbox, in the terminal (PRP-003 screen 1)
-#   web [--host H] [--port P] [--insecure-public]
+#   web [--host H] [--port P] [--insecure-public] [--managed-credentials FILE [--distinct-from PASEO_FILE]]
 #                                  the inbox in a browser; loopback by default
+#   web --paseo-managed-credentials FILE [--distinct-from BROWSER_FILE]
+#                                  the managed API on an owner-only Unix socket
 #   web --fleet-finding REPO/REPORT#N [--port P]
 #                                  a read-only Fleet view for an authenticated gateway
 #   help
@@ -824,12 +833,15 @@ cmd_tui() {
 # acknowledgement. The server only accepts requests whose Host header is the
 # bound host:port, so a non-loopback bind must use the address the browser uses.
 cmd_web() {
-  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding=""
+  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials="" distinct_from=""
   while (( $# )); do
     case "$1" in
       --host) (( $# >= 2 )) || die "web: --host needs a value"; host="$2"; [[ "$host" != --* ]] || die "web: --host needs a value, got '${host}'"; shift ;;
       --port) port="${2:?--port needs a value}"; [[ "$port" != --* ]] || die "web: --port needs a value, got '${port}'"; shift ;;
       --insecure-public) insecure_public=1 ;;
+      --managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --managed-credentials needs a file"; managed_credentials="$2"; shift ;;
+      --paseo-managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --paseo-managed-credentials needs a file"; paseo_credentials="$2"; shift ;;
+      --distinct-from) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --distinct-from needs a file"; distinct_from="$2"; shift ;;
       --fleet-finding) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --fleet-finding needs a repo/report#number"; fleet_finding="$2"; shift ;;
       *) die "web: unknown argument $1" ;;
     esac
@@ -837,6 +849,17 @@ cmd_web() {
   done
   [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) \
     || die "web: --port must be an integer 1-65535, got '${port}'"
+  if [[ -n "$paseo_credentials" ]]; then
+    [[ "$host" == "127.0.0.1" && "$port" == "8642" && -z "$fleet_finding$managed_credentials" ]] && (( ! insecure_public )) \
+      || die "web: the private Paseo listener runs separately from the browser"
+    local -a distinct_args=()
+    [[ -z "$distinct_from" ]] || distinct_args+=(--distinct-from "$distinct_from")
+    exec python3 "${MEUTE_ROOT}/tui/webserver.py" --paseo-managed-credentials "$paseo_credentials" "${distinct_args[@]}"
+  fi
+  if [[ -n "$managed_credentials" ]]; then
+    [[ "$host" == "127.0.0.1" && -z "$fleet_finding" ]] && (( ! insecure_public )) \
+      || die "web: managed operator controls require a loopback web server"
+  fi
   if [[ -n "$fleet_finding" ]]; then
     [[ "$host" == "127.0.0.1" ]] && (( ! insecure_public )) \
       || die "web: managed Fleet requires the 127.0.0.1 loopback bind"
@@ -854,7 +877,10 @@ cmd_web() {
     note "WARNING: binding ${host} -- plain HTTP, no login: the access token in the printed link and in every request the page makes crosses the network unencrypted, and anyone who obtains it can read and triage findings AND start fleet runs that spend your Claude/Codex quota. Open the link printed below, with the address exactly as shown (the Host check only accepts the bound host:port)"
   fi
   note "starting the inbox: open the link printed below, it carries the access token (Ctrl-C to stop)"
-  exec python3 "${MEUTE_ROOT}/tui/webserver.py" --host "$host" --port "$port"
+  local -a managed_args=()
+  [[ -z "$managed_credentials" ]] || managed_args+=(--managed-credentials "$managed_credentials")
+  [[ -z "$distinct_from" ]] || managed_args+=(--distinct-from "$distinct_from")
+  exec python3 "${MEUTE_ROOT}/tui/webserver.py" --host "$host" --port "$port" "${managed_args[@]}"
 }
 
 main() {
@@ -865,6 +891,8 @@ main() {
     doctor)   cmd_doctor "$@" ;;
     health)   cmd_health "$@" ;;
     install-timers) cmd_install_timers "$@" ;;
+    managed-run) exec /usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" "$@" ;;
+    managed-token) exec python3 "${MEUTE_ROOT}/tui/managed_token.py" "$@" ;;
     install-statusline) cmd_install_statusline "$@" ;;
     reports)  cmd_reports "$@" ;;
     evidence) exec python3 "${MEUTE_ROOT}/lib/evidence.py" "$@" ;;

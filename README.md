@@ -834,6 +834,11 @@ header. With the default bind, browse to `127.0.0.1:<port>`; with
 `--host localhost` the browser must use `localhost:<port>` (`127.0.0.1:<port>`
 then returns 403); a non-loopback bind must be browsed at the same address.
 
+Managed host runs (`meute managed-run`, `install-timers --managed-host`) and
+their token-protected API for the Paseo plugin are described in
+[docs/managed-api.md](docs/managed-api.md): threat model, credentials
+(`meute managed-token`), recovery, rollback and the error-code reference.
+
 An authenticated gateway can use the separate managed Fleet listener:
 
 ```sh

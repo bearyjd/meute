@@ -260,6 +260,13 @@ main() {
   runlock_acquire "$LOCK_FILE" "${STATE_DIR}/lock-info" "$SLOT" "${FORCE_REPO}${FORCE_TASK:+/$FORCE_TASK}" "$WAIT_LOCK" \
     || skip lock "another run holds the lock"
   (( ! WAIT_LOCK )) || hold_gate   # a hold set while we waited for the lock
+  # A managed run may have lost its runner while its workload survives.
+  if [[ -e "${STATE_DIR}/managed-runs/runs.sqlite3" || -L "${STATE_DIR}/managed-runs/runs.sqlite3" ]]; then
+    local managed_hold
+    managed_hold="$(/usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" _gate \
+      --current="${MEUTE_MANAGED_RUN_ID:-}" 9>&- 2>&1)" \
+      || die "managed fleet admission refused: ${managed_hold}"
+  fi
   sweep_stale || true   # lib/sweep.sh: what a killed run left behind
 
   python3 "$MANIFEST_PY" validate "$MANIFEST" >/dev/null || die "manifest failed validation"
@@ -507,7 +514,12 @@ run_entry() {
   # to be the worktree, not the repo it was cut from -- the first
   # market-comparison run had every Read/Glob of the original path denied.
   # Fixed here rather than at the call site because it is deterministic.
-  WORKTREE="${WORKTREE_DIR}/${repo}-${task}-${DATE}.$$"
+  if [[ -n "${MEUTE_MANAGED_RUN_ID:-}" ]]; then
+    [[ "$MEUTE_MANAGED_RUN_ID" =~ ^[0-9a-f]{32}$ ]] || die "invalid managed run id"
+    WORKTREE="${WORKTREE_DIR}/.managed-${MEUTE_MANAGED_RUN_ID}"
+  else
+    WORKTREE="${WORKTREE_DIR}/${repo}-${task}-${DATE}.$$"
+  fi
   # Inside the container the scratch tree is mounted at /work, so that is
   # what the prompt must call "checked out at": a host path the agent cannot
   # reach would fail every Read the template asks for.

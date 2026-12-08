@@ -26,16 +26,23 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hmac
 import json
 import os
 import re
 import secrets
+import socket
+import socketserver
+import stat
+import struct
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,12 +54,14 @@ import receipt_keys  # noqa: E402
 from report import ReportError  # noqa: E402
 
 sys.path.insert(0, HERE)
+import managed_web  # noqa: E402
 import runctl  # noqa: E402
 
 WEB_DIR = os.path.join(HERE, "web")
 STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
+    "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
 PLACEHOLDER = (
@@ -167,7 +176,9 @@ def get_index(h: "Handler", query: dict) -> None:
             page = f.read()
     except FileNotFoundError:
         page = PLACEHOLDER
-    h.send_bytes(200, page.replace("__TOKEN__", token).encode(),
+    page = page.replace("__TOKEN__", token).replace(
+        "__MANAGED_ENABLED__", "yes" if h.server.managed_credentials else "no")
+    h.send_bytes(200, page.encode(),
                  "text/html; charset=utf-8", {"Referrer-Policy": "no-referrer"})
 
 
@@ -266,6 +277,74 @@ def post_run_stop(h: "Handler", query: dict) -> None:
 
 def get_run_status(h: "Handler", query: dict) -> None:
     call_run(h, "status")
+
+
+MANAGED_PATH = "/api/v1/managed/"
+
+
+def list_limit(h: "Handler") -> int:
+    # Blank values count: "limit=" is invalid, not the default.
+    values = parse_qs(urlsplit(h.path).query, keep_blank_values=True).get("limit")
+    if values is None:
+        return managed_web.LIST_DEFAULT
+    if (len(values) != 1 or not re.fullmatch(r"[0-9]{1,4}", values[0])
+            or not 1 <= int(values[0]) <= managed_web.LIST_MAX):
+        raise BadRequest(f"limit must be an integer from 1 to {managed_web.LIST_MAX}")
+    return int(values[0])
+
+MANAGED_ROUTES = {
+    ("GET", "session"): None,
+    ("GET", "runs"): "read",
+    ("GET", "run"): "read",
+    ("GET", "inbox"): "read",
+    ("GET", "finding"): "read",
+    ("POST", "start"): "start",
+    ("POST", "stop"): "stop",
+    ("POST", "reconcile"): "reconcile",
+}
+
+
+def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
+    if not h.server.managed_credentials or (method, name) not in MANAGED_ROUTES:
+        return h.send_error_json(404, "not found")
+    identity = managed_web.authenticate(h.server.managed_credentials,
+                                        h.headers.get("Authorization", ""))
+    if identity is None:
+        return h.send_error_json(401, "managed operator credential required", "unauthorized")
+    operator, scopes = identity
+    scope = MANAGED_ROUTES[method, name]
+    if scope and scope not in scopes:
+        return h.send_error_json(403, "operator permission required", "permission-denied")
+    controller = h.server.managed_controller
+    try:
+        if name == "session":
+            return h.send_json(200, {"operator": operator, "scopes": sorted(scopes),
+                                     "api_version": managed_web.API_VERSION})
+        if name == "inbox":
+            return get_inbox(h, query)
+        if name == "finding":
+            return get_finding(h, query)
+        if name == "runs":
+            return h.send_json(200, controller.call("list", "--limit", str(list_limit(h))))
+        if name == "run":
+            values = query.get("id", [])
+            if len(values) != 1 or not managed_web.RUN_ID.fullmatch(values[0]):
+                raise BadRequest("a managed run id is required")
+            return h.send_json(200, controller.call("status", values[0]))
+        payload = h.read_json()
+        id_field = "selection_id" if name == "start" else "run_id"
+        if not isinstance(payload, dict) or set(payload) != {id_field, "request_key"}:
+            raise BadRequest(f"expected {id_field} and request_key")
+        target, key = payload[id_field], payload["request_key"]
+        if not isinstance(target, str) or not managed_web.RUN_ID.fullmatch(target):
+            raise BadRequest(f"invalid {id_field}")
+        if not isinstance(key, str) or not receipt_keys.KEY_RE.fullmatch(key):
+            raise BadRequest("invalid request key")
+        run = controller.call(name, target, "--operator", operator, "--key", key)
+        pending = run["phase"] in {"launching", "stopping"}
+        h.send_json(202 if pending else 200, run)
+    except managed_web.CommandError as exc:
+        h.send_json(exc.status, {"ok": False, "error": exc.code, "message": str(exc)})
 
 
 CLIENT_PAGES = ("inbox", "run")
@@ -369,7 +448,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status: int, obj: object) -> None:
         self.send_bytes(status, json.dumps(obj).encode(), "application/json")
 
-    def send_error_json(self, status: int, message: str) -> None:
+    managed_context = False  # managed API replies always carry a stable "error" code
+
+    def send_error_json(self, status: int, message: str, code: str | None = None) -> None:
+        if self.managed_context:
+            code = code or managed_web.STATUS_CODES.get(status, "unavailable")
+            return self.send_json(status, {"ok": False, "error": code, "message": message})
         self.send_json(status, {"ok": False, "message": message})
 
     def read_json(self) -> object:
@@ -385,7 +469,7 @@ class Handler(BaseHTTPRequestHandler):
             raise BadRequest("body is not valid JSON") from None
 
     # -- guard --
-    def _guard(self, method: str) -> bool:
+    def _guard(self, method: str, *, managed: bool = False) -> bool:
         expect = f"{self.server.bound_host}:{self.server.server_port}"
         if self.headers.get("Host") != expect:
             return False
@@ -396,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is not None and origin != f"http://{expect}":
             return False
+        if managed:
+            return True  # Managed requests use their own Authorization header.
         token = self.headers.get("X-Meute-Token", "")
         return hmac.compare_digest(token.encode(), self.server.token.encode())
 
@@ -410,9 +496,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         try:
-            if not self._guard(method):
-                return self.send_error_json(403, "forbidden")
             url = urlsplit(self.path)
+            managed = self.managed_context = url.path.startswith(MANAGED_PATH)
+            if not self._guard(method, managed=managed):
+                return self.send_error_json(403, "forbidden")
+            if managed:
+                return managed_request(self, method, url.path[len(MANAGED_PATH):], parse_qs(url.query))
             if method == "GET" and not self._read_ok(url.path):
                 return self.send_error_json(403, "forbidden")
             fn = route(method, url.path)
@@ -503,11 +592,13 @@ class Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         # The default traceback can print request-derived exception messages.
-        sys.stderr.write(f"webserver: {client_address[0]} - request handler failed\n")
+        address = client_address[0] if isinstance(client_address, tuple) else "local socket"
+        sys.stderr.write(f"webserver: {address} - request handler failed\n")
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            sys.stderr.write(f"webserver: {MAX_THREADS} connections busy, dropped {client_address[0]}\n")
+            address = client_address[0] if isinstance(client_address, tuple) else "local socket"
+            sys.stderr.write(f"webserver: {MAX_THREADS} connections busy, dropped {address}\n")
             self.shutdown_request(request)
             return
         try:
@@ -523,6 +614,103 @@ class Server(ThreadingHTTPServer):
             self.slots.release()
 
 
+class PaseoHandler(Handler):
+    managed_context = True
+
+    def address_string(self):
+        return "local socket"
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            if (self.headers.get("Host") != "localhost" or self.headers.get("Origin") is not None
+                    or self.headers.get("Sec-Fetch-Site") is not None):
+                return self.send_error_json(403, "forbidden")
+            url = urlsplit(self.path)
+            if not url.path.startswith(MANAGED_PATH):
+                return self.send_error_json(404, "not found")
+            managed_request(self, method, url.path[len(MANAGED_PATH):], parse_qs(url.query))
+        except BadRequest as exc:
+            self.send_error_json(400, str(exc))
+        except Exception as exc:
+            self.log_message("request failed (%s)", type(exc).__name__)
+            self.send_error_json(500, "internal error")
+
+
+class PaseoServer(Server):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", 0
+
+    def verify_request(self, request, client_address):
+        try:
+            peer = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", peer)
+            return uid == os.geteuid()
+        except OSError:
+            return False
+
+
+def owned_directory(path: Path, forbidden_bits: int) -> None:
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & forbidden_bits:
+        raise ValueError("Paseo socket directories must be real, owner-owned and protected")
+
+
+@contextmanager
+def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=None):
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("Paseo's private socket requires Linux peer credentials")
+    state = Path(root).resolve() / "state"
+    directory = state / "managed-api"
+    owned_directory(state, 0o022)
+    owned_directory(directory, 0o077)
+    address = directory / "meute.sock"
+    fd = os.open(directory / "listener.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("Paseo socket lock must be a private, owner-owned file")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Paseo managed socket is already running") from None
+        try:
+            existing = address.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.geteuid():
+                raise ValueError("refusing to replace a non-owned socket path")
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(address))
+                except ConnectionRefusedError:
+                    address.unlink()
+                else:
+                    raise ValueError("Paseo managed socket is already accepting connections")
+        with PaseoServer(str(address), PaseoHandler) as server:
+            created = address.lstat()
+            try:
+                address.chmod(0o600)
+                server.slots = threading.BoundedSemaphore(MAX_THREADS)
+                server.inbox_mod = inbox_mod
+                server.managed_credentials = credentials
+                server.managed_controller = managed_controller or managed_web.Controller(root)
+                yield server
+            finally:
+                try:
+                    current = address.lstat()
+                    if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                        address.unlink()
+                except FileNotFoundError:
+                    pass
+
+
 def validate_fleet_finding(value: str) -> None:
     rid, _, n = value.partition("#")
     parts = rid.split("/")
@@ -532,7 +720,8 @@ def validate_fleet_finding(value: str) -> None:
         raise ValueError("expected a finding identity of the form repo/report#number")
 
 
-def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None):
+def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None,
+                managed_credentials=None, managed_controller=None):
     """Build (server, token). port=0 picks a free port: read server.server_port.
 
     run_mod defaults to a RunController for ROOT; constructing one runs nothing.
@@ -542,6 +731,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
         validate_fleet_finding(finding)
         if host != "127.0.0.1":
             raise ValueError("managed Fleet requires the 127.0.0.1 loopback bind")
+    if managed_credentials and (host != "127.0.0.1" or finding is not None):
+        raise ValueError("managed operator controls require their own 127.0.0.1 web server")
     server = Server((host, port), FleetHandler if finding is not None else Handler)
     server.daemon_threads = True
     server.slots = threading.BoundedSemaphore(MAX_THREADS)
@@ -553,6 +744,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.inbox_mod = inbox_mod
     server.meute_root = root if root is not None else ROOT
     server.operator = WEB_OPERATOR
+    server.managed_credentials = managed_credentials
+    server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
     server.run_mod = run_mod if run_mod is not None else runctl.RunController(ROOT)
     return server, server.token
 
@@ -560,32 +753,68 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
 def main() -> None:
     ap = argparse.ArgumentParser(description="meute web inbox")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8642)
+    ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
+    ap.add_argument("--managed-credentials", metavar="FILE",
+                    help="enable managed-run operator controls on 127.0.0.1")
+    ap.add_argument("--paseo-managed-credentials", metavar="FILE",
+                    help="serve only the managed API on the private Paseo Unix socket")
+    ap.add_argument("--distinct-from", metavar="FILE",
+                    help="refuse to start if this credentials file shares a token digest "
+                         "with the other listener's credentials file")
     args = ap.parse_args()
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
     os.umask(0o077)
+    if args.paseo_managed_credentials:
+        if (args.managed_credentials or args.fleet_finding or args.port is not None
+                or args.host != "127.0.0.1"):
+            ap.error("the private Paseo listener runs separately from the browser")
+        try:
+            credentials = managed_web.load_credentials(args.paseo_managed_credentials)
+            if args.distinct_from:
+                managed_web.require_distinct(credentials, args.distinct_from)
+            with make_paseo_server(ROOT, credentials) as server:
+                print(f"meute Paseo managed API on {server.server_address}", flush=True)
+                recovery = managed_web.RecoveryLoop(server.managed_controller).start()
+                try:
+                    server.serve_forever()
+                finally:
+                    recovery.stop()
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
+        except KeyboardInterrupt:
+            pass
+        return
+    port = 8642 if args.port is None else args.port
     try:
-        server, token = make_server(args.host, args.port, finding=args.fleet_finding)
+        credentials = (managed_web.load_credentials(args.managed_credentials)
+                       if args.managed_credentials else None)
+        if credentials and args.distinct_from:
+            managed_web.require_distinct(credentials, args.distinct_from)
+        server, token = make_server(args.host, port, finding=args.fleet_finding,
+                                    managed_credentials=credentials)
     except ValueError as e:
         ap.error(str(e))
     except OSError as e:
         if e.errno != errno.EADDRINUSE:
             raise
-        sys.stderr.write(f"meute web: port {args.port} is already in use\n")
+        sys.stderr.write(f"meute web: port {port} is already in use\n")
         sys.exit(1)
     url = f"http://{server.bound_host}:{server.server_port}/"
     if token is None:
         print(f"meute managed Fleet on {url}", flush=True)
     else:
         print(f"meute web inbox on {url}?t={token}", flush=True)
+    recovery = managed_web.RecoveryLoop(server.managed_controller).start() if credentials else None
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if recovery:
+            recovery.stop()
         server.server_close()
 
 

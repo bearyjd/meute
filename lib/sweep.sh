@@ -48,10 +48,10 @@ _sweep_live() {
   [[ "$cmd" == *run.sh* ]]
 }
 
-# _sweep_worktree <dir>: a registered worktree or, under runtime: container,
+# _sweep_worktree <dir> [exact]: a registered worktree or, under runtime: container,
 # a plain clone. Both are named for the runner's PID.
 _sweep_worktree() {
-  local dir="$1" common="" branch="" tip="" first=""
+  local dir="$1" cleanup_scope="${2:-stale}" common="" branch="" tip="" first=""
   if [[ -f "$dir/.git" ]]; then
     common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || common=""
     branch="$(git -C "$dir" symbolic-ref -q --short HEAD 2>/dev/null)" || branch=""
@@ -62,14 +62,19 @@ _sweep_worktree() {
   fi
   if (( _sweep_dry )); then _sweep_say "worktree ${dir}"; return 0; fi
   if [[ -n "$common" ]]; then
-    git --git-dir="$common" worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf -- "$dir" 2>/dev/null
-    git --git-dir="$common" worktree prune >/dev/null 2>&1 || true
+    if [[ "$cleanup_scope" == exact ]]; then
+      git --git-dir="$common" worktree remove --force "$dir" >/dev/null 2>&1 || return 1
+    else
+      git --git-dir="$common" worktree remove --force "$dir" >/dev/null 2>&1 || rm -rf -- "$dir" 2>/dev/null
+      git --git-dir="$common" worktree prune >/dev/null 2>&1 || true
+    fi
     _sweep_done worktree "$dir" || return 0
     if [[ -n "$tip" && "$tip" == "$first" ]] \
        && git --git-dir="$common" branch -q -D "$branch" >/dev/null 2>&1; then
       _sweep_say "branch ${branch}"
     fi
   else
+    [[ "$cleanup_scope" != exact ]] || return 1
     rm -rf -- "$dir" 2>/dev/null
     _sweep_done worktree "$dir" || return 0
   fi
