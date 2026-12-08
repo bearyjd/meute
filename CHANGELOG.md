@@ -14,9 +14,21 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
-Nothing on `main` after the last milestone below (`ea5b0d8`, 2026-12-06).
 Work that exists only on unmerged branches is not listed here; see
 [docs/ROADMAP.md](docs/ROADMAP.md).
+
+### Added
+
+- Managed host runs and the managed API (#94, merged 2026-12-08): a private
+  Unix-socket API (`<MEUTE_ROOT>/state/managed-api/meute.sock`) with bearer
+  tokens and per-scope permissions (read, start, stop, reconcile), start from a
+  staged selection as a transient `meute-managed-<id>.service`, stop with
+  verified systemd and cgroup proof, durable request replay and key conflicts, a
+  fleet hold for unconfirmed results, evidence-based reconcile, failed-unit
+  retirement, a 30 second recovery loop, a bounded run list, and
+  `meute managed-token create|check`. See
+  [docs/managed-api.md](docs/managed-api.md). Known limit: after a user-manager
+  restart a dead run can read `running` for up to 30 seconds.
 
 ## Milestone 7: scan, GitHub triage, hardening (2026-11-29 .. 2026-12-06)
 
