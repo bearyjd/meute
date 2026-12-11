@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import uuid
 
@@ -32,6 +33,21 @@ OPERATIONS = ("finding.resolve", "finding.dismiss", "run.select", "run.start", "
               "run.reconcile")
 
 ABSENT = "r1:absent"
+
+
+# This stays outside managed-runs so removing the database directory cannot
+# make a previously managed fleet look pristine.
+MANAGED_STORE_MARKER = ".managed-runs-initialized"
+
+
+def managed_store_expected(state_dir: Path) -> bool:
+    for name in (MANAGED_STORE_MARKER, "managed-runs"):
+        try:
+            (state_dir / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def valid_report_id(rid: str) -> bool:

@@ -2,7 +2,7 @@
 
 Managed host runs let an operator start, watch, stop and reconcile individual
 host-runtime Meute runs by id. Each run is a transient systemd user unit
-(`meute-managed-<run id>.service`) tracked in a sqlite table. The same
+tracked in SQLite. The service identity is stored independently of the public run ID. The same
 operations are exposed to a local client (the Paseo plugin, or a browser page)
 through a token-protected HTTP API. This page covers the threat model, setup,
 operations and the API reference.
@@ -78,12 +78,20 @@ The plugin file is `{"token": "..."}`; clients send
 
 ### Recovery
 
-The listener runs `managed-run recover` at startup and then every 30 seconds
-on its own thread, off the request path and under the existing recovery
-`flock`. A dead run therefore cannot stay `running`, a `stopping` hold does
-not persist, and scratch cleanup still happens when no timer is installed. The
-browser listener does the same whenever it was started with managed
-credentials.
+Meute starts a per-run recovery service before committing the run and request
+key. If the caller exits before commit, SQLite rolls back the claim. A retry
+can then launch the run. After commit, the recovery service settles an
+interrupted launch without submitting a second workload.
+
+Managed listeners also run `managed-run recover` at startup and then at
+30-second intervals under a shared recovery lock. This resumes recovery if
+a per-run service was interrupted, including after a user-manager restart.
+A run may still appear **Running** before the next recovery pass completes.
+A stop requested during that window can return **Stop requested** and then
+settle as **Unconfirmed** if the old systemd job can no longer supply stop
+proof. After verified reconciliation, the original outcome remains
+**Unconfirmed** and the hold is released. The recovery interval is a retry
+cadence. A busy recovery lock or an unavailable user bus can delay settlement.
 
 `install-timers --managed-host` (or `--managed-slot daily|weekly`) also
 installs `meute-managed-recover.timer`, which runs the same recovery every
@@ -92,10 +100,22 @@ running.
 
 ## Database
 
-Runs live in `state/managed-runs/runs.sqlite3`. The schema is migrated in
-place on first open by a writable command: `ALTER TABLE runs ADD COLUMN` for
-`scratch_pending`, `retire_pending`, `machine` and `reconciliation` when they
-are missing. Read-only commands (`list`, `status`) never migrate.
+Runs and request keys live in `state/managed-runs/runs.sqlite3`. The first
+writable open of an existing store migrates it in place and creates
+`state/.managed-runs-initialized`. Read-only commands leave both files alone.
+Keep the marker with the rest of the state. If the database or its directory
+goes missing, managed and legacy starts are refused until the store is
+restored.
+
+New launches and their retries use their stored service identity. Existing
+runs retain the service names their earlier revision used.
+
+A staged manual run dispatches a private snapshot of the approved manifest,
+policy override, queue entry and template. Recovery removes this snapshot
+with the run's scratch files.
+
+See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for maintenance,
+backup, upgrade and rollback.
 
 ## Stopping, holds and reconciliation
 
@@ -141,16 +161,9 @@ no client can reach the API. Existing runs continue and are still tracked by
 
 ## Rolling back
 
-An older Meute ignores the table, so a held run would stop gating the fleet.
-Before downgrading, clear every hold:
-
-```sh
-meute managed-run list | jq -r '.runs[] | select(.fleet_hold) | .id'
-```
-
-Wait for `stopping` runs to resolve (`meute managed-run recover`), then
-reconcile each `unconfirmed` run until the command prints no ids. The extra
-columns are ignored by older code and kept by newer code.
+Use the [maintenance and rollback procedure](MANAGED-RUN-OPERATIONS.md#roll-back-or-restore).
+Finish active runs, holds and unit cleanup before switching to a revision
+that predates the current service names.
 
 ## API reference
 

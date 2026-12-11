@@ -2,11 +2,8 @@
 
 All notable changes to Meute, in the style of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-**There are no tagged releases and no GitHub releases.** `main` is the only
-line of development (302 commits, 2026-08-28 to 2026-12-06, 86 merged pull
-requests at the time of writing). The milestones below are not versions: they
-are date ranges grouped by theme, reconstructed from `git log` and the merged
-pull request titles and descriptions. Dates are the PR merge date (UTC). `#N` is
+**There are no tagged releases and no GitHub releases.** Dated milestones group
+changes merged to `main`. Dates are the PR merge date (UTC). `#N` is
 a pull request on `bearyjd/meute`. Entries say what changes for the operator;
 where a PR description did not say, the entry stays at what the title says.
 
@@ -14,21 +11,36 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
-Work that exists only on unmerged branches is not listed here; see
-[docs/ROADMAP.md](docs/ROADMAP.md).
+### Fixed
+- Staged manual runs dispatch the approved manifest, policy, queue entry and
+  prompt from a private snapshot.
+- An initialized but missing run ledger blocks managed and legacy starts.
+  Browser drain starts surface an active managed hold before launching.
+- Recovery supervision starts before a managed launch claim commits. A retry
+  can reuse the claim without submitting the workload twice.
+- New launches get unique systemd service identities across checkouts. Earlier
+  runs keep their original service names through an upgrade.
+
+### Docs
+- Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md), including
+  provider account selection, shared-daemon scopes and tested listener recovery
+  after a systemd user-manager restart. Joint browser and Paseo verification
+  also passed on 0.19.1.
+
+## Milestone 8: managed host runs (2026-12-08)
 
 ### Added
-
-- Managed host runs and the managed API (#94, merged 2026-12-08): a private
-  Unix-socket API (`<MEUTE_ROOT>/state/managed-api/meute.sock`) with bearer
-  tokens and per-scope permissions (read, start, stop, reconcile), start from a
-  staged selection as a transient `meute-managed-<id>.service`, stop with
-  verified systemd and cgroup proof, durable request replay and key conflicts, a
-  fleet hold for unconfirmed results, evidence-based reconcile, failed-unit
-  retirement, a 30 second recovery loop, a bounded run list, and
-  `meute managed-token create|check`. See
-  [docs/managed-api.md](docs/managed-api.md). Known limit: after a user-manager
-  restart a dead run can read `running` for up to 30 seconds.
+- Managed manual starts from staged selections and optional managed daily and
+  weekly timers. Lifecycle controls use a private Paseo Unix socket
+  (`<MEUTE_ROOT>/state/managed-api/meute.sock`) or a scoped loopback browser
+  credential. The API has a version, bounded run history, stable refusal codes,
+  and separate read, start, stop and reconcile scopes. Use
+  `meute managed-token create|check` to manage credentials. (#94)
+- Verified stop receipts, cancellation before admission, holds for unconfirmed
+  stops, reconciliation, periodic recovery, scratch cleanup and failed-unit
+  retirement. Requests replay by key and reject a key reused for a different
+  target. A dead run can still appear **Running** until recovery completes
+  after a user-manager restart. (#94)
 
 ## Milestone 7: scan, GitHub triage, hardening (2026-11-29 .. 2026-12-06)
 

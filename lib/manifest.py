@@ -162,7 +162,11 @@ def load(path: str) -> dict:
     if not os.path.isfile(path):
         raise ManifestError(f"manifest not found: {path}")
     with open(path, "r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle)
+        return parse_manifest(handle, path)
+
+
+def parse_manifest(source, path: str) -> dict:
+    data = yaml.safe_load(source)
     if data is None:
         raise ManifestError(f"manifest is empty: {path}")
     if not isinstance(data, dict):
@@ -854,10 +858,7 @@ def build_queue(data: dict, slot: str, root: str) -> list:
     return entries
 
 
-def cmd_validate(args: list) -> int:
-    manifest = args[0]
-    root = repo_root(manifest)
-    data = load(manifest)
+def validate_manifest(data: dict, root: str) -> None:
     merged_policy(data)
     unknown = unknown_policy_keys(data)
     if unknown:
@@ -873,6 +874,11 @@ def cmd_validate(args: list) -> int:
     # validate is the one step that runs exactly once per fire, so this is
     # where the journal hears about it.
     warn_unconsumed_rows(load_stages(root), consumed_keys(entries))
+
+
+def cmd_validate(args: list) -> int:
+    manifest = args[0]
+    validate_manifest(load(manifest), repo_root(manifest))
     print(f"ok: {manifest}")
     return 0
 

@@ -1,15 +1,21 @@
 """Regression checks for the host-run state machine without a user manager."""
 import fcntl
+import hashlib
 import json
-import unittest.mock
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import managed_runs as managed
+from test_run_selections import Fixture, manifest_doc
 
 REAL_RESET_FAILED = managed.reset_failed
 
@@ -21,11 +27,76 @@ class ManagedRunsTests(unittest.TestCase):
         self.state = Path(temp.name) / "state"
         self.enterContext(patch.object(managed, "STATE", self.state))
         self.spawn = self.enterContext(patch.object(managed.subprocess, "run"))
+        self.recovery_worker = self.enterContext(patch.object(managed, "start_recovery_worker"))
 
     def test_read_only_listing_does_not_create_state(self):
         with managed.database(readonly=True) as db:
             self.assertIsNone(db)
         self.assertFalse(self.state.exists())
+
+    def test_missing_database_in_initialized_store_refuses_reads_and_writes(self):
+        with managed.database():
+            pass
+        path = self.state / "managed-runs" / "runs.sqlite3"
+        path.unlink()
+        for readonly in (True, False):
+            with self.subTest(readonly=readonly), self.assertRaisesRegex(managed.Refused, "missing"):
+                with managed.database(readonly=readonly):
+                    self.fail("opened an initialized store without its database")
+            self.assertFalse(path.exists())
+
+    def test_upgrade_marks_existing_store_and_refuses_to_recreate_it_if_removed(self):
+        with managed.database():
+            pass
+        marker = self.state / managed.receipts.MANAGED_STORE_MARKER
+        marker.unlink()  # Model a ledger from before the initialization marker.
+        with managed.database(readonly=True):
+            pass
+        self.assertFalse(marker.exists())
+        with managed.database():
+            pass
+        self.assertTrue(marker.is_file())
+
+        store = self.state / "managed-runs"
+        store.rename(self.state.parent / "old-store")
+        for readonly in (True, False):
+            with self.subTest(readonly=readonly), self.assertRaisesRegex(managed.Refused, "store is missing"):
+                with managed.database(readonly=readonly):
+                    self.fail("lost store opened")
+            self.assertFalse(store.exists())
+        with self.assertRaisesRegex(OSError, "database is missing"):
+            managed.selections.selection_consumed(str(self.state), "a" * 32)
+
+    def test_same_manual_run_id_in_two_stores_gets_distinct_unit_names(self):
+        inputs = managed.SelectionInputs({"slot": "daily"}, {"timeout_seconds": 60}, b"", b"", b"")
+        identities = []
+        with (patch.object(managed.receipts, "writes_enabled", return_value=True),
+              patch.object(managed, "check_selection", return_value=inputs)):
+            for state in (self.state, self.state.parent / "other-state"):
+                with patch.object(managed, "STATE", state), managed.database() as db:
+                    request = {"selection": "a" * 32, "operator": "fixture", "key": "start-same"}
+                    run_id = managed.launch(db, **request)["id"]
+                    unit_name = managed.run_unit(managed.run_row(db, run_id))
+                    self.assertIn("--unit=" + unit_name, self.spawn.call_args.args[0])
+                    self.assertEqual(managed.launch(db, **request)["id"], run_id)
+                    self.assertEqual(managed.run_unit(managed.run_row(db, run_id)), unit_name)
+                    identities.append((run_id, unit_name))
+        self.assertEqual(identities[0][0], identities[1][0])
+        self.assertNotEqual(identities[0][1], identities[1][1])
+
+    def test_upgrade_keeps_legacy_unit_name_for_existing_run(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("ALTER TABLE runs DROP COLUMN unit_id")
+        with managed.database(readonly=True) as db:
+            self.assertEqual(managed.run_unit(managed.run_row(db, run_id)), managed.unit(run_id))
+        with managed.database() as db:
+            row = managed.run_row(db, run_id)
+            self.assertIsNone(row["unit_id"])
+            self.assertEqual(managed.run_unit(row), managed.unit(run_id))
+        with self.assertRaisesRegex(managed.Refused, "invalid managed unit id"):
+            managed.run_unit({"id": run_id, "unit_id": ""})
 
     def test_scheduled_coordinator_rejoins_a_pending_slot(self):
         with managed.database() as db:
@@ -212,6 +283,122 @@ class ManagedRunsTests(unittest.TestCase):
                 self.assertEqual(managed.held_run(db), run_id)
 
 
+    def test_snapshot_write_failure_records_exit_without_starting_runner(self):
+        nonce = b"fixture-nonce"
+        selection = "a" * 32
+        invocation = "b" * 32
+        info = {"InvocationID": invocation, "MainPID": str(os.getpid()), "ControlGroup": "/fixture"}
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET selection=?, launch_hash=? WHERE id=?",
+                           (selection, hashlib.sha256(nonce).hexdigest(), run_id))
+            self.spawn.reset_mock()
+            credential_dir = self.state / "credentials"
+            credential_dir.mkdir()
+            (credential_dir / "adopt").write_bytes(nonce)
+            cgroup = self.state / "fixture-cgroup"
+            cgroup.mkdir()
+            (cgroup / "cgroup.controllers").touch()
+            original_read_text = Path.read_text
+
+            def read_text(path, *args, **kwargs):
+                if path == Path("/proc/self/cgroup"):
+                    return "0::/fixture\n"
+                return original_read_text(path, *args, **kwargs)
+
+            inputs = managed.SelectionInputs({"repo": "alpha", "task": "review"}, {}, b"", b"", b"")
+            with (patch.dict(os.environ, {"INVOCATION_ID": invocation, "CREDENTIALS_DIRECTORY": str(credential_dir)}),
+                  patch.object(managed, "CGROUP", cgroup),
+                  patch.object(Path, "read_text", read_text),
+                  patch.object(managed, "show_unit", return_value=info),
+                  patch.object(managed, "check_selection", return_value=inputs),
+                  patch.object(managed.SelectionInputs, "save", side_effect=PermissionError),
+                  patch("sys.stderr")):
+                self.assertEqual(managed.worker(db, run_id), 70)
+            self.spawn.assert_not_called()
+            self.assertEqual(managed.run_row(db, run_id)["exit_code"], 70)
+
+    def test_start_does_not_release_work_without_independent_recovery(self):
+        self.recovery_worker.side_effect = managed.subprocess.SubprocessError()
+        with managed.database() as db:
+            result = managed.launch(db, slot="daily")
+            self.assertEqual(result["phase"], "finished")
+            self.assertEqual(result["exit_code"], 75)
+            self.assertEqual(result["reason"], "independent recovery could not start")
+            self.assertIsNone(managed.run_row(db, result["id"])["launch_hash"])
+        self.recovery_worker.assert_called_once_with(result["id"], ANY)
+        self.spawn.assert_not_called()
+
+    def test_crash_while_arranging_watcher_rolls_back_run_and_request(self):
+        selection = "a" * 32
+        inputs = managed.SelectionInputs({"slot": "daily"}, {"timeout_seconds": 60}, b"", b"", b"")
+        with (managed.database() as db,
+              patch.object(managed.receipts, "writes_enabled", return_value=True),
+              patch.object(managed, "check_selection", return_value=inputs)):
+            args = {"selection": selection, "key": "manual-start"}
+            self.recovery_worker.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                managed.launch(db, **args)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+            self.assertEqual(managed.list_runs(db)["runs"], [])
+            self.spawn.assert_not_called()
+            abandoned = self.recovery_worker.call_args.args[1]
+            self.recovery_worker.side_effect = None
+            launched = managed.launch(db, **args)
+            row = managed.run_row(db, launched["id"])
+            self.assertNotEqual(row["recovery_id"], abandoned)
+            with patch.object(managed, "recover") as recover:
+                managed.watch_run(db, row["id"], abandoned)
+                recover.assert_not_called()
+
+    def test_legacy_pending_retry_attaches_watcher_without_submitting_workload(self):
+        with managed.database() as db:
+            first = managed.launch(db, slot="daily")
+            with managed.write(db):
+                db.execute("UPDATE runs SET recovery_id=NULL WHERE id=?", (first["id"],))
+            self.spawn.reset_mock()
+            self.recovery_worker.reset_mock()
+            self.assertEqual(managed.launch(db, slot="daily"), first)
+            self.assertEqual(managed.launch(db, slot="daily"), first)
+            self.recovery_worker.assert_called_once_with(first["id"], ANY)
+            self.spawn.assert_not_called()
+
+    def test_watcher_for_rolled_back_run_exits_without_recovery(self):
+        with managed.database() as db, patch.object(managed, "recover") as recover:
+            managed.watch_run(db, "a" * 32, "b" * 32)
+            recover.assert_not_called()
+
+    def test_recovery_worker_watches_only_its_run_through_scratch_cleanup(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
+            passes = []
+
+            def settle(connection, *, only):
+                self.assertIs(connection, db)
+                self.assertEqual(only, run_id)
+                passes.append(only)
+                with managed.write(db):
+                    db.execute("UPDATE runs SET phase='finished', scratch_pending=? WHERE id=?",
+                               (int(len(passes) == 1), run_id))
+
+            with (patch.object(managed, "recover", side_effect=settle),
+                  patch.object(managed.time, "sleep") as sleep):
+                managed.watch_run(db, run_id, managed.run_row(db, run_id)["recovery_id"])
+            self.assertEqual(passes, [run_id, run_id])
+            sleep.assert_called_once()
+
+    def test_per_run_recovery_does_not_settle_another_run(self):
+        with managed.database() as db:
+            first = managed.launch(db, slot="daily")["id"]
+            second = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("UPDATE runs SET boot='another-boot'")
+            managed.recover(db, only=first)
+            self.assertEqual(managed.run_row(db, first)["phase"], "unconfirmed")
+            self.assertEqual(managed.run_row(db, second)["phase"], "launching")
+
+
 class BoundedListingTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -365,7 +552,7 @@ class RetireFailedUnitTests(unittest.TestCase):
             self.assertEqual((row["phase"], row["retire_pending"]), ("stopped", 1))
             with patch.object(managed, "show_unit", return_value=self.info()):
                 managed.retire_failed_units(db)
-            self.reset.assert_called_once_with(f"meute-managed-{run_id}.service")
+            self.reset.assert_called_once_with(f"meute-managed-{run_id}-{row['unit_id']}.service")
             self.assertEqual(self.pending(db, run_id), 0)
             self.assertEqual(managed.run_row(db, run_id)["phase"], "stopped")
 
@@ -488,6 +675,7 @@ class RetireFailedUnitTests(unittest.TestCase):
                     "operator TEXT NOT NULL, selection TEXT UNIQUE, boot TEXT NOT NULL, phase TEXT NOT NULL, "
                     "created INTEGER NOT NULL, manifest TEXT NOT NULL, policy TEXT NOT NULL, launch_hash TEXT, "
                     "invocation TEXT, cgroup TEXT, hierarchy TEXT, exit_code INTEGER, proof TEXT, reason TEXT)")
+        old.execute("CREATE TABLE requests (id TEXT PRIMARY KEY, target TEXT NOT NULL, run_id TEXT NOT NULL)")
         old.execute("INSERT INTO runs VALUES ('a', 'manual', 'daily', 'o', NULL, 'b', 'stopped', 1, 'm', 'p', "
                     "NULL, NULL, NULL, NULL, NULL, NULL, NULL)")
         old.commit()
@@ -496,3 +684,75 @@ class RetireFailedUnitTests(unittest.TestCase):
             columns = {c["name"] for c in db.execute("PRAGMA table_info(runs)")}
             self.assertLessEqual({"scratch_pending", "retire_pending", "machine", "reconciliation"}, columns)
             self.assertEqual(db.execute("SELECT retire_pending FROM runs").fetchone()[0], 0)
+
+
+class SelectionDispatchTests(unittest.TestCase):
+    def test_real_runner_uses_captured_manifest_policy_entry_and_template(self):
+        fixture = Fixture(self)
+        for folder in ("bin", "lib"):
+            (fixture.root / folder).unlink()
+            shutil.copytree(managed.ROOT / folder, fixture.root / folder,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self.enterContext(patch.object(managed, "ROOT", fixture.root))
+        self.enterContext(patch.object(managed, "STATE", fixture.state))
+        repo = fixture.repo_path
+        repo.mkdir()
+        subprocess.run(["git", "init", "-qb", "main", repo], check=True)
+        (repo / "fixture.txt").write_text("Synthetic fixture")
+        subprocess.run(["git", "-C", repo, "add", "--", "fixture.txt"], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.email=fixture@localhost",
+                        "-c", "user.name=Fixture", "commit", "-qm", "Fixture"], check=True)
+        config = manifest_doc(repo)
+        config["defaults"] = {"engine": "claude"}
+        config["policy"] = {"max_load_per_cpu": 0, "min_free_mb": 0}
+        fixture.write_manifest(config)
+        policy = fixture.state / "policy-override"
+        policy.write_text(f"quota_floor_percent\t20\t{int(time.time()) + 300}\tfixture\n")
+        code, selected = fixture.stage(now=int(time.time()))
+        self.assertEqual(code, 0, selected)
+        approved = managed.check_selection(selected["selection"]["selection_id"], "alice",
+                                           str(fixture.manifest), str(policy), for_dispatch=True)
+
+        # These changes land after the worker's check, just before runner dispatch.
+        (fixture.root / "tmpl/review.md").write_text("UNAPPROVED REPLACEMENT")
+        with self.assertRaisesRegex(managed.Refused, "selection configuration changed"):
+            managed.check_selection(selected["selection"]["selection_id"], "alice",
+                                    str(fixture.manifest), str(policy), for_dispatch=True)
+        config["repos"][0]["path"] = str(fixture.root / "wrong-repo")
+        fixture.write_manifest(config)
+        policy.write_text(f"quota_floor_percent\t95\t{int(time.time()) + 300}\tfixture\n")
+        run_id = selected["run_id"]
+        with managed.database():
+            pass
+        temp_parent = fixture.state / "managed-runs" / "tmp" / run_id
+        approved.save(temp_parent / "selection")
+        stub_dir = fixture.root / "stub"
+        stub_dir.mkdir()
+        engine = stub_dir / "claude"
+        engine.write_text("""#!/bin/bash
+if [[ "$1" == auth ]]; then
+  printf '{"loggedIn":true,"subscriptionType":"max","authMethod":"stub"}\n'
+  exit 0
+fi
+if [[ " $* " == *" -p "* ]]; then
+  cat > "$(dirname "$0")/prompt"
+  jq -n '{is_error:false,result:"## Summary\nFixture",total_cost_usd:0,num_turns:1}'
+  exit 0
+fi
+exit 1
+""")
+        engine.chmod(0o700)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("MEUTE_")}
+        env.update(PATH=f"{stub_dir}:{os.environ['PATH']}", MEUTE_MANAGED_SELECTION="1",
+                   MEUTE_MANAGED_RUN_ID=run_id, MEUTE_TMPDIR=str(temp_parent),
+                   MEUTE_MANIFEST=str(fixture.manifest), POLICY_OVERRIDE_FILE=str(policy),
+                   MEUTE_CLAUDE_QUOTA_CMD="printf 50")
+        result = subprocess.run(
+            [fixture.root / "bin/run.sh", "daily", "--runtime", "host", "--source", "manifest",
+             "--repo", "alpha", "--task", "review", "--record-evidence", "--strict-exit"],
+            cwd=fixture.root, env=env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((stub_dir / "prompt").read_text(), "Review alpha\n")
+        log = (fixture.state / "log").read_text()
+        self.assertIn("quota=50:", log)
+        self.assertIn("policy=override", log)

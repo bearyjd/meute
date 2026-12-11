@@ -47,6 +47,7 @@ DRAIN_STOPS = {
     13: "skipped: the quota floor was reached",
     15: "skipped: the host is too loaded or low on disk",
     17: "the staged plan failed validation",
+    18: "a managed run is holding the fleet",
 }
 NEXT_SLOT_STATUSES = (0, 14)  # finished, or nothing eligible: go on to the weekly slot
 RUN_OUTPUT = ".plan-web-run.log"  # under state/; matches the .gitignore'd state/.plan-*

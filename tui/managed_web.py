@@ -116,6 +116,14 @@ class Controller:
         self.root = Path(root)
         self.script = self.root / "lib" / "managed_runs.py"
 
+    def check_admission(self):
+        try:
+            if not receipt_keys.managed_store_expected(self.root / "state"):
+                return
+        except OSError as exc:
+            raise CommandError(503, "unavailable", "Managed run service unavailable") from exc
+        self.call("_gate", "--required")
+
     def call(self, operation, *args):
         try:
             process = subprocess.run(

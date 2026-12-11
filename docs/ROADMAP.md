@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `ea5b0d8` (2026-12-06). No dates are promised.
+Status of Meute as of `main` at `ba66c38`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -18,17 +18,24 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   (3.1a, 3.1b), run selections (3.2) (#66 to #79).
 - Early GitHub triage and `meute scan` (#80 to #86), and the managed read
   surface for a disposable Fleet listener (#72).
+- Managed host runs with a scoped API, verified stop receipts, reconciliation,
+  recovery and failed-unit retirement landed in [Meute PR #94](https://github.com/bearyjd/meute/pull/94).
 
 ## In progress / in review
 
-- Managed host mode is merged (#94, `1efd82c`); see the changelog. What is still
-  open: the Paseo plugin side that uses it is bearyjd/meute-fleet-plugin#42
-  (not merged when this was written). Not yet exercised: the listener dying
-  together with the user manager and restarting (startup recovery), and a stop
-  issued during the up-to-30-second window after a user-manager restart in
-  which a dead run still reads `running`. Source: the check run for #94.
-- No other open pull requests on `bearyjd/meute` at the time of writing
-  (`gh pr list --state open`).
+- [Meute PR #96](https://github.com/bearyjd/meute/pull/96) brings the
+  approved-input snapshot, missing-store
+  guard, independent launch recovery and per-launch service names to the
+  merged API. See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for
+  its backup, upgrade and rollback procedure.
+- The [Meute Fleet controls](https://github.com/bearyjd/meute-fleet-plugin/pull/42)
+  have merged. The [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
+  verified a stop request sent while the ledger still showed **Running**. A separate
+  [joint check on Paseo 0.19.1](MANAGED-RUN-OPERATIONS.md#tested-paseo-versions)
+  exercised both start and stop on the daemon version planned for the pilot.
+  Before enrolling the live fleet, check the provider account available to the
+  systemd service, choose the scopes shared by clients on the existing daemon,
+  and start with a single daily slot.
 
 ## Planned / open
 

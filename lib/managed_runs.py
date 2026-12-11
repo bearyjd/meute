@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +29,8 @@ import run_selections as selections
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "state"
 TERMINAL = {"finished", "stopped", "unconfirmed"}
+LAUNCH_HASH = re.compile(r"[0-9a-f]{64}")
+FLEET_HELD_EXIT = 18
 RECONCILIATION_EVIDENCE = {"admission-closed", "cgroup-drained", "same-host-reboot"}
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 MACHINE_ID = Path("/etc/machine-id")
@@ -42,39 +47,82 @@ class FleetHeld(Refused):
         self.run_id = run_id
 
 
+def mark_store_initialized():
+    marker = STATE / receipts.MANAGED_STORE_MARKER
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    selections._fsync_dir(str(STATE))
+    return True
+
+
 @contextmanager
 def database(*, readonly=False):
     directory = STATE / "managed-runs"
     path = directory / "runs.sqlite3"
-    if readonly:
-        if not path.exists():
+    new_store = False
+    try:
+        directory_mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        if readonly:
+            if receipts.managed_store_expected(STATE):
+                raise Refused("initialized managed run store is missing") from None
             yield None
             return
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            yield db
-        return
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=10)) as db:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        selections._fsync_dir(str(STATE.parent))
+        # Only the marker creator may initialize a missing ledger. A crash
+        # between the marker and the ledger leaves admission closed.
+        if not mark_store_initialized():
+            raise Refused("initialized managed run store is missing") from None
+        directory.mkdir(mode=0o700)
+        selections._fsync_dir(str(STATE))
+        directory_mode = directory.lstat().st_mode
+        new_store = True
+    if not readonly and not new_store:
+        mark_store_initialized()
+    if not stat.S_ISDIR(directory_mode):
+        raise Refused("managed run store must be a directory")
+    if not new_store:
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise Refused("managed run database must be a regular file")
+        except FileNotFoundError:
+            raise Refused("managed run database is missing from its store") from None
+    mode = "ro" if readonly else ("rwc" if new_store else "rw")
+    with closing(sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}",
+                                 uri=True, timeout=10)) as db:
         db.row_factory = sqlite3.Row
+        if readonly:
+            yield db
+            return
         db.execute("PRAGMA synchronous=FULL")
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT NOT NULL,
-                operator TEXT NOT NULL, selection TEXT UNIQUE, boot TEXT NOT NULL,
-                phase TEXT NOT NULL, created INTEGER NOT NULL, manifest TEXT NOT NULL,
-                policy TEXT NOT NULL, launch_hash TEXT, invocation TEXT, cgroup TEXT,
-                hierarchy TEXT, exit_code INTEGER, proof TEXT,
-                scratch_pending INTEGER NOT NULL DEFAULT 0,
-                retire_pending INTEGER NOT NULL DEFAULT 0,
-                retire_attempts INTEGER NOT NULL DEFAULT 0,
-                reason TEXT, machine TEXT, reconciliation TEXT
-            );
-            CREATE TABLE IF NOT EXISTS requests (
-                id TEXT PRIMARY KEY, target TEXT NOT NULL, run_id TEXT NOT NULL
-            );
-        """)
+        if new_store:
+            db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, origin TEXT NOT NULL, slot TEXT NOT NULL,
+                    operator TEXT NOT NULL, selection TEXT UNIQUE, boot TEXT NOT NULL,
+                    phase TEXT NOT NULL, created INTEGER NOT NULL, manifest TEXT NOT NULL,
+                    policy TEXT NOT NULL, launch_hash TEXT, invocation TEXT, cgroup TEXT,
+                    hierarchy TEXT, exit_code INTEGER, proof TEXT,
+                    scratch_pending INTEGER NOT NULL DEFAULT 0,
+                    retire_pending INTEGER NOT NULL DEFAULT 0,
+                    retire_attempts INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT, machine TEXT, reconciliation TEXT, recovery_id TEXT, unit_id TEXT
+                );
+                CREATE TABLE requests (
+                    id TEXT PRIMARY KEY, target TEXT NOT NULL, run_id TEXT NOT NULL
+                );
+                COMMIT;
+            """)
         with write(db):
+            db.execute("SELECT id FROM requests LIMIT 0")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(runs)")}
             if "scratch_pending" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN scratch_pending INTEGER NOT NULL DEFAULT 0")
@@ -86,6 +134,10 @@ def database(*, readonly=False):
                 db.execute("ALTER TABLE runs ADD COLUMN machine TEXT")
             if "reconciliation" not in columns:
                 db.execute("ALTER TABLE runs ADD COLUMN reconciliation TEXT")
+            if "recovery_id" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN recovery_id TEXT")
+            if "unit_id" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN unit_id TEXT")
         yield db
 
 
@@ -195,10 +247,18 @@ def prior(db, key, target):
     return row["run_id"] if row else None
 
 
-def unit(run_id):
+def unit(run_id, unit_id=None):
     if not selections.ID_RE.fullmatch(run_id):
         raise Refused("invalid run id")
-    return f"meute-managed-{run_id}.service"
+    if unit_id is None:
+        return f"meute-managed-{run_id}.service"  # Run created by an earlier prototype.
+    if not isinstance(unit_id, str) or not selections.ID_RE.fullmatch(unit_id):
+        raise Refused("invalid managed unit id")
+    return f"meute-managed-{run_id}-{unit_id}.service"
+
+
+def run_unit(row):
+    return unit(row["id"], row["unit_id"] if "unit_id" in row.keys() else None)
 
 
 def config_paths():
@@ -209,7 +269,26 @@ def config_paths():
             str(Path(os.environ.get("POLICY_OVERRIDE_FILE") or STATE / "policy-override").absolute()))
 
 
-def check_selection(sel_id, operator, manifest, policy):
+@dataclass(frozen=True)
+class SelectionInputs:
+    record: dict
+    entry: dict
+    manifest: bytes
+    policy: bytes
+    template: bytes
+
+    def save(self, directory: Path) -> None:
+        directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700)
+        (directory / "manifest.yaml").write_bytes(self.manifest)
+        (directory / "policy-override").write_bytes(self.policy)
+        template = directory / "prompt.md"
+        template.write_bytes(self.template)
+        (directory / "entry.json").write_text(
+            json.dumps({**self.entry, "template": str(template)}) + "\n", encoding="utf-8")
+
+
+def check_selection(sel_id, operator, manifest, policy, *, for_dispatch=False):
     record = selections.load(str(STATE), sel_id)
     if not isinstance(record, dict) or record["operator"] != operator:
         raise Refused("selection is unavailable for this operator")
@@ -220,17 +299,52 @@ def check_selection(sel_id, operator, manifest, policy):
         raise Refused("selection is cancelled or expired")
     if record.get("product_task"):
         raise Refused("product-task selections are unavailable in this prototype")
-    revision = selections.config_rev(selections._read_bytes(manifest),
-                                     selections._read_bytes(policy), policy)
-    data = selections.manifest.load(manifest)
-    entry, project, task = selections._validated_entry(
-        data, str(ROOT), record["repo"], record["task"], record["slot"])
-    if (revision != record["config_rev"] or
-            selections.entry_digest(entry, project, task, str(ROOT)) != record["entry_digest"]):
+    manifest_bytes = selections._read_bytes(manifest)
+    policy_bytes = selections._read_bytes(policy)
+    revision = selections.config_rev(manifest_bytes, policy_bytes, policy)
+    if revision != record["config_rev"]:
+        raise Refused("selection configuration changed")
+    try:
+        data = selections.manifest.parse_manifest(manifest_bytes.decode("utf-8"), manifest)
+        entry, project, task = selections._validated_entry(
+            data, str(ROOT), record["repo"], record["task"], record["slot"])
+        template_bytes = Path(entry["template"]).read_bytes()
+        if for_dispatch:
+            selections.manifest.validate_manifest(data, str(ROOT))
+    except (selections.manifest.ManifestError, selections.manifest.yaml.YAMLError, UnicodeDecodeError,
+            FileNotFoundError) as exc:
+        raise Refused("selection configuration changed") from exc
+    if selections.entry_digest(entry, project, task, template_bytes) != record["entry_digest"]:
         raise Refused("selection configuration changed")
     if entry.get("runtime") != "host":
         raise Refused("selection requires a container")
-    return record, entry
+    return SelectionInputs(record, entry, manifest_bytes, policy_bytes, template_bytes)
+
+
+def start_recovery_worker(run_id, recovery_id):
+    subprocess.run([
+        "systemd-run", "--user", "--quiet", f"--unit=meute-recover-{run_id}-{recovery_id}.service",
+        f"--working-directory={ROOT}", "--expand-environment=no", "--collect",
+        "--property=Type=exec", "--property=Restart=on-failure", "--property=RestartSec=3s",
+        "--property=UMask=0077", "--setenv=PATH=" + os.environ["PATH"],
+        sys.executable, str(Path(__file__).resolve()), "_watch", run_id, recovery_id,
+    ], check=True, timeout=8)
+
+
+def supervise_launch(db, run_id):
+    """The watcher must exist before the launch and request can commit."""
+    recovery_id = uuid.uuid4().hex
+    start_recovery_worker(run_id, recovery_id)
+    db.execute("UPDATE runs SET recovery_id=? WHERE id=?", (recovery_id, run_id))
+
+
+def rejoin_launch(db, row):
+    if row["phase"] not in TERMINAL and row["recovery_id"] is None:
+        try:
+            supervise_launch(db, row["id"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refused("independent recovery could not start") from exc
+    return view(row)
 
 
 def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime_limit=2400):
@@ -244,13 +358,13 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
         if binding:
             existing = prior(db, binding, selection)
             if existing:
-                return view(run_row(db, existing))
+                return rejoin_launch(db, run_row(db, existing))
             require_admission(db)
             if not receipts.writes_enabled(str(STATE)):
                 raise Refused("writes-disabled")
-            record, entry = check_selection(selection, operator, manifest, policy)
-            runtime_limit = int(entry["timeout_seconds"]) + 600
-            slot = record["slot"]
+            inputs = check_selection(selection, operator, manifest, policy)
+            runtime_limit = int(inputs.entry["timeout_seconds"]) + 600
+            slot = inputs.record["slot"]
             if db.execute("SELECT 1 FROM runs WHERE selection = ?", (selection,)).fetchone():
                 raise Refused("selection already consumed")
             if Path(selections.run_dir(str(STATE), selection)).exists():
@@ -260,22 +374,29 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
                                     AND phase IN ('launching', 'running', 'stopping')""",
                                  (slot,)).fetchone()
             if pending:
-                return view(pending)
+                return rejoin_launch(db, pending)
             require_admission(db)
         run_id = selections.run_id(selection) if manual else uuid.uuid4().hex
+        unit_id = uuid.uuid4().hex
         db.execute("""INSERT INTO runs (id, origin, slot, operator, selection, boot, phase,
-                   created, manifest, policy, launch_hash, machine)
-                   VALUES (?, ?, ?, ?, ?, ?, 'launching', ?, ?, ?, ?, ?)""",
+                   created, manifest, policy, launch_hash, machine, unit_id)
+                   VALUES (?, ?, ?, ?, ?, ?, 'launching', ?, ?, ?, ?, ?, ?)""",
                    (run_id, origin, slot, operator, selection, BOOT_ID.read_text().strip(),
-                    int(time.time()), manifest, policy, launch_hash, machine_identity()))
+                    int(time.time()), manifest, policy, launch_hash, machine_identity(), unit_id))
         if binding:
             db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, selection, run_id))
+        try:
+            supervise_launch(db, run_id)
+        except (OSError, subprocess.SubprocessError):
+            db.execute("""UPDATE runs SET phase='finished', exit_code=75, launch_hash=NULL,
+                          reason='independent recovery could not start' WHERE id=?""", (run_id,))
+            return view(run_row(db, run_id))
     try:
         with tempfile.NamedTemporaryFile(dir=STATE / "managed-runs") as credential:
             credential.write(nonce)
             credential.flush()
             subprocess.run([
-                "systemd-run", "--user", "--quiet", f"--unit={unit(run_id)}",
+                "systemd-run", "--user", "--quiet", f"--unit={unit(run_id, unit_id)}",
                 f"--working-directory={ROOT}", "--expand-environment=no",
                 "--property=Type=exec", "--property=KillMode=control-group",
                 "--property=TimeoutStopSec=10s", "--property=Restart=no",
@@ -292,9 +413,9 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
     return view(run_row(db, run_id))
 
 
-def show_unit(run_id):
+def show_unit(name):
     response = subprocess.run(
-        ["systemctl", "--user", "show", unit(run_id), "-p", "InvocationID",
+        ["systemctl", "--user", "show", name, "-p", "InvocationID",
          "-p", "MainPID", "-p", "ControlGroup", "-p", "ActiveState",
          "-p", "LoadState", "-p", "Job"],
         check=True, capture_output=True, text=True, timeout=4)
@@ -314,7 +435,7 @@ def cgroup_hierarchy():
 
 
 def worker(db, run_id):
-    info = show_unit(run_id)
+    info = show_unit(run_unit(run_row(db, run_id)))
     invocation = os.environ.get("INVOCATION_ID")
     cgroup = info.get("ControlGroup")
     membership = Path("/proc/self/cgroup").read_text().splitlines()
@@ -326,6 +447,7 @@ def worker(db, run_id):
     if not credential_dir:
         raise Refused("worker credential unavailable")
     nonce = (Path(credential_dir) / "adopt").read_bytes()
+    inputs = None
     with write(db):
         row = run_row(db, run_id)
         if row["phase"] != "launching":
@@ -342,7 +464,9 @@ def worker(db, run_id):
             return 75
         args = [str(ROOT / "bin/run.sh"), row["slot"], "--runtime", "host"]
         if row["selection"]:
-            record, _ = check_selection(row["selection"], row["operator"], row["manifest"], row["policy"])
+            inputs = check_selection(row["selection"], row["operator"], row["manifest"],
+                                     row["policy"], for_dispatch=True)
+            record = inputs.record
             marker = Path(selections.run_dir(str(STATE), row["selection"]))
             selections._ensure_dir(str(marker.parent))
             try:
@@ -361,7 +485,17 @@ def worker(db, run_id):
     env = dict(os.environ, MEUTE_MANIFEST=row["manifest"], POLICY_OVERRIDE_FILE=row["policy"],
                MEUTE_MANAGED_RUN_ID=run_id, MEUTE_TMPDIR=str(temp_parent))
     env.pop("CREDENTIALS_DIRECTORY", None)
-    code = subprocess.run(args, env=env).returncode
+    env.pop("MEUTE_MANAGED_SELECTION", None)
+    try:
+        if inputs is not None:
+            inputs.save(temp_parent / "selection")
+            env["MEUTE_MANAGED_SELECTION"] = "1"
+    except OSError as exc:
+        print(f"meute: managed selection snapshot could not be saved ({type(exc).__name__})",
+              file=sys.stderr)
+        code = 70
+    else:
+        code = subprocess.run(args, env=env).returncode
     with write(db):
         db.execute("""UPDATE runs SET exit_code=? WHERE id=?
                       AND phase IN ('running', 'stopping')""", (code, run_id))
@@ -395,7 +529,8 @@ def request_stop(db, run_id, operator, key):
                 else:
                     db.execute("UPDATE runs SET phase='stopping', reason=NULL WHERE id=?",
                                (run_id,))
-    if run_row(db, run_id)["phase"] == "stopping":
+    row = run_row(db, run_id)
+    if row["phase"] == "stopping":
         try:
             subprocess.run(["systemd-run", "--user", "--quiet", "--no-block", "--collect",
                             sys.executable, str(Path(__file__).resolve()), "recover"],
@@ -424,6 +559,7 @@ def stop_unit(row):
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
 
+    target_unit = run_unit(row)
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus(private=True)
     service = "org.freedesktop.systemd1"
@@ -435,23 +571,23 @@ def stop_unit(row):
     expected = None
 
     def completed(_id, path, name, result):
-        if str(name) == unit(row["id"]):
+        if str(name) == target_unit:
             results[str(path)] = str(result)
             if str(path) == expected:
                 loop.quit()
 
     try:
-        manager.RefUnit(unit(row["id"]), timeout=4)
+        manager.RefUnit(target_unit, timeout=4)
         bus.add_signal_receiver(completed, signal_name="JobRemoved",
                                 dbus_interface=service + ".Manager", bus_name=owner)
         manager.Subscribe(timeout=4)
-        before = show_unit(row["id"])
+        before = show_unit(target_unit)
         if (bus.get_name_owner(service) != owner or
                 before.get("InvocationID") != row["invocation"] or
                 before.get("ControlGroup") != row["cgroup"] or
                 before.get("ActiveState") not in {"active", "activating", "deactivating"}):
             return None
-        expected = str(manager.StopUnit(unit(row["id"]), "fail", timeout=4))
+        expected = str(manager.StopUnit(target_unit, "fail", timeout=4))
         if expected not in results:
             def deadline():
                 loop.quit()
@@ -460,7 +596,7 @@ def stop_unit(row):
             loop.run()
             if expected in results:
                 GLib.source_remove(timer)
-        after = show_unit(row["id"])
+        after = show_unit(target_unit)
         if (results.get(expected) != "done" or bus.get_name_owner(service) != owner or
                 after.get("InvocationID") != row["invocation"] or not empty(row["cgroup"])):
             return None
@@ -477,7 +613,8 @@ def drained_evidence(row):
         if row["machine"] is not None:
             return "same-host-reboot"
         raise Refused("reconciliation-evidence-unavailable")
-    if not row["invocation"] and not row["cgroup"] and row["launch_hash"]:
+    if (row["invocation"] is None and row["cgroup"] is None
+            and LAUNCH_HASH.fullmatch(row["launch_hash"] or "")):
         # Work cannot begin before durable admission. The unconfirmed phase
         # closes admission even if the manager is slow to deliver an old start.
         return "admission-closed"
@@ -485,7 +622,7 @@ def drained_evidence(row):
             row["hierarchy"] != cgroup_hierarchy()):
         raise Refused("reconciliation-evidence-unavailable")
     try:
-        info = show_unit(row["id"])
+        info = show_unit(run_unit(row))
         inactive = (info.get("ActiveState") in {"inactive", "failed"} and
                     info.get("MainPID") == "0" and info.get("Job") in {"", "0"})
         if not inactive:
@@ -518,16 +655,31 @@ def reconcile(db, run_id, operator, key):
     return view(run_row(db, run_id))
 
 
-def recover(db):
+def recover(db, *, only=None):
     lock_path = STATE / "managed-runs" / "recover.lock"
     with lock_path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        recover_locked(db)
-        retire_failed_units(db)
-        cleanup_scratch(db)
+        recover_locked(db, only=only)
+        retire_failed_units(db, only=only)
+        cleanup_scratch(db, only=only)
+
+
+def watch_run(db, run_id, recovery_id):
+    while True:
+        # The writable database open waits for the launch transaction. A
+        # rolled-back launch or a retry with a new recovery ID has no work
+        # for this watcher.
+        row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None or row["recovery_id"] != recovery_id:
+            return
+        recover(db, only=run_id)
+        row = run_row(db, run_id)
+        if row["phase"] in TERMINAL and not (row["scratch_pending"] or row["retire_pending"]):
+            return
+        time.sleep(2)
 
 
 def reset_failed(name):
@@ -551,12 +703,12 @@ def retire_unit(row):
     run id and nothing is reset unless the unit is the same invocation that the
     proof recorded and is not running.
     """
-    name = unit(row["id"])
+    name = run_unit(row)
     proof = json.loads(row["proof"]) if row["proof"] else {}
     invocation = proof.get("invocation") if isinstance(proof, dict) else None
     if not invocation or invocation != row["invocation"]:
         return "no-invocation-proof"
-    info = show_unit(row["id"])
+    info = show_unit(run_unit(row))
     if info.get("LoadState") == "not-found":
         return "gone"
     if info.get("InvocationID") != invocation:
@@ -572,9 +724,10 @@ MAX_RETIRE_ATTEMPTS = 20
 FINAL_RETIRE_OUTCOMES = {"retired", "gone", "invocation-changed", "no-invocation-proof"}
 
 
-def retire_failed_units(db):
+def retire_failed_units(db, *, only=None):
     for row in db.execute("""SELECT * FROM runs WHERE retire_pending=1
-                             AND phase='stopped' AND proof IS NOT NULL""").fetchall():
+                             AND phase='stopped' AND proof IS NOT NULL AND (id=? OR ? IS NULL)""",
+                          (only, only)).fetchall():
         run_id = row["id"]
         try:
             outcome = retire_unit(row)
@@ -632,9 +785,9 @@ def cleanup_scratch(db, *, only=None):
                 continue  # Leave the obligation durable for the next recovery pass.
 
 
-def recover_locked(db):
-    rows = db.execute("""SELECT * FROM runs WHERE phase IN
-                         ('launching', 'running', 'stopping')""").fetchall()
+def recover_locked(db, *, only=None):
+    rows = db.execute("""SELECT * FROM runs WHERE phase IN ('launching', 'running', 'stopping')
+                         AND (id=? OR ? IS NULL)""", (only, only)).fetchall()
     for row in rows:
         phase = row["phase"]
         reason = None
@@ -656,7 +809,7 @@ def recover_locked(db):
                 if time.time() - row["created"] > 30:
                     phase, reason = "unconfirmed", "no verified service admitted the run"
             else:
-                info = show_unit(row["id"])
+                info = show_unit(run_unit(row))
                 if (info.get("ActiveState") in {"inactive", "failed"} and
                         info.get("InvocationID") in {row["invocation"], ""} and
                         empty(row["cgroup"])):
@@ -700,11 +853,15 @@ def main():
     actions.add_parser("recover")
     gate = actions.add_parser("_gate")
     gate.add_argument("--current", default="")
+    gate.add_argument("--required", action="store_true")
     scheduled = actions.add_parser("scheduled")
     scheduled.add_argument("slot", choices=("daily", "weekly"))
     scheduled.add_argument("--runtime-limit", type=int, default=2400)
     inner = actions.add_parser("_worker")
     inner.add_argument("run_id")
+    watch = actions.add_parser("_watch")
+    watch.add_argument("run_id")
+    watch.add_argument("recovery_id")
     args = cli.parse_args()
     try:
         if args.action in {"start", "scheduled"}:
@@ -715,10 +872,16 @@ def main():
                 raise Refused("managed launches require the system D-Bus and GLib modules") from exc
         with database(readonly=args.action in {"list", "status", "_gate"}) as db:
             if args.action == "_gate":
+                if args.required and db is None:
+                    raise Refused("managed run store is missing")
                 require_admission(db, ignore=args.current)
+                print(json.dumps({"ok": True}))
                 return 0
             if args.action == "_worker":
                 return worker(db, args.run_id)
+            if args.action == "_watch":
+                watch_run(db, args.run_id, args.recovery_id)
+                return 0
             if args.action == "recover":
                 recover(db)
                 return 0
@@ -753,7 +916,7 @@ def main():
         return 0
     except FleetHeld as exc:
         print(json.dumps({"error": str(exc), "run_id": exc.run_id}), file=sys.stderr)
-        return 1
+        return FLEET_HELD_EXIT if args.action == "_gate" else 1
     except (OSError, ValueError, sqlite3.Error, selections.Rejected) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1

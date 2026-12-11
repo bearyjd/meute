@@ -837,7 +837,9 @@ then returns 403); a non-loopback bind must be browsed at the same address.
 Managed host runs (`meute managed-run`, `install-timers --managed-host`) and
 their token-protected API for the Paseo plugin are described in
 [docs/managed-api.md](docs/managed-api.md): threat model, credentials
-(`meute managed-token`), recovery, rollback and the error-code reference.
+(`meute managed-token`), recovery and the error-code reference. See
+[Managed run operations](docs/MANAGED-RUN-OPERATIONS.md) for backup, upgrades
+and rollback.
 
 An authenticated gateway can use the separate managed Fleet listener:
 
