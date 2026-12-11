@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `1efd82c` (2026-12-08).
+Status of Meute as of `main` at `ba66c38`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -18,13 +18,13 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   (3.1a, 3.1b), run selections (3.2) (#66 to #79).
 - Early GitHub triage and `meute scan` (#80 to #86), and the managed read
   surface for a disposable Fleet listener (#72).
-
 - Managed host runs with a scoped API, verified stop receipts, reconciliation,
   recovery and failed-unit retirement landed in [Meute PR #94](https://github.com/bearyjd/meute/pull/94).
 
 ## In progress / in review
 
-- The managed-run follow-up brings the approved-input snapshot, missing-store
+- [Meute PR #96](https://github.com/bearyjd/meute/pull/96) brings the
+  approved-input snapshot, missing-store
   guard, independent launch recovery and per-launch service names to the
   merged API. See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for
   its backup, upgrade and rollback procedure.

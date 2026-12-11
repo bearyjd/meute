@@ -649,8 +649,11 @@ class ScopeTest(Case):
         self.assertEqual(result.doc["verdict"], "partial")
         said = " ".join(result.coverage["organisations"])
         self.assertIn("2 organisation", said)
-        self.assertNotIn("111", result.text)
-        self.assertNotIn("111", (self.fx.state_dir / "scan.json").read_text())
+        # scan.json holds a random hex generation id that can contain "111" by chance, so match the
+        # organisation id as a whole number only.
+        whole = re.compile(r"(?<![0-9A-Za-z])111(?![0-9A-Za-z])")
+        self.assertIsNone(whole.search(result.text))
+        self.assertIsNone(whole.search((self.fx.state_dir / "scan.json").read_text()))
 
     def test_a_token_without_the_repo_scope_is_partial(self):
         self.simple()

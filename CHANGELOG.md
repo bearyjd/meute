@@ -31,12 +31,16 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ### Added
 - Managed manual starts from staged selections and optional managed daily and
-  weekly timers. Lifecycle controls use a private Paseo Unix socket or a
-  scoped loopback browser credential. Includes an API version, bounded run
-  history, stable refusal codes and a token tool. (#94)
+  weekly timers. Lifecycle controls use a private Paseo Unix socket
+  (`<MEUTE_ROOT>/state/managed-api/meute.sock`) or a scoped loopback browser
+  credential. The API has a version, bounded run history, stable refusal codes,
+  and separate read, start, stop and reconcile scopes. Use
+  `meute managed-token create|check` to manage credentials. (#94)
 - Verified stop receipts, cancellation before admission, holds for unconfirmed
   stops, reconciliation, periodic recovery, scratch cleanup and failed-unit
-  retirement. (#94)
+  retirement. Requests replay by key and reject a key reused for a different
+  target. A dead run can still appear **Running** until recovery completes
+  after a user-manager restart. (#94)
 
 ## Milestone 7: scan, GitHub triage, hardening (2026-11-29 .. 2026-12-06)
 
