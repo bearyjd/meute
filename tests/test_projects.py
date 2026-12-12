@@ -409,6 +409,14 @@ class ProjectsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c._verified([link], {link: "me/other"})
 
+    def test_path_cleaning_is_linear_and_keeps_order(self):
+        paths = [f"/p/{i % 40000}" for i in range(80000)]
+        started = time.monotonic()
+        clean = runctl._clean_paths(paths)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(clean[:3], ["/p/0", "/p/1", "/p/2"])
+        self.assertEqual(len(clean), 40000)
+
     def test_enqueue_verification_is_bounded_and_waits_for_nothing_when_busy(self):
         r = Runner()
         c = controller(r)

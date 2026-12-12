@@ -81,5 +81,7 @@ async function loadProjects() {
     if (!proj.loading) return;
     await new Promise((resolve) => setTimeout(resolve, GH_POLL_MS));
   }
-  renderProjects({ enabled: true, error: "the GitHub list is still loading: run Plan again to retry" });
+  if (mine === ghUi.seq) {
+    renderProjects({ enabled: true, error: "the GitHub list is still loading: run Plan again to retry" });
+  }
 }

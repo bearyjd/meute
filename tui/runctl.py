@@ -222,11 +222,13 @@ def _clean_paths(paths: object) -> list[str]:
     if not isinstance(paths, list) or not paths:
         raise ValueError("select at least one repository")
     clean: list[str] = []
+    seen: set[str] = set()
     for path in paths:
         if not isinstance(path, str) or not os.path.isabs(path) \
                 or any(c in path for c in "\n\r\0"):
             raise ValueError("paths must be absolute paths")
-        if path not in clean:
+        if path not in seen:
+            seen.add(path)
             clean.append(path)
     return clean
 
