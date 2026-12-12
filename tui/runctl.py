@@ -139,8 +139,7 @@ def stop_scope(unit: str) -> None:
 
 GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
 GH_REPOS_TIMEOUT = 150
-MAX_VERIFIED = 200  # GitHub-ticked paths one enqueue may carry
-VERIFY_BUDGET = 30  # seconds for all their origin checks
+VERIFY_BUDGET = 30  # seconds for all the origin checks of one enqueue; it bounds the count too
 GH_RETRY_AFTER = 30  # seconds before a failed lookup is tried again
 GIT_ORIGIN_BUDGET = 30  # seconds for all the origin lookups of one listing
 REPO_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+")
@@ -149,7 +148,7 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
 # HTTPS user-info may not hold / ? # or space, so a query or fragment is never
 # read as the host and path.
 _REPO = r"([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+?)(?:\.git)?/?$"
-REMOTE_RE = re.compile(r"^(?:https://(?:[A-Za-z0-9._~%!$&'()*+,;=:-]+@)?github\.com/"
+REMOTE_RE = re.compile(r"^(?:https://(?:[A-Za-z0-9._~%!$&'()*+,;=:-]+@)?github\.com(?::443)?/"
                        r"|ssh://git@github\.com/|git@github\.com:)" + _REPO)
 
 
@@ -251,7 +250,9 @@ class RunController:
             raise ValueError("the GitHub account is not a GitHub login")
         self.gh_account = gh_account
         self._gh_cache: tuple | None = None  # (at, plan_at, repos, partial)
-        self._gh_loading = False
+        self._gh_seq = 0  # the newest lookup; an older one finishes unseen
+        self._gh_active = False  # whether the newest lookup is still running
+        self._gh_for: object = None  # the plan scan that lookup is for
         self._gh_error: tuple[str, object] | None = None  # (message, plan_at it is about)
         self._gh_failed: tuple[float, object] | None = None  # (when, plan_at)
         self._verify_slots = threading.BoundedSemaphore(2)
@@ -348,11 +349,13 @@ class RunController:
             failed = self._gh_failed  # a failure belongs to the scan it ran for
             backoff = failed is not None and failed[1] == plan_at \
                 and self.clock() - failed[0] < GH_RETRY_AFTER
-            if not fresh and not self._gh_loading and not backoff:
-                self._gh_loading = True
-                paths = self._plan_paths()
-                threading.Thread(target=self._gh_job, args=(plan_at, paths), daemon=True).start()
-            loading = self._gh_loading
+            # A lookup for an older scan does not hold the slot: the newest one wins.
+            if not fresh and not backoff and not (self._gh_active and self._gh_for == plan_at):
+                self._gh_seq += 1
+                self._gh_active, self._gh_for = True, plan_at
+                threading.Thread(target=self._gh_job, args=(plan_at, self._plan_paths(), self._gh_seq),
+                                 daemon=True).start()
+            loading = self._gh_active
             error = self._gh_error[0] if self._gh_error and self._gh_error[1] == plan_at else None
         repos, partial = [], []
         if cache is not None:
@@ -367,8 +370,6 @@ class RunController:
         checking that checkout still fetches from the repository its row named.
         The list shown may be stale, and the real path is the one staged, so a
         symlink moved after this check cannot redirect it."""
-        if len(github) > MAX_VERIFIED:
-            raise ValueError(f"too many GitHub selections to verify at once (limit {MAX_VERIFIED})")
         if not self._verify_slots.acquire(blocking=False):
             raise RunConflict("another selection is being verified; try again in a moment")
         try:
@@ -377,8 +378,11 @@ class RunController:
             for path, name in github.items():
                 canon = os.path.realpath(path) if path in wanted else ""
                 left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ValueError(f"verifying {len(github)} selections took too long; "
+                                     "select fewer, or try again")
                 if (not canon or not os.path.isabs(canon) or any(c in canon for c in "\n\r\0")
-                        or not isinstance(name, str) or left <= 0
+                        or not isinstance(name, str)
                         or self._origin_repo(canon, min(5, left)) != name.lower()):
                     raise ValueError(f"{path} is not a checkout of {name} (any more); "
                                      "reload the list")
@@ -401,7 +405,8 @@ class RunController:
         paths = [i.get("path") for i in items if isinstance(i, dict)]
         return list(dict.fromkeys(p for p in paths if isinstance(p, str)))
 
-    def _gh_job(self, plan_at, paths: list[str]) -> None:
+    def _gh_job(self, plan_at, paths: list[str], seq: int | None = None) -> None:
+        seq = self._gh_seq if seq is None else seq
         data, repos, partial, error = None, [], [], None
         try:
             argv = [sys.executable, os.path.join(self.root, "lib", "gh_repos.py"), "list",
@@ -434,11 +439,13 @@ class RunController:
             data, error = None, ("could not list GitHub repositories: check `gh auth status` "
                                  f"lists {self.gh_account}")
         with self._lock:
+            if seq != self._gh_seq:  # a newer lookup started meanwhile: this one is discarded
+                return
             if data is not None:
                 self._gh_cache = (self.clock(), plan_at, repos, partial)
             self._gh_error = (error, plan_at) if error else None
             self._gh_failed = (self.clock(), plan_at) if data is None else None
-            self._gh_loading = False
+            self._gh_active = False
 
     def enqueue(self, paths: list[str], github: dict | None = None) -> dict:
         wanted = _clean_paths(paths)

@@ -86,11 +86,12 @@ class GithubNameTests(unittest.TestCase):
                           ("https://github.com/me/alpha", "me/alpha"),
                           ("https://tok@github.com/me/alpha.git/", "me/alpha"),
                           ("https://u:pw@github.com/me/alpha.git\n", "me/alpha"),
+                          ("https://github.com:443/me/alpha.git", "me/alpha"),
                           ("ssh://git@github.com/me/a.b.git", "me/a.b")):
             self.assertEqual(runctl.github_name(url), want, url)
 
     def test_lookalikes_are_not_github(self):
-        for url in ("https://example.com/me/alpha", "https://github.com.evil.io/me/alpha",
+        for url in ("https://github.com:8443/me/alpha", "https://example.com/me/alpha", "https://github.com.evil.io/me/alpha",
                     "https://evil.io?@github.com/me/alpha", "https://evil.io#@github.com/me/alpha",
                     "https://evil.io/x?y@github.com/me/alpha", "https://a b@github.com/me/alpha",
                     "git@github.com:me", "", "file:///work/alpha"):
@@ -335,19 +336,26 @@ class ProjectsTests(unittest.TestCase):
             res = settle(controller(Runner(gh_out=out)))
             self.assertFalse(res["loading"], out)
 
-    def test_a_superseded_scans_failure_does_not_back_off_the_current_one(self):
-        r = Runner(gh_rc=1, gh_out="boom")
+    def test_a_newer_scan_does_not_wait_for_an_older_lookup(self):
+        gate = threading.Event()
+        r = Runner(gate=gate)
         c = controller(r)
-        c._gh_job(plan_at=0.5, paths=[])  # started for an older scan; plan is at 1.0 now
-        self.assertEqual(c._gh_failed[1], 0.5)
-        res = c.projects()  # the current scan is not held back by that failure, nor shown its error
-        self.assertTrue(res["loading"])
+        self.assertTrue(c.projects()["loading"])  # the lookup for scan 1.0 is stuck on the gate
+        c._plan_at = 2.0
+        self.assertTrue(c.projects()["loading"])
+        self.assertEqual(c._gh_seq, 2)  # a second lookup started at once, for the new scan
+        gate.set()
         settle(c)
+        self.assertEqual(c._gh_cache[1], 2.0)
         self.assertEqual(len(r.gh_calls()), 2)
-        self.assertEqual(c._gh_failed[1], 1.0)
-        c._plan_at = 2.0  # a newer scan again: a failure of 1.0 neither holds it back nor is shown
-        self.assertIsNone(c.projects()["error"])
-        settle(c)
+
+    def test_an_older_lookup_leaves_no_trace(self):
+        c = controller(Runner(gh_rc=1, gh_out="boom"))
+        c._gh_seq, c._gh_active = 5, True
+        c._gh_job(1.0, [], seq=4)  # superseded: its failure is not recorded, its flag not cleared
+        self.assertIsNone(c._gh_failed)
+        self.assertIsNone(c._gh_error)
+        self.assertTrue(c._gh_active)
 
     def test_enqueue_stages_the_verified_real_path_and_refuses_odd_ones(self):
         with tempfile.TemporaryDirectory() as d:
@@ -378,10 +386,10 @@ class ProjectsTests(unittest.TestCase):
             c.enqueue([ALPHA], {ALPHA: "me/alpha"})
         self.assertEqual(r.calls, [])  # refused before any git work
         c._state = "idle"
-        many = {f"/w/{i}": "me/a" for i in range(runctl.MAX_VERIFIED + 1)}
-        with self.assertRaises(ValueError):
-            c.enqueue(list(many), many)
-        self.assertEqual(r.calls, [])
+        many = {f"/w/{i}": "me/a" for i in range(250)}  # Select all on a big fleet
+        r.origins.update({p: "https://github.com/me/a" for p in many})
+        self.assertEqual(len(c._verified(list(many), many)), 250)
+        r.calls.clear()
         gate = threading.Event()
         r.gate = gate
         held = [threading.Thread(target=lambda: c._verified([ALPHA], {ALPHA: "me/alpha"})) for _ in range(2)]
@@ -393,8 +401,9 @@ class ProjectsTests(unittest.TestCase):
         gate.set()
         for t in held:
             t.join()
-        with mock.patch.object(runctl, "VERIFY_BUDGET", 0), self.assertRaises(ValueError):
+        with mock.patch.object(runctl, "VERIFY_BUDGET", 0), self.assertRaises(ValueError) as ctx:
             c._verified([ALPHA], {ALPHA: "me/alpha"})
+        self.assertIn("took too long", str(ctx.exception))
 
     def test_enqueue_rechecks_a_github_ticked_checkout(self):
         r = Runner()
