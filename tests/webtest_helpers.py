@@ -57,7 +57,7 @@ class FakeRun:
 
     def projects(self):
         self.calls.append(("projects",))
-        return {"enabled": False, "account": None, "repos": [], "partial": [], "error": None}
+        return {"enabled": False, "account": None, "loading": False, "repos": [], "partial": [], "error": None}
 
     def enqueue(self, paths):
         self.calls.append(("enqueue", paths))

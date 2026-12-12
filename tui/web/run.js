@@ -5,7 +5,7 @@
 // through api() from app.js, which adds the token header.
 const POLL_MS = 2000;
 const PLAN_POLL_MS = 1000;
-const runUi = { groups: [], ghRepos: [], timer: null, status: null, planned: false, busy: false,
+const runUi = { groups: [], allOn: false, timer: null, status: null, planned: false, busy: false,
   stopBusy: false, pollFailed: false, seq: 0, applied: 0, timerInFlight: false };
 
 // PURE-BEGIN
@@ -109,16 +109,15 @@ function hiddenCopiesText(n) {
   return n + (n === 1 ? " duplicate copy hidden" : " duplicate copies hidden");
 }
 
-// One entry per local checkout of each ticked GitHub repo (a repo cloned twice
-// gives two paths); a repo with no checkout has nothing to stage.
-function githubEntries(repos, ticked) {
-  const out = [];
-  (Array.isArray(repos) ? repos : []).forEach((r, i) => {
-    (r && Array.isArray(r.paths) ? r.paths : []).forEach((path) => {
-      out.push({ path: path, repo: r.name, checked: !!ticked[i] });
-    });
+// One entry per path; a path in both lists counts as ticked if either is.
+function mergeEntries(...lists) {
+  const byPath = new Map();
+  lists.flat().forEach((e) => {
+    const seen = byPath.get(e.path);
+    if (seen) seen.checked = seen.checked || e.checked;
+    else byPath.set(e.path, { path: e.path, repo: e.repo, checked: !!e.checked });
   });
-  return out;
+  return Array.from(byPath.values());
 }
 // PURE-END
 
@@ -233,11 +232,8 @@ function checkedEntries() {
     repo: runUi.groups[Number(b.dataset.idx)].repo,
     checked: b.checked,
   }));
-  const ticked = Array.from(document.querySelectorAll("#run-gh-list input[type=checkbox]"))
-    .map((b) => b.checked);
-  // A path ticked in both lists is staged once.
-  const seen = new Set(local.map((e) => e.path));
-  return local.concat(githubEntries(runUi.ghRepos, ticked).filter((e) => !seen.has(e.path)));
+  // projects.js adds the ticked GitHub repos' checkouts.
+  return mergeEntries(local, typeof githubEntries === "function" ? githubEntries() : []);
 }
 
 
@@ -333,7 +329,7 @@ function doPlan() {
     if (!st.plan) throw new Error("the plan scan returned no result");
     renderPlan(st.plan);
     runNotice("plan loaded; nothing is selected", true);
-    if (typeof loadProjects === "function") await loadProjects();
+    if (typeof loadProjects === "function") loadProjects();
   });
 }
 
@@ -378,6 +374,7 @@ async function doStop() {
 }
 
 function setAllChecked(on) {
+  runUi.allOn = on;
   document.querySelectorAll("#run-plan-list input[type=checkbox], #run-gh-list input[type=checkbox]")
     .forEach((b) => { if (!b.disabled) b.checked = on; });
   syncButtons();

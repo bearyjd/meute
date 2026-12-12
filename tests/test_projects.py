@@ -1,9 +1,13 @@
-"""The Run tab's project selector: lib/gh_repos.py, RunController.projects(), GET /api/projects.
-gh and git are faked; nothing reaches GitHub."""
+"""The Run tab's project selector: lib/gh_repos.py, RunController.projects(), GET /api/projects,
+and tui/web/projects.js. gh is faked; nothing reaches GitHub."""
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -22,29 +26,52 @@ COPY = "/work/alpha copy"
 BETA = "/work/beta"
 LISTING = {"login": "me", "repos": [{"name": "me/alpha", "private": True},
                                     {"name": "me/gamma", "private": False}], "partial": []}
+HAS_NODE = shutil.which("node") is not None
 
 
 class Runner:
-    def __init__(self, gh_out=None, gh_rc=0, origins=None):
+    """gh_repos.py answers LISTING (or fails); `git config --get` answers per path."""
+
+    def __init__(self, gh_out=None, gh_rc=0, origins=None, git_error=None, gate=None):
         self.gh_out = json.dumps(LISTING) if gh_out is None else gh_out
-        self.gh_rc, self.calls = gh_rc, []
+        self.gh_rc, self.calls, self.git_error, self.gate = gh_rc, [], git_error, gate
         self.origins = origins if origins is not None else {
             ALPHA: "git@github.com:Me/alpha.git\n", COPY: "https://github.com/me/alpha\n",
             BETA: "https://example.com/me/beta.git\n"}
 
+    def gh_calls(self):
+        return [a for a in self.calls if a[0] != "env"]
+
     def __call__(self, argv, cwd, out_path=None, timeout=None):
         self.calls.append(argv)
-        if argv[0] == "git":
-            path = argv[2]
-            return (0, self.origins[path]) if path in self.origins else (128, "")
+        if self.gate:
+            self.gate.wait(5)
+        if argv[0] == "env":
+            path = argv[argv.index("-C") + 1]
+            if self.git_error and path == self.git_error[0]:
+                raise self.git_error[1]
+            return (0, self.origins[path]) if path in self.origins else (1, "")
         return self.gh_rc, self.gh_out
 
 
-def controller(runner, account="me", clock=lambda: 1000.0):
+def controller(runner, account="me", clock=lambda: 1000.0, plan_at=1.0):
     c = runctl.RunController("/root", runner=runner, clock=clock, gh_account=account)
+    c._plan_at = plan_at
     c._plan_result = {"scan": "/work", "items": [{"path": p, "repo": os.path.basename(p), "task": "t"}
                                                   for p in (ALPHA, ALPHA, COPY, BETA)]}
     return c
+
+
+def settle(c, limit=5.0):
+    """projects() once the background lookup has ended."""
+    end = time.monotonic() + limit
+    while True:
+        res = c.projects()
+        if not res["loading"]:
+            return res
+        if time.monotonic() > end:
+            raise AssertionError("the lookup never ended")
+        time.sleep(0.01)
 
 
 class GithubNameTests(unittest.TestCase):
@@ -52,11 +79,39 @@ class GithubNameTests(unittest.TestCase):
         for url, want in (("git@github.com:Me/alpha.git", "me/alpha"),
                           ("https://github.com/me/alpha", "me/alpha"),
                           ("https://tok@github.com/me/alpha.git/", "me/alpha"),
+                          ("https://u:pw@github.com/me/alpha.git\n", "me/alpha"),
                           ("ssh://git@github.com/me/a.b.git", "me/a.b")):
             self.assertEqual(runctl.github_name(url), want, url)
+
+    def test_lookalikes_are_not_github(self):
         for url in ("https://example.com/me/alpha", "https://github.com.evil.io/me/alpha",
+                    "https://evil.io?@github.com/me/alpha", "https://evil.io#@github.com/me/alpha",
+                    "https://evil.io/x?y@github.com/me/alpha", "https://a b@github.com/me/alpha",
                     "git@github.com:me", "", "file:///work/alpha"):
             self.assertIsNone(runctl.github_name(url), url)
+
+
+class OriginLookupTests(unittest.TestCase):
+    def git(self, cwd, *args, env=None):
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env,
+                              check=True)
+
+    def test_origin_is_read_raw_and_quietly(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.git(d, "init", "-q")
+            self.git(d, "remote", "add", "origin", "https://mirror.internal/alpha")
+            self.git(d, "config", "url.https://github.com/me/alpha.insteadOf",
+                     "https://mirror.internal/alpha")
+            # What `remote get-url` would say, and why it is not used.
+            rewritten = self.git(d, "remote", "get-url", "origin").stdout.strip()
+            self.assertEqual(rewritten, "https://github.com/me/alpha")
+            env = dict(os.environ, GIT_TRACE="1", GIT_TRACE2_EVENT="1",
+                       GIT_TRACE2_CONFIG_PARAMS="remote.origin.url")
+            with mock.patch.dict(os.environ, env):
+                done = subprocess.run(runctl.git_origin_argv(d), capture_output=True, text=True)
+            self.assertEqual(done.stdout.strip(), "https://mirror.internal/alpha")
+            self.assertEqual(done.stderr, "")
+            self.assertIsNone(runctl.github_name(done.stdout))
 
 
 class ProjectsTests(unittest.TestCase):
@@ -71,37 +126,106 @@ class ProjectsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runctl.RunController("/root", gh_account=bad)
 
+    def test_request_never_waits_for_gh_or_git(self):
+        gate = threading.Event()
+        c = controller(Runner(gate=gate))
+        started = time.monotonic()
+        first = c.projects()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(first["loading"])
+        self.assertEqual(first["repos"], [])
+        gate.set()
+        self.assertFalse(settle(c)["loading"])
+
     def test_matches_local_checkouts_by_origin(self):
         r = Runner()
-        out = controller(r).projects()
+        out = settle(controller(r))
         self.assertTrue(out["enabled"])
         by = {x["name"]: x for x in out["repos"]}
         self.assertEqual(by["me/alpha"]["paths"], [ALPHA, COPY])
         self.assertTrue(by["me/alpha"]["private"])
         self.assertEqual(by["me/gamma"]["paths"], [])
-        gh_call = next(a for a in r.calls if a[0] != "git")
-        self.assertEqual(gh_call[-3:], ["list", "--account", "me"])
+        self.assertEqual(r.gh_calls()[0][-3:], ["list", "--account", "me"])
+        git = next(a for a in r.calls if a[0] == "env")
+        self.assertEqual(git[1], "-i")
+        self.assertEqual(git[-4:], ["config", "--local", "--get", "remote.origin.url"])
 
-    def test_list_is_cached_then_refreshed(self):
+    def test_concurrent_requests_share_one_lookup(self):
+        gate = threading.Event()
+        r = Runner(gate=gate)
+        c = controller(r)
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(c.projects())) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        gate.set()
+        settle(c)
+        self.assertEqual(sum(1 for a in r.gh_calls() if a[0] != "env"), 1)
+        self.assertTrue(all(x["loading"] for x in results))
+
+    def test_cached_then_refreshed_when_old_or_when_the_plan_changes(self):
         now = [1000.0]
         r = Runner()
         c = controller(r, clock=lambda: now[0])
-        c.projects()
-        c.projects()
-        self.assertEqual(sum(a[0] != "git" for a in r.calls), 1)
+        settle(c)
+        settle(c)
+        self.assertEqual(len(r.gh_calls()), 1)
+        c._plan_at = 2.0  # a new plan scan: checkouts may have changed
+        settle(c)
+        self.assertEqual(len(r.gh_calls()), 2)
         now[0] += runctl.GH_REPOS_TTL + 1
-        c.projects()
-        self.assertEqual(sum(a[0] != "git" for a in r.calls), 2)
+        settle(c)
+        self.assertEqual(len(r.gh_calls()), 3)
+
+    def test_old_list_is_kept_while_refreshing_and_when_refresh_fails(self):
+        now = [1000.0]
+        r = Runner()
+        c = controller(r, clock=lambda: now[0])
+        settle(c)
+        now[0] += runctl.GH_REPOS_TTL + 1
+        r.gh_rc, r.gh_out = 1, "token ghp_SECRET"
+        res = settle(c)
+        self.assertEqual(len(r.gh_calls()), 2)
+        self.assertEqual(len(res["repos"]), 2)
+        self.assertIn("could not list", res["error"])
+        self.assertNotIn("SECRET", json.dumps(res))
+
+    def test_a_failed_lookup_is_not_retried_at_once(self):
+        now = [1000.0]
+        r = Runner(gh_rc=1, gh_out="boom")
+        c = controller(r, clock=lambda: now[0])
+        settle(c)
+        for _ in range(5):
+            c.projects()
+        self.assertEqual(len(r.gh_calls()), 1)
+        now[0] += runctl.GH_RETRY_AFTER + 1
+        settle(c)
+        self.assertEqual(len(r.gh_calls()), 2)
 
     def test_failures_become_an_error_without_gh_text(self):
         for out, rc in (("token ghp_SECRET", 1), ("not json", 0), ("[]", 0)):
-            res = controller(Runner(gh_out=out, gh_rc=rc)).projects()
+            res = settle(controller(Runner(gh_out=out, gh_rc=rc)))
             self.assertEqual(res["repos"], [])
             self.assertIn("could not list", res["error"])
             self.assertNotIn("SECRET", json.dumps(res))
 
-    def test_git_failure_just_means_not_cloned(self):
-        res = controller(Runner(origins={})).projects()
+    def test_one_git_timeout_leaves_the_rest_matched(self):
+        err = (ALPHA, subprocess.TimeoutExpired("git", 5))
+        res = settle(controller(Runner(git_error=err)))
+        by = {x["name"]: x for x in res["repos"]}
+        self.assertEqual(by["me/alpha"]["paths"], [COPY])
+        self.assertIsNone(res["error"])
+
+    def test_git_budget_ends_the_loop(self):
+        with mock.patch.object(runctl, "GIT_ORIGIN_BUDGET", 0):
+            res = settle(controller(Runner()))
+        self.assertTrue(all(x["paths"] == [] for x in res["repos"]))
+        self.assertIn("not matched", res["error"])
+
+    def test_git_failure_just_means_no_checkout(self):
+        res = settle(controller(Runner(origins={})))
         self.assertTrue(all(x["paths"] == [] for x in res["repos"]))
 
 
@@ -132,6 +256,9 @@ class ProjectsEndpointTests(WebTestCase):
         self.assertEqual(resp.status, 403)
         resp, _ = self.request("GET", "/api/projects", host="evil.example:80")
         self.assertEqual(resp.status, 403)
+        for site in ("cross-site", "same-site"):
+            resp, _ = self.request("GET", "/api/projects", headers={"Sec-Fetch-Site": site})
+            self.assertEqual(resp.status, 403, site)
         self.assertEqual(self.run.calls, [])
 
     def test_served(self):
@@ -141,24 +268,60 @@ class ProjectsEndpointTests(WebTestCase):
         self.assertEqual(self.run.calls, [("projects",)])
 
 
-@unittest.skipUnless(shutil.which("node"), "node is not installed")
-class GithubEntriesTests(unittest.TestCase):
-    def test_page_scripts_parse_and_are_served(self):
-        import subprocess
+class PageScriptTests(unittest.TestCase):
+    def test_scripts_parse_and_are_served(self):
+        if not HAS_NODE:
+            self.skipTest("node is not installed")
         for name in ("run.js", "projects.js"):
-            path = os.path.join(ROOT, "tui", "web", name)
-            subprocess.run(["node", "--check", path], check=True)
+            subprocess.run(["node", "--check", os.path.join(ROOT, "tui", "web", name)], check=True)
         import webserver
         self.assertIn("projects.js", webserver.STATIC_TYPES)
-        self.assertIn("/static/projects.js", open(os.path.join(ROOT, "tui", "web", "index.html")).read())
+        with open(os.path.join(ROOT, "tui", "web", "index.html")) as fh:
+            self.assertIn("/static/projects.js", fh.read())
 
-    def test_one_entry_per_checkout_and_none_for_uncloned(self):
-        r = node_pure("""const repos=[{name:'a',paths:['/x','/y']},{name:'b',paths:[]},{name:'c',paths:['/z']}];
-process.stdout.write(JSON.stringify([githubEntries(repos,[true,true,false]), githubEntries(null,[]) ]));""")
-        self.assertEqual(r[0], [{"path": "/x", "repo": "a", "checked": True},
-                                {"path": "/y", "repo": "a", "checked": True},
-                                {"path": "/z", "repo": "c", "checked": False}])
-        self.assertEqual(r[1], [])
+    @unittest.skipUnless(HAS_NODE, "node is not installed")
+    def test_merge_entries(self):
+        r = node_pure("""process.stdout.write(JSON.stringify(mergeEntries(
+  [{path:'/a',repo:'a',checked:false},{path:'/b',repo:'b',checked:true}],
+  [{path:'/a',repo:'me/a',checked:true},{path:'/c',repo:'c',checked:false}])));""")
+        self.assertEqual(r, [{"path": "/a", "repo": "a", "checked": True},
+                             {"path": "/b", "repo": "b", "checked": True},
+                             {"path": "/c", "repo": "c", "checked": False}])
+
+    @unittest.skipUnless(HAS_NODE, "node is not installed")
+    def test_github_tick_alone_is_staged_and_select_all_applies_after_loading(self):
+        with open(os.path.join(ROOT, "tui", "web", "projects.js")) as fh:
+            src = fh.read()
+        with open(os.path.join(ROOT, "tui", "web", "run.js")) as fh:
+            js = fh.read()
+        pure = js[js.index("// PURE-BEGIN"):js.index("// PURE-END")]
+        script = pure + src + """
+const boxes = [];
+const mk = () => { const o = { type: "", checked: false, disabled: false,
+  addEventListener() {}, setAttribute() {}, append() {}, appendChild(c) { return c; },
+  replaceChildren() {} }; boxes.push(o); return o; };
+var el = (tag) => (tag === "input" ? mk() : { append() {}, appendChild(c) { return c; },
+  setAttribute() {}, replaceChildren() {} });
+var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; } });
+var runUi = { allOn: false }, syncButtons = () => {}, runCall = async () => ({});
+var document = { querySelectorAll: () => boxes };
+renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
+  { name: "me/a", private: true, paths: ["/a"] }, { name: "me/b", private: false, paths: [] }] });
+boxes[0].checked = true;
+const ticked = mergeEntries(
+  [{ path: "/a", repo: "a", checked: false }, { path: "/x", repo: "x", checked: false }],
+  githubEntries());
+runUi.allOn = true;
+boxes.length = 0;
+renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
+  { name: "me/a", private: true, paths: ["/a"] }, { name: "me/b", private: false, paths: [] }] });
+process.stdout.write(JSON.stringify({ ticked, afterAll: boxes.map((b) => [b.checked, b.disabled]) }));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        data = json.loads(out)
+        self.assertEqual(data["ticked"], [{"path": "/a", "repo": "a", "checked": True},
+                                          {"path": "/x", "repo": "x", "checked": False}])
+        self.assertEqual(data["afterAll"], [[True, False], [False, True]])
 
 
 if __name__ == "__main__":

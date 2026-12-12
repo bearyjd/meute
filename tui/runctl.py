@@ -139,16 +139,29 @@ def stop_scope(unit: str) -> None:
 
 GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
 GH_REPOS_TIMEOUT = 150
+GH_RETRY_AFTER = 30  # seconds before a failed lookup is tried again
+GIT_ORIGIN_BUDGET = 30  # seconds for all the origin lookups of one listing
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
-# github.com's HTTPS and SSH remote forms; anything else is not a GitHub repo.
-REMOTE_RE = re.compile(r"^(?:https://(?:[^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
-                       r"([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
+# github.com's HTTPS, SSH and scp remote forms; anything else is not a GitHub repo.
+# HTTPS user-info may not hold / ? # or space, so a query or fragment is never
+# read as the host and path.
+_REPO = r"([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+REMOTE_RE = re.compile(r"^(?:https://(?:[A-Za-z0-9._~%!$&'()*+,;=:-]+@)?github\.com/"
+                       r"|ssh://git@github\.com/|git@github\.com:)" + _REPO)
 
 
 def github_name(remote: str) -> str | None:
     """owner/repo from a github.com remote URL, lower-cased for matching, else None."""
     m = REMOTE_RE.match(remote.strip())
     return m.group(1).lower() if m else None
+
+
+def git_origin_argv(path: str) -> list[str]:
+    """The origin URL exactly as stored in the checkout's config: `config --get`
+    does not apply url.<base>.insteadOf rewrites, and a cleared environment keeps
+    GIT_TRACE* and GIT_CONFIG_* of the server out of it."""
+    return ["env", "-i", "PATH=" + os.environ.get("PATH", "/usr/bin:/bin"), "git", "-C", path,
+            "config", "--local", "--get", "remote.origin.url"]
 
 
 def _clean_paths(paths: object) -> list[str]:
@@ -184,7 +197,10 @@ class RunController:
         if gh_account is not None and not LOGIN_RE.fullmatch(gh_account):
             raise ValueError("the GitHub account is not a GitHub login")
         self.gh_account = gh_account
-        self._gh_cache: tuple[float, dict] | None = None
+        self._gh_cache: tuple | None = None  # (at, plan_at, data, {owner/repo: [paths]})
+        self._gh_loading = False
+        self._gh_error: str | None = None
+        self._gh_failed_at: float | None = None
         self.root = root
         self.runner = runner
         self.scan_dir = scan_dir
@@ -264,51 +280,75 @@ class RunController:
     def projects(self) -> dict:
         """GitHub repositories of the pinned account, each with the local
         checkouts (from the last plan scan) whose origin is that repository.
-        Read-only. Without a pinned account nothing is listed: the login `gh`
-        has active is never used, because it changes under a running server."""
+        Read-only, and it never waits: a stale or missing list starts one
+        background lookup and `loading` is true until it ends. Without a pinned
+        account nothing is listed: the login `gh` has active is never used,
+        because it changes under a running server."""
         if self.gh_account is None:
-            return {"enabled": False, "account": None, "repos": [], "partial": [], "error": None}
+            return {"enabled": False, "account": None, "loading": False, "repos": [],
+                    "partial": [], "error": None}
         with self._lock:
-            cached = self._gh_cache
-            plan = self._plan_result
-        now = self.clock()
-        if cached is None or now - cached[0] > GH_REPOS_TTL:
+            cache, plan_at = self._gh_cache, self._plan_at
+            fresh = cache is not None and cache[1] == plan_at \
+                and self.clock() - cache[0] <= GH_REPOS_TTL
+            failed = self._gh_failed_at
+            backoff = failed is not None and self.clock() - failed < GH_RETRY_AFTER
+            if not fresh and not self._gh_loading and not backoff:
+                self._gh_loading = True
+                paths = self._plan_paths()
+                threading.Thread(target=self._gh_job, args=(plan_at, paths), daemon=True).start()
+            loading, error = self._gh_loading, self._gh_error
+        repos, partial = [], []
+        if cache is not None:
+            _, _, data, origins = cache
+            for row in data["repos"]:
+                name = row.get("name") if isinstance(row, dict) else None
+                if isinstance(name, str):
+                    repos.append({"name": name, "private": bool(row.get("private")),
+                                  "paths": origins.get(name.lower(), [])})
+            partial = [str(x) for x in data.get("partial", [])][:20]
+        return {"enabled": True, "account": self.gh_account, "loading": loading, "repos": repos,
+                "partial": partial, "error": None if loading else error}
+
+    def _plan_paths(self) -> list[str]:
+        items = (self._plan_result or {}).get("items", [])
+        paths = [i.get("path") for i in items if isinstance(i, dict)]
+        return list(dict.fromkeys(p for p in paths if isinstance(p, str)))
+
+    def _gh_job(self, plan_at, paths: list[str]) -> None:
+        data, origins, error = None, {}, None
+        try:
             argv = [sys.executable, os.path.join(self.root, "lib", "gh_repos.py"), "list",
                     "--account", self.gh_account]
-            try:
-                rc, out = self._call(argv, GH_REPOS_TIMEOUT, "listing GitHub repositories")
-                data = json.loads(out) if rc == 0 else None
-            except (RunnerFailed, ValueError):
-                data = None
+            rc, out = self._call(argv, GH_REPOS_TIMEOUT, "listing GitHub repositories")
+            data = json.loads(out) if rc == 0 else None
             if not isinstance(data, dict) or not isinstance(data.get("repos"), list):
-                return {"enabled": True, "account": self.gh_account, "repos": [], "partial": [],
-                        "error": "could not list GitHub repositories: check `gh auth status` "
-                                 f"lists {self.gh_account}"}
-            cached = (now, data)
-            with self._lock:
-                self._gh_cache = cached
-        data = cached[1]
-        local: dict[str, list[str]] = {}
-        seen: set[str] = set()
-        for item in (plan or {}).get("items", []):
-            path = item.get("path") if isinstance(item, dict) else None
-            if not isinstance(path, str) or path in seen:
-                continue
-            seen.add(path)
-            rc, out = self.runner(["git", "-C", path, "remote", "get-url", "origin"],
-                                  self.root, timeout=10)
-            name = github_name(out) if rc == 0 else None
-            if name:
-                local.setdefault(name, []).append(path)
-        repos = []
-        for row in data["repos"]:
-            name = row.get("name") if isinstance(row, dict) else None
-            if isinstance(name, str):
-                repos.append({"name": name, "private": bool(row.get("private")),
-                              "paths": local.get(name.lower(), [])})
-        partial = [str(x) for x in data.get("partial", [])][:20]
-        return {"enabled": True, "account": self.gh_account, "repos": repos, "partial": partial,
-                "error": None}
+                data = None
+                error = ("could not list GitHub repositories: check `gh auth status` lists "
+                         f"{self.gh_account}")
+            else:
+                deadline = time.monotonic() + GIT_ORIGIN_BUDGET
+                for path in paths:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        error = "some local checkouts were not matched (git was too slow)"
+                        break
+                    try:
+                        rc, out = self.runner(git_origin_argv(path), self.root, timeout=min(5, left))
+                    except Exception:  # one slow or broken checkout is just not matched
+                        continue
+                    name = github_name(out) if rc == 0 else None
+                    if name:
+                        origins.setdefault(name, []).append(path)
+        except Exception:
+            data, error = None, ("could not list GitHub repositories: check `gh auth status` "
+                                 f"lists {self.gh_account}")
+        with self._lock:
+            if data is not None:
+                self._gh_cache = (self.clock(), plan_at, data, origins)
+            self._gh_error = error
+            self._gh_failed_at = self.clock() if data is None else None
+            self._gh_loading = False
 
     def enqueue(self, paths: list[str]) -> dict:
         wanted = _clean_paths(paths)
