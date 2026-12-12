@@ -134,6 +134,23 @@ class OriginLookupTests(unittest.TestCase):
                      "https://github.com/me/alpha")
             self.assertIsNone(self.lookup(d))
 
+    def test_user_level_rewrite_away_from_github_does_not_match(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".gitconfig"), "w") as fh:
+                fh.write('[url "https://mirror.internal/"]\n\tinsteadOf = https://github.com/\n')
+            self.repo(d, "https://github.com/me/alpha")
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertIsNone(self.lookup(d))
+
+    def test_an_included_second_origin_does_not_match(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as other:
+            extra = os.path.join(other, "extra.cfg")
+            with open(extra, "w") as fh:
+                fh.write('[remote "origin"]\n\turl = https://example.com/me/alpha\n')
+            self.repo(d, "https://github.com/me/alpha")
+            self.git(d, "config", "include.path", extra)
+            self.assertIsNone(self.lookup(d))
+
     def test_several_origin_urls_do_not_match(self):
         for order in (("https://example.com/me/alpha", "https://github.com/me/alpha"),
                       ("https://github.com/me/alpha", "https://example.com/me/alpha")):
@@ -176,7 +193,8 @@ class ProjectsTests(unittest.TestCase):
         self.assertEqual(r.gh_calls()[0][-3:], ["list", "--account", "me"])
         git = next(a for a in r.calls if a[0] == "env")
         self.assertEqual(git[1], "-i")
-        self.assertEqual(git[-4:], ["config", "--local", "--get-all", "remote.origin.url"])
+        self.assertEqual(git[-5:], ["config", "--includes", "--local", "--get-all", "remote.origin.url"])
+        self.assertIn("2>/dev/null", " ".join(git))
 
     def test_concurrent_requests_share_one_lookup(self):
         gate = threading.Event()
@@ -278,6 +296,39 @@ class ProjectsTests(unittest.TestCase):
         self.assertTrue(all(x["paths"] == [] for x in failed["repos"]))
         self.assertIn("could not list", failed["error"])
 
+    def test_a_odd_helper_answer_does_not_wedge_the_worker(self):
+        for out in ('{"repos": [], "partial": null}', '{"repos": [1, {"name": 5}], "partial": 3}',
+                    '{"repos": [{"name": "me/a"}], "partial": ["x"]}'):
+            res = settle(controller(Runner(gh_out=out)))
+            self.assertFalse(res["loading"], out)
+
+    def test_a_superseded_scans_failure_does_not_back_off_the_current_one(self):
+        r = Runner(gh_rc=1, gh_out="boom")
+        c = controller(r)
+        c._gh_job(plan_at=0.5, paths=[])  # started for an older scan; plan is at 1.0 now
+        self.assertIsNone(c._gh_failed_at)
+        c._gh_job(plan_at=1.0, paths=[])
+        self.assertIsNotNone(c._gh_failed_at)
+
+    def test_enqueue_rechecks_a_github_ticked_checkout(self):
+        r = Runner()
+        c = controller(r)
+        staged = []
+        c._enqueue = lambda wanted: staged.append(wanted) or {"ok": True}
+        c.enqueue([ALPHA], {ALPHA: "me/alpha"})
+        c.enqueue([ALPHA, BETA], {ALPHA: "Me/Alpha"})
+        self.assertEqual(staged, [[ALPHA], [ALPHA, BETA]])
+        for paths, github in (([BETA], {BETA: "me/beta"}),        # not on github
+                              ([ALPHA], {ALPHA: "me/gamma"}),     # another repo now
+                              ([COPY], {ALPHA: "me/alpha"}),      # path was not requested
+                              ([ALPHA], {ALPHA: 5})):
+            with self.assertRaises(ValueError, msg=(paths, github)):
+                c.enqueue(paths, github)
+        self.assertEqual(len(staged), 2)
+        r.origins[ALPHA] = "https://github.com/me/other"  # repointed since the list was built
+        with self.assertRaises(ValueError):
+            c.enqueue([ALPHA], {ALPHA: "me/alpha"})
+
     def test_git_failure_just_means_no_checkout(self):
         res = settle(controller(Runner(origins={})))
         self.assertTrue(all(x["paths"] == [] for x in res["repos"]))
@@ -315,6 +366,16 @@ class ProjectsEndpointTests(WebTestCase):
             self.assertEqual(resp.status, 403, site)
         self.assertEqual(self.run.calls, [])
 
+    def test_enqueue_passes_a_github_map_and_rejects_a_bad_one(self):
+        body = {"paths": ["/a"], "github": {"/a": "me/alpha"}}
+        resp, _ = self.request("POST", "/api/enqueue", body)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.run.calls, [("enqueue", ["/a"], {"/a": "me/alpha"})])
+        for bad in ({"/a": 5}, ["/a"], {"/a": "not a repo"}, {"/a": "../x/y"}):
+            resp, _ = self.request("POST", "/api/enqueue", {"paths": ["/a"], "github": bad})
+            self.assertEqual(resp.status, 400, bad)
+        self.assertEqual(len(self.run.calls), 1)
+
     def test_served(self):
         resp, raw = self.request("GET", "/api/projects")
         self.assertEqual(resp.status, 200)
@@ -341,6 +402,16 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(r, [{"path": "/a", "repo": "a", "checked": True},
                              {"path": "/b", "repo": "b", "checked": True},
                              {"path": "/c", "repo": "c", "checked": False}])
+
+    @unittest.skipUnless(HAS_NODE, "node is not installed")
+    def test_payload_names_the_github_repo_only_for_github_ticks(self):
+        r = node_pure("""process.stdout.write(JSON.stringify([
+  enqueuePayload(mergeEntries([{path:'/a',repo:'a',checked:true}],
+                              [{path:'/a',repo:'me/a',gh:'me/a',checked:false},
+                               {path:'/b',repo:'me/b',gh:'me/b',checked:true}])),
+  enqueuePayload([{path:'/a',repo:'a',checked:true}])]));""")
+        self.assertEqual(r[0], {"paths": ["/a", "/b"], "github": {"/a": "me/a", "/b": "me/b"}})
+        self.assertEqual(r[1], {"paths": ["/a"]})
 
     @unittest.skipUnless(HAS_NODE, "node is not installed")
     def test_github_tick_alone_is_staged_and_select_all_applies_after_loading(self):
@@ -378,14 +449,37 @@ var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; },
 boxes.length = 0;
 renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
   { name: "me/a", private: true, paths: ["/a"] }, { name: "me/b", private: false, paths: [] }] });
-process.stdout.write(JSON.stringify({ ticked, afterAll, afterPoll: boxes.map((b) => b.checked) }));
+const afterPoll = boxes.map((b) => b.checked);
+boxes[0].checked = true;
+runUi.allOn = false;
+const rows2 = boxes.slice();
+var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; }, querySelectorAll: () => rows2 });
+boxes.length = 0;
+renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
+  { name: "me/a", private: true, paths: ["/elsewhere"] }, { name: "me/b", private: false, paths: [] }] });
+const moved = boxes.slice(0, 1).map((b) => b.checked);
+// a row that was disabled (no checkout) while Select all was clicked, then got one
+const rows3 = boxes.slice();
+var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; }, querySelectorAll: () => rows3 });
+runUi.allOn = true;
+boxes.length = 0;
+renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
+  { name: "me/a", private: true, paths: ["/elsewhere"] }, { name: "me/b", private: false, paths: ["/b"] }] });
+const lateRow = [boxes[1].checked];
+const live = ghUi.repos.length;
+resetProjects();
+process.stdout.write(JSON.stringify({ ticked, afterAll, afterPoll, moved, lateRow,
+  reset: [ghUi.repos.length, live - 2] }));
 """
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         data = json.loads(out)
-        self.assertEqual(data["ticked"], [{"path": "/a", "repo": "a", "checked": True},
+        self.assertEqual(data["ticked"], [{"path": "/a", "repo": "a", "checked": True, "gh": "me/a"},
                                           {"path": "/x", "repo": "x", "checked": False}])
         self.assertEqual(data["afterAll"], [[True, False], [False, True]])
         self.assertEqual(data["afterPoll"], [False, False])  # the hand untick survives a poll
+        self.assertEqual(data["moved"], [False])       # new paths: the old choice is not carried
+        self.assertEqual(data["lateRow"], [True])      # a disabled row carried no choice; Select all applies
+        self.assertEqual(data["reset"], [0, 0])        # a new plan clears the rows and the old list
 
 
 if __name__ == "__main__":

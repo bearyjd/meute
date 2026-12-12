@@ -265,7 +265,12 @@ def post_enqueue(h: "Handler", query: dict) -> None:
     paths = payload.get("paths") if isinstance(payload, dict) else None
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise BadRequest("paths must be a list of strings")
-    call_run(h, "enqueue", paths)
+    github = payload.get("github")
+    if github is not None and not (isinstance(github, dict) and all(
+            isinstance(k, str) and isinstance(v, str) and runctl.REPO_NAME_RE.fullmatch(v)
+            for k, v in github.items())):
+        raise BadRequest("github must map paths to owner/repo names")
+    call_run(h, "enqueue", paths, *([github] if github else []))
 
 
 def post_run_start(h: "Handler", query: dict) -> None:

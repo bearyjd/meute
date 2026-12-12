@@ -12,9 +12,20 @@ function githubEntries() {
     .map((b) => b.checked);
   const out = [];
   ghUi.repos.forEach((r, i) => {
-    r.paths.forEach((path) => out.push({ path: path, repo: r.name, checked: !!ticked[i] }));
+    r.paths.forEach((path) => out.push({ path: path, repo: r.name, gh: r.name, checked: !!ticked[i] }));
   });
   return out;
+}
+
+const rowKey = (r) => r.name + "\n" + r.paths.join("\n");
+
+// A new plan scan: nothing shown for the old one may stay ticked, and an
+// in-flight list response for the old scan is dropped.
+function resetProjects() {
+  ghUi.seq += 1;
+  ghUi.repos = [];
+  const box = $("run-gh-list");
+  if (box) box.replaceChildren();
 }
 
 function renderProjects(proj) {
@@ -22,7 +33,8 @@ function renderProjects(proj) {
   // A poll rebuilds the rows; what was ticked by hand stays as it was.
   const was = new Map();
   Array.from(box.querySelectorAll("input[type=checkbox]")).forEach((b, i) => {
-    if (ghUi.repos[i]) was.set(ghUi.repos[i].name, b.checked);
+    const r = ghUi.repos[i];  // only a row that could be ticked carries a choice, per its paths
+    if (r && !b.disabled) was.set(rowKey(r), b.checked);
   });
   box.replaceChildren();
   ghUi.repos = [];
@@ -47,7 +59,7 @@ function renderProjects(proj) {
     const cb = el("input");
     cb.type = "checkbox";
     cb.disabled = !r.paths.length;
-    cb.checked = !cb.disabled && (was.has(r.name) ? was.get(r.name) : runUi.allOn);
+    cb.checked = !cb.disabled && (was.has(rowKey(r)) ? was.get(rowKey(r)) : runUi.allOn);
     cb.addEventListener("change", syncButtons);
     const lab = el("label", null, "plan-repo");
     lab.append(cb, el("strong", r.name), el("span", " " + (r.private ? "private" : "public")

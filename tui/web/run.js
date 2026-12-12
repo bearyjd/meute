@@ -24,9 +24,13 @@ function groupByRepo(items) {
 }
 
 function enqueuePayload(entries) {
-  const paths = [];
-  entries.forEach((e) => { if (e.checked && paths.indexOf(e.path) < 0) paths.push(e.path); });
-  return { paths: paths };
+  const paths = [], github = {};  // github: the server re-checks these checkouts' origins
+  entries.forEach((e) => {
+    if (!e.checked || paths.indexOf(e.path) >= 0) return;
+    paths.push(e.path);
+    if (e.gh) github[e.path] = e.gh;
+  });
+  return Object.keys(github).length ? { paths: paths, github: github } : { paths: paths };
 }
 
 function progressValues(st) {
@@ -114,8 +118,8 @@ function mergeEntries(...lists) {
   const byPath = new Map();
   lists.flat().forEach((e) => {
     const seen = byPath.get(e.path);
-    if (seen) seen.checked = seen.checked || e.checked;
-    else byPath.set(e.path, { path: e.path, repo: e.repo, checked: !!e.checked });
+    if (seen) { seen.checked = seen.checked || e.checked; seen.gh = seen.gh || e.gh; }
+    else byPath.set(e.path, { path: e.path, repo: e.repo, checked: !!e.checked, gh: e.gh });
   });
   return Array.from(byPath.values());
 }
@@ -184,6 +188,7 @@ function renderPlan(plan) {
   runUi.groups = groupByRepo(plan.items);
   runUi.planned = true;
   runUi.allOn = false;
+  if (typeof resetProjects === "function") resetProjects();
   const list = $("run-plan-list");
   list.replaceChildren();
   const sum = planDedupSummary(plan);
@@ -228,12 +233,10 @@ function renderPlan(plan) {
 }
 
 function checkedEntries() {
-  const local = Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => ({
-    path: runUi.groups[Number(b.dataset.idx)].path,
-    repo: runUi.groups[Number(b.dataset.idx)].repo,
-    checked: b.checked,
-  }));
-  // projects.js adds the ticked GitHub repos' checkouts.
+  const local = Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => {
+    const g = runUi.groups[Number(b.dataset.idx)];
+    return { path: g.path, repo: g.repo, checked: b.checked };
+  });  // projects.js adds the ticked GitHub repos' checkouts
   return mergeEntries(local, typeof githubEntries === "function" ? githubEntries() : []);
 }
 
