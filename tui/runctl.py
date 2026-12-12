@@ -139,6 +139,8 @@ def stop_scope(unit: str) -> None:
 
 GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
 GH_REPOS_TIMEOUT = 150
+MAX_VERIFIED = 50  # GitHub-ticked paths one enqueue may carry
+VERIFY_BUDGET = 20  # seconds for all their origin checks
 GH_RETRY_AFTER = 30  # seconds before a failed lookup is tried again
 GIT_ORIGIN_BUDGET = 30  # seconds for all the origin lookups of one listing
 REPO_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+")
@@ -165,13 +167,16 @@ def _git_argv(path: str, *args: str) -> list[str]:
     its GIT_TRACE*, GIT_CONFIG_* and the like cannot change or log what it reads;
     stderr is dropped because git can echo malformed config values there."""
     keep = [f"{k}={os.environ[k]}" for k in GIT_KEEPS if k in os.environ]
-    return ["env", "-i", *keep, "sh", "-c", 'exec "$@" 2>/dev/null', "sh", "git", "-C", path, *args]
+    # Trace2 is switched off by environment: the variables beat any trace2.*Target in config.
+    off = ["GIT_TRACE2=0", "GIT_TRACE2_EVENT=0", "GIT_TRACE2_PERF=0"]
+    return ["env", "-i", *keep, *off, "sh", "-c", 'exec "$@" 2>/dev/null', "sh", "git", "-C", path, *args]
 
 
 def git_origin_argv(path: str) -> list[str]:
-    """Every origin URL as stored in the checkout's config (included files too),
-    one per line: `config --get-all` does not apply url.<base>.insteadOf."""
-    return _git_argv(path, "config", "--includes", "--local", "--get-all", "remote.origin.url")
+    """Every remote.origin.* setting in the checkout's config (included files
+    too), as `key value` lines: unlike `remote get-url` this does not apply
+    url.<base>.insteadOf."""
+    return _git_argv(path, "config", "--includes", "--local", "--get-regexp", r"^remote\.origin\.")
 
 
 def git_fetch_url_argv(path: str) -> list[str]:
@@ -179,13 +184,27 @@ def git_fetch_url_argv(path: str) -> list[str]:
     return _git_argv(path, "remote", "get-url", "--all", "origin")
 
 
+# Settings of remote.origin that cannot change where or how a fetch goes.
+ORIGIN_KEYS = frozenset({"url", "fetch", "pushurl", "push", "tagopt", "prune", "prunetags"})
+
+
 def checkout_repo(stored: str, effective: str) -> str | None:
     """owner/repo only when the checkout has exactly one origin URL, it is on
-    github.com, and fetching really goes to that same repository."""
-    one, two = stored.splitlines(), effective.splitlines()
-    if len(one) != 1 or len(two) != 1:
+    github.com, nothing else configured on the remote (a vcs helper, a proxy, a
+    mirror) could change the transport, and fetching really goes to that same
+    repository."""
+    urls = []
+    for line in stored.splitlines():
+        key, _, value = line.partition(" ")
+        key = key.lower().removeprefix("remote.origin.")
+        if key not in ORIGIN_KEYS:
+            return None
+        if key == "url":
+            urls.append(value)
+    two = effective.splitlines()
+    if len(urls) != 1 or len(two) != 1:
         return None
-    name = github_name(one[0])
+    name = github_name(urls[0])
     return name if name is not None and github_name(two[0]) == name else None
 
 
@@ -224,8 +243,9 @@ class RunController:
         self.gh_account = gh_account
         self._gh_cache: tuple | None = None  # (at, plan_at, repos, partial)
         self._gh_loading = False
-        self._gh_error: str | None = None
-        self._gh_failed_at: float | None = None
+        self._gh_error: tuple[str, object] | None = None  # (message, plan_at it is about)
+        self._gh_failed: tuple[float, object] | None = None  # (when, plan_at)
+        self._verify_slots = threading.BoundedSemaphore(2)
         self.root = root
         self.runner = runner
         self.scan_dir = scan_dir
@@ -316,13 +336,15 @@ class RunController:
             cache, plan_at = self._gh_cache, self._plan_at
             fresh = cache is not None and cache[1] == plan_at \
                 and self.clock() - cache[0] <= GH_REPOS_TTL
-            failed = self._gh_failed_at
-            backoff = failed is not None and self.clock() - failed < GH_RETRY_AFTER
+            failed = self._gh_failed  # a failure belongs to the scan it ran for
+            backoff = failed is not None and failed[1] == plan_at \
+                and self.clock() - failed[0] < GH_RETRY_AFTER
             if not fresh and not self._gh_loading and not backoff:
                 self._gh_loading = True
                 paths = self._plan_paths()
                 threading.Thread(target=self._gh_job, args=(plan_at, paths), daemon=True).start()
-            loading, error = self._gh_loading, self._gh_error
+            loading = self._gh_loading
+            error = self._gh_error[0] if self._gh_error and self._gh_error[1] == plan_at else None
         repos, partial = [], []
         if cache is not None:
             _, cached_plan, repos, partial = cache
@@ -330,6 +352,31 @@ class RunController:
                 repos = [{**r, "paths": []} for r in repos]
         return {"enabled": True, "account": self.gh_account, "loading": loading, "repos": repos,
                 "partial": partial, "error": None if loading else error}
+
+    def _verified(self, wanted: list[str], github: dict) -> list[str]:
+        """`wanted` with every GitHub-ticked path replaced by its real path, after
+        checking that checkout still fetches from the repository its row named.
+        The list shown may be stale, and the real path is the one staged, so a
+        symlink moved after this check cannot redirect it."""
+        if len(github) > MAX_VERIFIED:
+            raise ValueError(f"too many GitHub selections to verify at once (limit {MAX_VERIFIED})")
+        if not self._verify_slots.acquire(blocking=False):
+            raise RunConflict("another selection is being verified; try again in a moment")
+        try:
+            deadline = time.monotonic() + VERIFY_BUDGET
+            real = {}
+            for path, name in github.items():
+                canon = os.path.realpath(path) if path in wanted else ""
+                left = deadline - time.monotonic()
+                if (not canon or not os.path.isabs(canon) or any(c in canon for c in "\n\r\0")
+                        or not isinstance(name, str) or left <= 0
+                        or self._origin_repo(canon, min(5, left)) != name.lower()):
+                    raise ValueError(f"{path} is not a checkout of {name} (any more); "
+                                     "reload the list")
+                real[path] = canon
+            return list(dict.fromkeys(real.get(p, p) for p in wanted))
+        finally:
+            self._verify_slots.release()
 
     def _origin_repo(self, path: str, timeout: float = 5) -> str | None:
         """owner/repo the checkout at path fetches from right now, or None."""
@@ -380,18 +427,17 @@ class RunController:
         with self._lock:
             if data is not None:
                 self._gh_cache = (self.clock(), plan_at, repos, partial)
-            self._gh_error = error
-            # A failure of a superseded scan's lookup must not back off the current one.
-            self._gh_failed_at = self.clock() if data is None and self._plan_at == plan_at else None
+            self._gh_error = (error, plan_at) if error else None
+            self._gh_failed = (self.clock(), plan_at) if data is None else None
             self._gh_loading = False
 
     def enqueue(self, paths: list[str], github: dict | None = None) -> dict:
         wanted = _clean_paths(paths)
-        # A path ticked through a GitHub row is staged only if that checkout
-        # still fetches from that repository: the list shown may be stale.
-        for path, name in (github or {}).items():
-            if path not in wanted or not isinstance(name, str) or self._origin_repo(path) != name.lower():
-                raise ValueError(f"{path} is not a checkout of {name} (any more); reload the list")
+        with self._lock:  # refuse before any git work if staging cannot happen now
+            if self._state != "idle" or self._enqueuing:
+                raise RunConflict("a run is in progress; stop it before staging again")
+        if github:
+            wanted = self._verified(wanted, github)
         with self._lock:
             if self._state != "idle" or self._enqueuing:
                 raise RunConflict("a run is in progress; stop it before staging again")

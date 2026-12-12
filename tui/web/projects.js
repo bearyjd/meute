@@ -12,7 +12,7 @@ function githubEntries() {
     .map((b) => b.checked);
   const out = [];
   ghUi.repos.forEach((r, i) => {
-    r.paths.forEach((path) => out.push({ path: path, repo: r.name, gh: r.name, checked: !!ticked[i] }));
+    r.paths.forEach((path) => out.push({ path: path, repo: r.name, gh: ticked[i] ? r.name : undefined, checked: !!ticked[i] }));
   });
   return out;
 }

@@ -56,7 +56,7 @@ class Runner:
                 return 1, ""
             if "remote" in argv:  # what a fetch would use: the stored URL unless overridden
                 return 0, self.effective.get(path, self.origins[path])
-            return 0, self.origins[path]
+            return 0, "".join(f"remote.origin.url {u}\n" for u in self.origins[path].split())
         return self.gh_rc, self.gh_out
 
 
@@ -151,6 +151,24 @@ class OriginLookupTests(unittest.TestCase):
             self.git(d, "config", "include.path", extra)
             self.assertIsNone(self.lookup(d))
 
+    def test_a_transport_override_on_the_remote_does_not_match(self):
+        for key in ("vcs", "proxy", "mirror", "uploadpack"):
+            with tempfile.TemporaryDirectory() as d:
+                self.repo(d, "https://github.com/me/alpha")
+                self.git(d, "config", f"remote.origin.{key}", "somewhere")
+                self.assertIsNone(self.lookup(d), key)
+
+    def test_global_trace2_config_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            sink = os.path.join(home, "trace.log")
+            with open(os.path.join(home, ".gitconfig"), "w") as fh:
+                fh.write(f"[trace2]\n\teventTarget = {sink}\n\tnormalTarget = {sink}\n"
+                         "\tconfigParams = remote.origin.url\n")
+            self.repo(d, "https://u:secret@github.com/me/alpha")
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(self.lookup(d), "me/alpha")
+            self.assertFalse(os.path.exists(sink) and os.path.getsize(sink) > 0)
+
     def test_several_origin_urls_do_not_match(self):
         for order in (("https://example.com/me/alpha", "https://github.com/me/alpha"),
                       ("https://github.com/me/alpha", "https://example.com/me/alpha")):
@@ -193,7 +211,7 @@ class ProjectsTests(unittest.TestCase):
         self.assertEqual(r.gh_calls()[0][-3:], ["list", "--account", "me"])
         git = next(a for a in r.calls if a[0] == "env")
         self.assertEqual(git[1], "-i")
-        self.assertEqual(git[-5:], ["config", "--includes", "--local", "--get-all", "remote.origin.url"])
+        self.assertEqual(git[-5:], ["config", "--includes", "--local", "--get-regexp", r"^remote\.origin\."])
         self.assertIn("2>/dev/null", " ".join(git))
 
     def test_concurrent_requests_share_one_lookup(self):
@@ -291,7 +309,7 @@ class ProjectsTests(unittest.TestCase):
         self.assertTrue(all(x["paths"] == [] for x in during["repos"]))
         gate.set()
         r.gh_rc, r.gh_out = 1, "boom"
-        c._gh_failed_at = None
+        c._gh_failed = None
         failed = settle(c)
         self.assertTrue(all(x["paths"] == [] for x in failed["repos"]))
         self.assertIn("could not list", failed["error"])
@@ -306,9 +324,62 @@ class ProjectsTests(unittest.TestCase):
         r = Runner(gh_rc=1, gh_out="boom")
         c = controller(r)
         c._gh_job(plan_at=0.5, paths=[])  # started for an older scan; plan is at 1.0 now
-        self.assertIsNone(c._gh_failed_at)
-        c._gh_job(plan_at=1.0, paths=[])
-        self.assertIsNotNone(c._gh_failed_at)
+        self.assertEqual(c._gh_failed[1], 0.5)
+        res = c.projects()  # the current scan is not held back by that failure, nor shown its error
+        self.assertTrue(res["loading"])
+        settle(c)
+        self.assertEqual(len(r.gh_calls()), 2)
+        self.assertEqual(c._gh_failed[1], 1.0)
+        c._plan_at = 2.0  # a newer scan again: a failure of 1.0 neither holds it back nor is shown
+        self.assertIsNone(c.projects()["error"])
+        settle(c)
+
+    def test_enqueue_stages_the_verified_real_path_and_refuses_odd_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.realpath(d)
+            a, link = os.path.join(real, "alpha"), os.path.join(real, "link")
+            sibling = os.path.join(real, "alpha\n")  # a different checkout, name ends in a newline
+            for path, url in ((a, "https://github.com/me/alpha"),
+                              (sibling, "https://github.com/me/other")):
+                os.mkdir(path)
+                subprocess.run(["git", "-C", path, "init", "-q"], check=True)
+                subprocess.run(["git", "-C", path, "remote", "add", "origin", url], check=True)
+            os.symlink(a, link)
+            c = runctl.RunController(real, gh_account="me")  # real git
+            self.assertEqual(c._verified([link, "/x"], {link: "me/alpha"}), [a, "/x"])
+            self.assertEqual(c._verified([a, link], {link: "me/alpha"}), [a])
+            wrong = os.path.join(real, "wrong")
+            os.symlink(sibling, wrong)  # resolves to a path holding a newline: refused outright
+            with self.assertRaises(ValueError):
+                c._verified([wrong], {wrong: "me/other"})
+            with self.assertRaises(ValueError):
+                c._verified([link], {link: "me/other"})
+
+    def test_enqueue_verification_is_bounded_and_waits_for_nothing_when_busy(self):
+        r = Runner()
+        c = controller(r)
+        c._state = "running"
+        with self.assertRaises(runctl.RunConflict):
+            c.enqueue([ALPHA], {ALPHA: "me/alpha"})
+        self.assertEqual(r.calls, [])  # refused before any git work
+        c._state = "idle"
+        many = {f"/w/{i}": "me/a" for i in range(runctl.MAX_VERIFIED + 1)}
+        with self.assertRaises(ValueError):
+            c.enqueue(list(many), many)
+        self.assertEqual(r.calls, [])
+        gate = threading.Event()
+        r.gate = gate
+        held = [threading.Thread(target=lambda: c._verified([ALPHA], {ALPHA: "me/alpha"})) for _ in range(2)]
+        for t in held:
+            t.start()
+        time.sleep(0.1)
+        with self.assertRaises(runctl.RunConflict):  # only two verifications at a time
+            c._verified([ALPHA], {ALPHA: "me/alpha"})
+        gate.set()
+        for t in held:
+            t.join()
+        with mock.patch.object(runctl, "VERIFY_BUDGET", 0), self.assertRaises(ValueError):
+            c._verified([ALPHA], {ALPHA: "me/alpha"})
 
     def test_enqueue_rechecks_a_github_ticked_checkout(self):
         r = Runner()
@@ -407,10 +478,10 @@ class PageScriptTests(unittest.TestCase):
     def test_payload_names_the_github_repo_only_for_github_ticks(self):
         r = node_pure("""process.stdout.write(JSON.stringify([
   enqueuePayload(mergeEntries([{path:'/a',repo:'a',checked:true}],
-                              [{path:'/a',repo:'me/a',gh:'me/a',checked:false},
+                              [{path:'/a',repo:'me/a',checked:false},
                                {path:'/b',repo:'me/b',gh:'me/b',checked:true}])),
   enqueuePayload([{path:'/a',repo:'a',checked:true}])]));""")
-        self.assertEqual(r[0], {"paths": ["/a", "/b"], "github": {"/a": "me/a", "/b": "me/b"}})
+        self.assertEqual(r[0], {"paths": ["/a", "/b"], "github": {"/b": "me/b"}})  # /a is not ticked on GitHub
         self.assertEqual(r[1], {"paths": ["/a"]})
 
     @unittest.skipUnless(HAS_NODE, "node is not installed")
