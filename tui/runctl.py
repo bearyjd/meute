@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import re
 import threading
 import time
 import uuid
@@ -136,6 +137,20 @@ def stop_scope(unit: str) -> None:
         pass
 
 
+GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
+GH_REPOS_TIMEOUT = 150
+LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}")
+# github.com's HTTPS and SSH remote forms; anything else is not a GitHub repo.
+REMOTE_RE = re.compile(r"^(?:https://(?:[^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
+                       r"([A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
+
+
+def github_name(remote: str) -> str | None:
+    """owner/repo from a github.com remote URL, lower-cased for matching, else None."""
+    m = REMOTE_RE.match(remote.strip())
+    return m.group(1).lower() if m else None
+
+
 def _clean_paths(paths: object) -> list[str]:
     if not isinstance(paths, list) or not paths:
         raise ValueError("select at least one repository")
@@ -165,7 +180,11 @@ def _rejected(out: str, wanted: list[str]) -> list[dict]:
 
 class RunController:
     def __init__(self, root: str, runner=subprocess_runner, scan_dir: str | None = None,
-                 clock=time.time):
+                 clock=time.time, gh_account: str | None = None):
+        if gh_account is not None and not LOGIN_RE.fullmatch(gh_account):
+            raise ValueError("the GitHub account is not a GitHub login")
+        self.gh_account = gh_account
+        self._gh_cache: tuple[float, dict] | None = None
         self.root = root
         self.runner = runner
         self.scan_dir = scan_dir
@@ -240,6 +259,56 @@ class RunController:
                 or not isinstance(data.get("scan"), str):
             raise RunnerFailed("meute plan --json printed an unexpected shape")
         return data
+
+    # -------------------------------------------------------- projects ---
+    def projects(self) -> dict:
+        """GitHub repositories of the pinned account, each with the local
+        checkouts (from the last plan scan) whose origin is that repository.
+        Read-only. Without a pinned account nothing is listed: the login `gh`
+        has active is never used, because it changes under a running server."""
+        if self.gh_account is None:
+            return {"enabled": False, "account": None, "repos": [], "partial": [], "error": None}
+        with self._lock:
+            cached = self._gh_cache
+            plan = self._plan_result
+        now = self.clock()
+        if cached is None or now - cached[0] > GH_REPOS_TTL:
+            argv = [sys.executable, os.path.join(self.root, "lib", "gh_repos.py"), "list",
+                    "--account", self.gh_account]
+            try:
+                rc, out = self._call(argv, GH_REPOS_TIMEOUT, "listing GitHub repositories")
+                data = json.loads(out) if rc == 0 else None
+            except (RunnerFailed, ValueError):
+                data = None
+            if not isinstance(data, dict) or not isinstance(data.get("repos"), list):
+                return {"enabled": True, "account": self.gh_account, "repos": [], "partial": [],
+                        "error": "could not list GitHub repositories: check `gh auth status` "
+                                 f"lists {self.gh_account}"}
+            cached = (now, data)
+            with self._lock:
+                self._gh_cache = cached
+        data = cached[1]
+        local: dict[str, list[str]] = {}
+        seen: set[str] = set()
+        for item in (plan or {}).get("items", []):
+            path = item.get("path") if isinstance(item, dict) else None
+            if not isinstance(path, str) or path in seen:
+                continue
+            seen.add(path)
+            rc, out = self.runner(["git", "-C", path, "remote", "get-url", "origin"],
+                                  self.root, timeout=10)
+            name = github_name(out) if rc == 0 else None
+            if name:
+                local.setdefault(name, []).append(path)
+        repos = []
+        for row in data["repos"]:
+            name = row.get("name") if isinstance(row, dict) else None
+            if isinstance(name, str):
+                repos.append({"name": name, "private": bool(row.get("private")),
+                              "paths": local.get(name.lower(), [])})
+        partial = [str(x) for x in data.get("partial", [])][:20]
+        return {"enabled": True, "account": self.gh_account, "repos": repos, "partial": partial,
+                "error": None}
 
     def enqueue(self, paths: list[str]) -> dict:
         wanted = _clean_paths(paths)

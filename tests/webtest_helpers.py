@@ -55,6 +55,10 @@ class FakeRun:
         self.calls.append(("plan",))
         return {"scanning": False, "age": 1, "error": None, "plan": {"scan": "/s", "items": []}}
 
+    def projects(self):
+        self.calls.append(("projects",))
+        return {"enabled": False, "account": None, "repos": [], "partial": [], "error": None}
+
     def enqueue(self, paths):
         self.calls.append(("enqueue", paths))
         if not paths:

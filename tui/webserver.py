@@ -61,6 +61,7 @@ WEB_DIR = os.path.join(HERE, "web")
 STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
+    "projects.js": "text/javascript; charset=utf-8",
     "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
@@ -251,6 +252,10 @@ def get_plan(h: "Handler", query: dict) -> None:
     call_run(h, "plan_state")
 
 
+def get_projects(h: "Handler", query: dict) -> None:
+    call_run(h, "projects")
+
+
 def post_plan_start(h: "Handler", query: dict) -> None:
     call_run(h, "plan_start")
 
@@ -386,6 +391,7 @@ ROUTES = {
     ("GET", "/api/finding"): get_finding,
     ("POST", "/api/act"): post_act,
     ("GET", "/api/plan"): get_plan,
+    ("GET", "/api/projects"): get_projects,
     ("POST", "/api/plan/start"): post_plan_start,
     ("POST", "/api/enqueue"): post_enqueue,
     ("POST", "/api/run/start"): post_run_start,
@@ -727,7 +733,7 @@ def validate_fleet_finding(value: str) -> None:
 
 
 def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None,
-                managed_credentials=None, managed_controller=None):
+                managed_credentials=None, managed_controller=None, gh_account=None):
     """Build (server, token). port=0 picks a free port: read server.server_port.
 
     run_mod defaults to a RunController for ROOT; constructing one runs nothing.
@@ -752,7 +758,7 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.operator = WEB_OPERATOR
     server.managed_credentials = managed_credentials
     server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
-    server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root)
+    server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root, gh_account=gh_account)
     return server, server.token
 
 
@@ -762,6 +768,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
+    ap.add_argument("--gh-account", metavar="LOGIN",
+                    help="list this GitHub login's repositories in the Run tab's project "
+                         "selector (never the active gh login)")
     ap.add_argument("--managed-credentials", metavar="FILE",
                     help="enable managed-run operator controls on 127.0.0.1")
     ap.add_argument("--paseo-managed-credentials", metavar="FILE",
@@ -800,7 +809,7 @@ def main() -> None:
         if credentials and args.distinct_from:
             managed_web.require_distinct(credentials, args.distinct_from)
         server, token = make_server(args.host, port, finding=args.fleet_finding,
-                                    managed_credentials=credentials)
+                                    managed_credentials=credentials, gh_account=args.gh_account)
     except ValueError as e:
         ap.error(str(e))
     except OSError as e:

@@ -5,7 +5,7 @@
 // through api() from app.js, which adds the token header.
 const POLL_MS = 2000;
 const PLAN_POLL_MS = 1000;
-const runUi = { groups: [], timer: null, status: null, planned: false, busy: false,
+const runUi = { groups: [], ghRepos: [], timer: null, status: null, planned: false, busy: false,
   stopBusy: false, pollFailed: false, seq: 0, applied: 0, timerInFlight: false };
 
 // PURE-BEGIN
@@ -108,6 +108,18 @@ function copiesByCanonical(dups) {
 function hiddenCopiesText(n) {
   return n + (n === 1 ? " duplicate copy hidden" : " duplicate copies hidden");
 }
+
+// One entry per local checkout of each ticked GitHub repo (a repo cloned twice
+// gives two paths); a repo with no checkout has nothing to stage.
+function githubEntries(repos, ticked) {
+  const out = [];
+  (Array.isArray(repos) ? repos : []).forEach((r, i) => {
+    (r && Array.isArray(r.paths) ? r.paths : []).forEach((path) => {
+      out.push({ path: path, repo: r.name, checked: !!ticked[i] });
+    });
+  });
+  return out;
+}
 // PURE-END
 
 async function runCall(method, url, body) {
@@ -164,7 +176,9 @@ function buildRunSection() {
   serr.id = "run-status-error";
   const list = el("div", null, "run-plan-list");
   list.id = "run-plan-list";
-  root.replaceChildren(bar, help, msg, serr, list, prog);
+  const gh = el("div", null, "run-gh");
+  gh.id = "run-gh-list";
+  root.replaceChildren(bar, help, msg, serr, list, gh, prog);
 }
 
 function renderPlan(plan) {
@@ -214,12 +228,18 @@ function renderPlan(plan) {
 }
 
 function checkedEntries() {
-  return Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => ({
+  const local = Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => ({
     path: runUi.groups[Number(b.dataset.idx)].path,
     repo: runUi.groups[Number(b.dataset.idx)].repo,
     checked: b.checked,
   }));
+  const ticked = Array.from(document.querySelectorAll("#run-gh-list input[type=checkbox]"))
+    .map((b) => b.checked);
+  // A path ticked in both lists is staged once.
+  const seen = new Set(local.map((e) => e.path));
+  return local.concat(githubEntries(runUi.ghRepos, ticked).filter((e) => !seen.has(e.path)));
 }
+
 
 function syncButtons() {
   const fl = buttonFlags({
@@ -313,6 +333,7 @@ function doPlan() {
     if (!st.plan) throw new Error("the plan scan returned no result");
     renderPlan(st.plan);
     runNotice("plan loaded; nothing is selected", true);
+    if (typeof loadProjects === "function") await loadProjects();
   });
 }
 
@@ -357,7 +378,8 @@ async function doStop() {
 }
 
 function setAllChecked(on) {
-  document.querySelectorAll("#run-plan-list input[type=checkbox]").forEach((b) => { b.checked = on; });
+  document.querySelectorAll("#run-plan-list input[type=checkbox], #run-gh-list input[type=checkbox]")
+    .forEach((b) => { if (!b.disabled) b.checked = on; });
   syncButtons();
 }
 
