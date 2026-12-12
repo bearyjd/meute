@@ -183,6 +183,7 @@ function buildRunSection() {
 function renderPlan(plan) {
   runUi.groups = groupByRepo(plan.items);
   runUi.planned = true;
+  runUi.allOn = false;
   const list = $("run-plan-list");
   list.replaceChildren();
   const sum = planDedupSummary(plan);

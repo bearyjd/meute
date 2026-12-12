@@ -19,6 +19,11 @@ function githubEntries() {
 
 function renderProjects(proj) {
   const box = $("run-gh-list");
+  // A poll rebuilds the rows; what was ticked by hand stays as it was.
+  const was = new Map();
+  Array.from(box.querySelectorAll("input[type=checkbox]")).forEach((b, i) => {
+    if (ghUi.repos[i]) was.set(ghUi.repos[i].name, b.checked);
+  });
   box.replaceChildren();
   ghUi.repos = [];
   if (!proj || !proj.enabled) {
@@ -42,7 +47,7 @@ function renderProjects(proj) {
     const cb = el("input");
     cb.type = "checkbox";
     cb.disabled = !r.paths.length;
-    cb.checked = runUi.allOn && !cb.disabled;
+    cb.checked = !cb.disabled && (was.has(r.name) ? was.get(r.name) : runUi.allOn);
     cb.addEventListener("change", syncButtons);
     const lab = el("label", null, "plan-repo");
     lab.append(cb, el("strong", r.name), el("span", " " + (r.private ? "private" : "public")

@@ -156,12 +156,30 @@ def github_name(remote: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+def _git_argv(path: str, *args: str) -> list[str]:
+    # A cleared environment keeps the server's GIT_TRACE* and GIT_CONFIG_* out.
+    return ["env", "-i", "PATH=" + os.environ.get("PATH", "/usr/bin:/bin"), "git", "-C", path, *args]
+
+
 def git_origin_argv(path: str) -> list[str]:
-    """The origin URL exactly as stored in the checkout's config: `config --get`
-    does not apply url.<base>.insteadOf rewrites, and a cleared environment keeps
-    GIT_TRACE* and GIT_CONFIG_* of the server out of it."""
-    return ["env", "-i", "PATH=" + os.environ.get("PATH", "/usr/bin:/bin"), "git", "-C", path,
-            "config", "--local", "--get", "remote.origin.url"]
+    """Every origin URL as stored in the checkout's config, one per line:
+    `config --get-all` does not apply url.<base>.insteadOf rewrites."""
+    return _git_argv(path, "config", "--local", "--get-all", "remote.origin.url")
+
+
+def git_fetch_url_argv(path: str) -> list[str]:
+    """The URL a fetch would really use, after insteadOf rewrites."""
+    return _git_argv(path, "remote", "get-url", "origin")
+
+
+def checkout_repo(stored: str, effective: str) -> str | None:
+    """owner/repo only when the checkout has exactly one origin URL, it is on
+    github.com, and fetching really goes to that same repository."""
+    urls = [line for line in stored.splitlines() if line.strip()]
+    if len(urls) != 1:
+        return None
+    name = github_name(urls[0])
+    return name if name is not None and github_name(effective) == name else None
 
 
 def _clean_paths(paths: object) -> list[str]:
@@ -197,7 +215,7 @@ class RunController:
         if gh_account is not None and not LOGIN_RE.fullmatch(gh_account):
             raise ValueError("the GitHub account is not a GitHub login")
         self.gh_account = gh_account
-        self._gh_cache: tuple | None = None  # (at, plan_at, data, {owner/repo: [paths]})
+        self._gh_cache: tuple | None = None  # (at, plan_at, repos, partial)
         self._gh_loading = False
         self._gh_error: str | None = None
         self._gh_failed_at: float | None = None
@@ -300,13 +318,9 @@ class RunController:
             loading, error = self._gh_loading, self._gh_error
         repos, partial = [], []
         if cache is not None:
-            _, _, data, origins = cache
-            for row in data["repos"]:
-                name = row.get("name") if isinstance(row, dict) else None
-                if isinstance(name, str):
-                    repos.append({"name": name, "private": bool(row.get("private")),
-                                  "paths": origins.get(name.lower(), [])})
-            partial = [str(x) for x in data.get("partial", [])][:20]
+            _, cached_plan, repos, partial = cache
+            if cached_plan != plan_at:  # checkouts may have changed since this was built
+                repos = [{**r, "paths": []} for r in repos]
         return {"enabled": True, "account": self.gh_account, "loading": loading, "repos": repos,
                 "partial": partial, "error": None if loading else error}
 
@@ -334,10 +348,13 @@ class RunController:
                         error = "some local checkouts were not matched (git was too slow)"
                         break
                     try:
-                        rc, out = self.runner(git_origin_argv(path), self.root, timeout=min(5, left))
+                        rc1, stored = self.runner(git_origin_argv(path), self.root,
+                                                  timeout=min(5, left))
+                        rc2, effective = self.runner(git_fetch_url_argv(path), self.root,
+                                                     timeout=min(5, left))
                     except Exception:  # one slow or broken checkout is just not matched
                         continue
-                    name = github_name(out) if rc == 0 else None
+                    name = checkout_repo(stored, effective) if rc1 == 0 and rc2 == 0 else None
                     if name:
                         origins.setdefault(name, []).append(path)
         except Exception:
@@ -345,7 +362,11 @@ class RunController:
                                  f"lists {self.gh_account}")
         with self._lock:
             if data is not None:
-                self._gh_cache = (self.clock(), plan_at, data, origins)
+                repos = [{"name": r["name"], "private": bool(r.get("private")),
+                          "paths": origins.get(r["name"].lower(), [])}
+                         for r in data["repos"] if isinstance(r, dict) and isinstance(r.get("name"), str)]
+                partial = [str(x) for x in data.get("partial", [])][:20]
+                self._gh_cache = (self.clock(), plan_at, repos, partial)
             self._gh_error = error
             self._gh_failed_at = self.clock() if data is None else None
             self._gh_loading = False

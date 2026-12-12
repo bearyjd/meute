@@ -32,9 +32,11 @@ HAS_NODE = shutil.which("node") is not None
 class Runner:
     """gh_repos.py answers LISTING (or fails); `git config --get` answers per path."""
 
-    def __init__(self, gh_out=None, gh_rc=0, origins=None, git_error=None, gate=None):
+    def __init__(self, gh_out=None, gh_rc=0, origins=None, git_error=None, gate=None,
+                 effective=None):
         self.gh_out = json.dumps(LISTING) if gh_out is None else gh_out
         self.gh_rc, self.calls, self.git_error, self.gate = gh_rc, [], git_error, gate
+        self.effective = effective if effective is not None else {}
         self.origins = origins if origins is not None else {
             ALPHA: "git@github.com:Me/alpha.git\n", COPY: "https://github.com/me/alpha\n",
             BETA: "https://example.com/me/beta.git\n"}
@@ -50,7 +52,11 @@ class Runner:
             path = argv[argv.index("-C") + 1]
             if self.git_error and path == self.git_error[0]:
                 raise self.git_error[1]
-            return (0, self.origins[path]) if path in self.origins else (1, "")
+            if path not in self.origins:
+                return 1, ""
+            if "remote" in argv:  # what a fetch would use: the stored URL unless overridden
+                return 0, self.effective.get(path, self.origins[path])
+            return 0, self.origins[path]
         return self.gh_rc, self.gh_out
 
 
@@ -92,26 +98,48 @@ class GithubNameTests(unittest.TestCase):
 
 
 class OriginLookupTests(unittest.TestCase):
-    def git(self, cwd, *args, env=None):
-        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, env=env,
-                              check=True)
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True)
 
-    def test_origin_is_read_raw_and_quietly(self):
+    def lookup(self, d):
+        env = dict(os.environ, GIT_TRACE="1", GIT_TRACE2_EVENT="1",
+                   GIT_TRACE2_CONFIG_PARAMS="remote.origin.url")
+        with mock.patch.dict(os.environ, env):
+            stored = subprocess.run(runctl.git_origin_argv(d), capture_output=True, text=True)
+            fetch = subprocess.run(runctl.git_fetch_url_argv(d), capture_output=True, text=True)
+        self.assertEqual((stored.stderr, fetch.stderr), ("", ""))  # no trace output
+        return runctl.checkout_repo(stored.stdout, fetch.stdout)
+
+    def repo(self, d, *urls):
+        self.git(d, "init", "-q")
+        for url in urls:
+            self.git(d, "config", "--add", "remote.origin.url", url)
+
+    def test_plain_github_origin_matches(self):
         with tempfile.TemporaryDirectory() as d:
-            self.git(d, "init", "-q")
-            self.git(d, "remote", "add", "origin", "https://mirror.internal/alpha")
+            self.repo(d, "https://github.com/Me/Alpha.git")
+            self.assertEqual(self.lookup(d), "me/alpha")
+
+    def test_rewrite_into_github_does_not_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.repo(d, "https://mirror.internal/alpha")
             self.git(d, "config", "url.https://github.com/me/alpha.insteadOf",
                      "https://mirror.internal/alpha")
-            # What `remote get-url` would say, and why it is not used.
-            rewritten = self.git(d, "remote", "get-url", "origin").stdout.strip()
-            self.assertEqual(rewritten, "https://github.com/me/alpha")
-            env = dict(os.environ, GIT_TRACE="1", GIT_TRACE2_EVENT="1",
-                       GIT_TRACE2_CONFIG_PARAMS="remote.origin.url")
-            with mock.patch.dict(os.environ, env):
-                done = subprocess.run(runctl.git_origin_argv(d), capture_output=True, text=True)
-            self.assertEqual(done.stdout.strip(), "https://mirror.internal/alpha")
-            self.assertEqual(done.stderr, "")
-            self.assertIsNone(runctl.github_name(done.stdout))
+            self.assertIsNone(self.lookup(d))
+
+    def test_rewrite_away_from_github_does_not_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.repo(d, "https://github.com/me/alpha")
+            self.git(d, "config", "url.https://mirror.internal/alpha.insteadOf",
+                     "https://github.com/me/alpha")
+            self.assertIsNone(self.lookup(d))
+
+    def test_several_origin_urls_do_not_match(self):
+        for order in (("https://example.com/me/alpha", "https://github.com/me/alpha"),
+                      ("https://github.com/me/alpha", "https://example.com/me/alpha")):
+            with tempfile.TemporaryDirectory() as d:
+                self.repo(d, *order)
+                self.assertIsNone(self.lookup(d), order)
 
 
 class ProjectsTests(unittest.TestCase):
@@ -148,7 +176,7 @@ class ProjectsTests(unittest.TestCase):
         self.assertEqual(r.gh_calls()[0][-3:], ["list", "--account", "me"])
         git = next(a for a in r.calls if a[0] == "env")
         self.assertEqual(git[1], "-i")
-        self.assertEqual(git[-4:], ["config", "--local", "--get", "remote.origin.url"])
+        self.assertEqual(git[-4:], ["config", "--local", "--get-all", "remote.origin.url"])
 
     def test_concurrent_requests_share_one_lookup(self):
         gate = threading.Event()
@@ -223,6 +251,32 @@ class ProjectsTests(unittest.TestCase):
             res = settle(controller(Runner()))
         self.assertTrue(all(x["paths"] == [] for x in res["repos"]))
         self.assertIn("not matched", res["error"])
+
+    def test_a_checkout_fetching_elsewhere_is_not_matched(self):
+        r = Runner(effective={ALPHA: "https://mirror.internal/alpha"})
+        by = {x["name"]: x for x in settle(controller(r))["repos"]}
+        self.assertEqual(by["me/alpha"]["paths"], [COPY])
+        r = Runner(origins={ALPHA: "https://github.com/me/alpha\nhttps://example.com/x\n"})
+        by = {x["name"]: x for x in settle(controller(r))["repos"]}
+        self.assertEqual(by["me/alpha"]["paths"], [])
+
+    def test_old_mappings_are_not_offered_after_a_new_plan_scan(self):
+        r = Runner()
+        c = controller(r)
+        settle(c)
+        c._plan_at = 2.0
+        gate = threading.Event()
+        r.gate = gate
+        during = c.projects()  # refreshing: the old list is shown, without checkouts
+        self.assertTrue(during["loading"])
+        self.assertEqual([x["name"] for x in during["repos"]], ["me/alpha", "me/gamma"])
+        self.assertTrue(all(x["paths"] == [] for x in during["repos"]))
+        gate.set()
+        r.gh_rc, r.gh_out = 1, "boom"
+        c._gh_failed_at = None
+        failed = settle(c)
+        self.assertTrue(all(x["paths"] == [] for x in failed["repos"]))
+        self.assertIn("could not list", failed["error"])
 
     def test_git_failure_just_means_no_checkout(self):
         res = settle(controller(Runner(origins={})))
@@ -302,7 +356,8 @@ const mk = () => { const o = { type: "", checked: false, disabled: false,
   replaceChildren() {} }; boxes.push(o); return o; };
 var el = (tag) => (tag === "input" ? mk() : { append() {}, appendChild(c) { return c; },
   setAttribute() {}, replaceChildren() {} });
-var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; } });
+var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; },
+  querySelectorAll: () => [] });
 var runUi = { allOn: false }, syncButtons = () => {}, runCall = async () => ({});
 var document = { querySelectorAll: () => boxes };
 renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
@@ -315,13 +370,22 @@ runUi.allOn = true;
 boxes.length = 0;
 renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
   { name: "me/a", private: true, paths: ["/a"] }, { name: "me/b", private: false, paths: [] }] });
-process.stdout.write(JSON.stringify({ ticked, afterAll: boxes.map((b) => [b.checked, b.disabled]) }));
+const afterAll = boxes.map((b) => [b.checked, b.disabled]);
+boxes[0].checked = false;  // untick by hand, then a poll rebuilds the rows
+const rows = boxes.slice();
+var $ = () => ({ replaceChildren() {}, appendChild(c) { return c; },
+  querySelectorAll: () => rows });
+boxes.length = 0;
+renderProjects({ enabled: true, account: "me", loading: false, partial: [], repos: [
+  { name: "me/a", private: true, paths: ["/a"] }, { name: "me/b", private: false, paths: [] }] });
+process.stdout.write(JSON.stringify({ ticked, afterAll, afterPoll: boxes.map((b) => b.checked) }));
 """
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         data = json.loads(out)
         self.assertEqual(data["ticked"], [{"path": "/a", "repo": "a", "checked": True},
                                           {"path": "/x", "repo": "x", "checked": False}])
         self.assertEqual(data["afterAll"], [[True, False], [False, True]])
+        self.assertEqual(data["afterPoll"], [False, False])  # the hand untick survives a poll
 
 
 if __name__ == "__main__":
