@@ -140,6 +140,7 @@ def stop_scope(unit: str) -> None:
 GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
 GH_REPOS_TIMEOUT = 150
 VERIFY_BUDGET = 30  # seconds for all the origin checks of one enqueue; it bounds the count too
+GH_MAX_JOBS = 2  # lookups running at once; a newer scan's waits for a slot
 GH_RETRY_AFTER = 30  # seconds before a failed lookup is tried again
 GIT_ORIGIN_BUDGET = 30  # seconds for all the origin lookups of one listing
 REPO_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+")
@@ -172,8 +173,9 @@ def _git_argv(path: str, *args: str) -> list[str]:
 
 
 # What the origin probe asks git for: every remote.origin.* setting, and the
-# keys that change how a fetch connects (ssh command, git proxy, http proxies).
-ORIGIN_QUERY = r"^(remote\.origin\.|core\.(sshcommand|gitproxy)$|https?\..*proxy)"
+# keys that change how a fetch connects (ssh command, git proxy, any http.* or
+# ssh.* or protocol.* setting: proxies, curl resolve overrides, TLS checks).
+ORIGIN_QUERY = r"^(remote\.origin\.|core\.(sshcommand|gitproxy)$|https?\.|ssh\.|protocol\.)"
 # Settings of remote.origin that cannot change where or how a fetch goes.
 ORIGIN_KEYS = frozenset({"url", "fetch", "pushurl", "push", "tagopt", "prune", "prunetags"})
 # Scopes whose settings belong to this checkout; global and system ones are the
@@ -253,6 +255,7 @@ class RunController:
         self._gh_seq = 0  # the newest lookup; an older one finishes unseen
         self._gh_active = False  # whether the newest lookup is still running
         self._gh_for: object = None  # the plan scan that lookup is for
+        self._gh_running = 0  # lookup threads alive, superseded ones included
         self._gh_error: tuple[str, object] | None = None  # (message, plan_at it is about)
         self._gh_failed: tuple[float, object] | None = None  # (when, plan_at)
         self._verify_slots = threading.BoundedSemaphore(2)
@@ -350,12 +353,21 @@ class RunController:
             backoff = failed is not None and failed[1] == plan_at \
                 and self.clock() - failed[0] < GH_RETRY_AFTER
             # A lookup for an older scan does not hold the slot: the newest one wins.
-            if not fresh and not backoff and not (self._gh_active and self._gh_for == plan_at):
+            need = not fresh and not backoff and not (self._gh_active and self._gh_for == plan_at)
+            if need and self._gh_running < GH_MAX_JOBS:
                 self._gh_seq += 1
-                self._gh_active, self._gh_for = True, plan_at
-                threading.Thread(target=self._gh_job, args=(plan_at, self._plan_paths(), self._gh_seq),
-                                 daemon=True).start()
-            loading = self._gh_active
+                seq = self._gh_seq
+                try:
+                    threading.Thread(target=self._gh_job, args=(plan_at, self._plan_paths(), seq),
+                                     daemon=True).start()
+                except RuntimeError:  # no thread to be had: say so, and try again later
+                    self._gh_error = ("could not start the GitHub lookup", plan_at)
+                    self._gh_failed = (self.clock(), plan_at)
+                    self._gh_active, need = False, False
+                else:
+                    self._gh_running += 1
+                    self._gh_active, self._gh_for, need = True, plan_at, False
+            loading = self._gh_active or need  # `need` left over: waiting for a free slot
             error = self._gh_error[0] if self._gh_error and self._gh_error[1] == plan_at else None
         repos, partial = [], []
         if cache is not None:
@@ -439,6 +451,7 @@ class RunController:
             data, error = None, ("could not list GitHub repositories: check `gh auth status` "
                                  f"lists {self.gh_account}")
         with self._lock:
+            self._gh_running -= 1
             if seq != self._gh_seq:  # a newer lookup started meanwhile: this one is discarded
                 return
             if data is not None:

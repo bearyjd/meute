@@ -24,13 +24,13 @@ function groupByRepo(items) {
 }
 
 function enqueuePayload(entries) {
-  const paths = [], github = {};  // github: the server re-checks these checkouts' origins
+  const paths = [], github = [];  // github: per path, the repo whose origin the server re-checks
   entries.forEach((e) => {
     if (!e.checked || paths.indexOf(e.path) >= 0) return;
     paths.push(e.path);
-    if (e.gh) github[e.path] = e.gh;
+    github.push(e.gh || null);
   });
-  return Object.keys(github).length ? { paths: paths, github: github } : { paths: paths };
+  return github.some((g) => g) ? { paths: paths, github: github } : { paths: paths };
 }
 
 function progressValues(st) {

@@ -174,6 +174,15 @@ class OriginLookupTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": home}):
                 self.assertEqual(self.lookup(d), "me/alpha")  # the user's own settings are fine
 
+    def test_other_http_and_ssh_settings_in_the_checkout_do_not_match(self):
+        for key, value in (("http.curloptResolve", "github.com:443:10.0.0.9"), ("http.sslVerify", "false"),
+                           ("http.extraHeader", "X-Mirror: 1"), ("ssh.variant", "ssh"),
+                           ("protocol.allow", "never")):
+            with tempfile.TemporaryDirectory() as d:
+                self.repo(d, "https://github.com/me/alpha")
+                self.git(d, "config", key, value)
+                self.assertIsNone(self.lookup(d), key)
+
     def test_global_trace2_config_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             sink = os.path.join(home, "trace.log")
@@ -349,6 +358,27 @@ class ProjectsTests(unittest.TestCase):
         self.assertEqual(c._gh_cache[1], 2.0)
         self.assertEqual(len(r.gh_calls()), 2)
 
+    def test_lookups_are_capped_and_a_failed_thread_start_is_not_stuck(self):
+        gate = threading.Event()
+        r = Runner(gate=gate)
+        c = controller(r)
+        for scan in (1.0, 2.0, 3.0, 4.0):
+            c._plan_at = scan
+            self.assertTrue(c.projects()["loading"])
+        self.assertLessEqual(c._gh_running, runctl.GH_MAX_JOBS)
+        gate.set()
+        res = settle(c)  # the waiting scan gets its slot as the older ones end
+        self.assertEqual(c._gh_cache[1], 4.0)
+        self.assertFalse(res["loading"])
+        c2 = controller(Runner())
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            res = c2.projects()
+        self.assertFalse(res["loading"])
+        self.assertIn("could not start", res["error"])
+        c2._gh_failed = None  # backoff over: it starts normally again
+        self.assertFalse(settle(c2)["loading"])
+        self.assertEqual(len(c2.projects()["repos"]), 2)
+
     def test_an_older_lookup_leaves_no_trace(self):
         c = controller(Runner(gh_rc=1, gh_out="boom"))
         c._gh_seq, c._gh_active = 5, True
@@ -461,15 +491,22 @@ class ProjectsEndpointTests(WebTestCase):
             self.assertEqual(resp.status, 403, site)
         self.assertEqual(self.run.calls, [])
 
-    def test_enqueue_passes_a_github_map_and_rejects_a_bad_one(self):
-        body = {"paths": ["/a"], "github": {"/a": "me/alpha"}}
+    def test_enqueue_passes_the_github_names_and_rejects_a_bad_list(self):
+        body = {"paths": ["/a", "/b"], "github": ["me/alpha", None]}
         resp, _ = self.request("POST", "/api/enqueue", body)
         self.assertEqual(resp.status, 200)
-        self.assertEqual(self.run.calls, [("enqueue", ["/a"], {"/a": "me/alpha"})])
-        for bad in ({"/a": 5}, ["/a"], {"/a": "not a repo"}, {"/a": "../x/y"}):
-            resp, _ = self.request("POST", "/api/enqueue", {"paths": ["/a"], "github": bad})
+        self.assertEqual(self.run.calls, [("enqueue", ["/a", "/b"], {"/a": "me/alpha"})])
+        for bad in ({"/a": "me/a"}, ["me/a"], ["me/a", 5], ["not a repo", None], ["../x/y", None], "me/a"):
+            resp, _ = self.request("POST", "/api/enqueue", {"paths": ["/a", "/b"], "github": bad})
             self.assertEqual(resp.status, 400, bad)
         self.assertEqual(len(self.run.calls), 1)
+
+    def test_select_all_on_a_big_fleet_fits_the_request_limit(self):
+        paths = [f"/home/operator/workspace/company/platform/team-checkouts/service-{i:04d}" for i in range(400)]
+        body = {"paths": paths, "github": [f"company/service-{i:04d}" for i in range(400)]}
+        self.assertLess(len(json.dumps(body)), 60 * 1024)
+        resp, _ = self.request("POST", "/api/enqueue", body)
+        self.assertEqual(resp.status, 200)
 
     def test_served(self):
         resp, raw = self.request("GET", "/api/projects")
@@ -505,7 +542,7 @@ class PageScriptTests(unittest.TestCase):
                               [{path:'/a',repo:'me/a',checked:false},
                                {path:'/b',repo:'me/b',gh:'me/b',checked:true}])),
   enqueuePayload([{path:'/a',repo:'a',checked:true}])]));""")
-        self.assertEqual(r[0], {"paths": ["/a", "/b"], "github": {"/b": "me/b"}})  # /a is not ticked on GitHub
+        self.assertEqual(r[0], {"paths": ["/a", "/b"], "github": [None, "me/b"]})  # /a is not ticked on GitHub
         self.assertEqual(r[1], {"paths": ["/a"]})
 
     @unittest.skipUnless(HAS_NODE, "node is not installed")

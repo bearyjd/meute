@@ -266,10 +266,13 @@ def post_enqueue(h: "Handler", query: dict) -> None:
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise BadRequest("paths must be a list of strings")
     github = payload.get("github")
-    if github is not None and not (isinstance(github, dict) and all(
-            isinstance(k, str) and isinstance(v, str) and runctl.REPO_NAME_RE.fullmatch(v)
-            for k, v in github.items())):
-        raise BadRequest("github must map paths to owner/repo names")
+    if github is not None:
+        # One repo name (or null) per path, in order: a path-keyed map would repeat
+        # every path and a big selection would not fit the request limit.
+        if not (isinstance(github, list) and len(github) == len(paths) and all(
+                g is None or (isinstance(g, str) and runctl.REPO_NAME_RE.fullmatch(g)) for g in github)):
+            raise BadRequest("github must list an owner/repo name or null for each path")
+        github = {p: g for p, g in zip(paths, github) if g}
     call_run(h, "enqueue", paths, *([github] if github else []))
 
 
