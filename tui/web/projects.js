@@ -3,7 +3,7 @@
 // Loads after run.js and uses its el(), $, runCall, runUi and syncButtons.
 const ghUi = { repos: [], seq: 0 };
 const GH_POLL_MS = 1000;
-const GH_POLL_MAX = 180;
+const GH_POLL_MAX = 600;  // ten minutes: a newer scan can wait for a lookup slot
 
 // One entry per local checkout of each ticked GitHub repo (a repo cloned twice
 // gives two paths); a repo with no checkout has nothing to stage.
@@ -81,4 +81,5 @@ async function loadProjects() {
     if (!proj.loading) return;
     await new Promise((resolve) => setTimeout(resolve, GH_POLL_MS));
   }
+  renderProjects({ enabled: true, error: "the GitHub list is still loading: run Plan again to retry" });
 }

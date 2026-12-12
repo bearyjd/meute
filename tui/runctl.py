@@ -155,7 +155,7 @@ REMOTE_RE = re.compile(r"^(?:https://(?:[A-Za-z0-9._~%!$&'()*+,;=:-]+@)?github\.
 
 def github_name(remote: str) -> str | None:
     """owner/repo from a github.com remote URL, lower-cased for matching, else None."""
-    m = REMOTE_RE.match(remote.strip())
+    m = REMOTE_RE.match(remote.rstrip("\n"))  # only the line end goes: git rejects a leading space
     return m.group(1).lower() if m else None
 
 

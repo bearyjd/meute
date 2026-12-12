@@ -77,6 +77,7 @@ REVISION_RE = re.compile(r"r1:(?:absent|[0-9a-f]{64})")
 # it, never the request body: it scopes the receipt (receipt_keys.scope_hash).
 WEB_OPERATOR = "web"
 MAX_BODY = 64 * 1024
+ENQUEUE_BODY = 512 * 1024  # a selection of hundreds of checkouts with long paths
 # R22: an idle connection frees its thread after Handler.timeout seconds, and
 # connections beyond MAX_THREADS are closed instead of spawning more threads.
 MAX_THREADS = 32
@@ -261,7 +262,7 @@ def post_plan_start(h: "Handler", query: dict) -> None:
 
 
 def post_enqueue(h: "Handler", query: dict) -> None:
-    payload = h.read_json()
+    payload = h.read_json(ENQUEUE_BODY)
     paths = payload.get("paths") if isinstance(payload, dict) else None
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise BadRequest("paths must be a list of strings")
@@ -476,12 +477,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(status, {"ok": False, "error": code, "message": message})
         self.send_json(status, {"ok": False, "message": message})
 
-    def read_json(self) -> object:
+    def read_json(self, limit: int = MAX_BODY) -> object:
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             raise BadRequest("Content-Length required") from None
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > limit:
             raise BadRequest("body too large")
         try:
             return json.loads(self.rfile.read(length))

@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "tui"))
 import gh_repos  # noqa: E402
 import gh_triage  # noqa: E402
 import runctl  # noqa: E402
+import webserver  # noqa: E402
 from webtest_helpers import FakeRun, WebTestCase, node_pure  # noqa: E402
 
 ALPHA = "/work/alpha"
@@ -91,7 +92,7 @@ class GithubNameTests(unittest.TestCase):
             self.assertEqual(runctl.github_name(url), want, url)
 
     def test_lookalikes_are_not_github(self):
-        for url in ("https://github.com:8443/me/alpha", "https://example.com/me/alpha", "https://github.com.evil.io/me/alpha",
+        for url in (" https://github.com/me/alpha", "https://github.com:8443/me/alpha", "https://example.com/me/alpha", "https://github.com.evil.io/me/alpha",
                     "https://evil.io?@github.com/me/alpha", "https://evil.io#@github.com/me/alpha",
                     "https://evil.io/x?y@github.com/me/alpha", "https://a b@github.com/me/alpha",
                     "git@github.com:me", "", "file:///work/alpha"):
@@ -478,6 +479,11 @@ class GhReposTests(unittest.TestCase):
             self.assertEqual(gh_repos.main(["list", "--account", "me"]), 1)
 
 
+def runctl_body_limit():
+    import webserver
+    return webserver.ENQUEUE_BODY
+
+
 class ProjectsEndpointTests(WebTestCase):
     run_factory = FakeRun
 
@@ -504,9 +510,15 @@ class ProjectsEndpointTests(WebTestCase):
     def test_select_all_on_a_big_fleet_fits_the_request_limit(self):
         paths = [f"/home/operator/workspace/company/platform/team-checkouts/service-{i:04d}" for i in range(400)]
         body = {"paths": paths, "github": [f"company/service-{i:04d}" for i in range(400)]}
-        self.assertLess(len(json.dumps(body)), 60 * 1024)
         resp, _ = self.request("POST", "/api/enqueue", body)
         self.assertEqual(resp.status, 200)
+        long = {"paths": [f"/p/{'x' * 130}-{i:04d}" for i in range(400)],
+                "github": [f"company/service-{i:04d}" for i in range(400)]}
+        self.assertGreater(len(json.dumps(long)), webserver.MAX_BODY)
+        resp, _ = self.request("POST", "/api/enqueue", long)
+        self.assertEqual(resp.status, 200)
+        resp, _ = self.request("POST", "/api/enqueue", {"paths": ["/a"], "pad": "x" * runctl_body_limit()})
+        self.assertEqual(resp.status, 400)  # still bounded
 
     def test_served(self):
         resp, raw = self.request("GET", "/api/projects")
