@@ -55,8 +55,12 @@ class FakeRun:
         self.calls.append(("plan",))
         return {"scanning": False, "age": 1, "error": None, "plan": {"scan": "/s", "items": []}}
 
-    def enqueue(self, paths):
-        self.calls.append(("enqueue", paths))
+    def projects(self):
+        self.calls.append(("projects",))
+        return {"enabled": False, "account": None, "loading": False, "repos": [], "partial": [], "error": None}
+
+    def enqueue(self, paths, github=None):
+        self.calls.append(("enqueue", paths) if github is None else ("enqueue", paths, github))
         if not paths:
             raise ValueError("select at least one repository")
         return {"ok": True, "message": "staged", "staged": len(paths)}

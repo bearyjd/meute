@@ -5,7 +5,7 @@
 // through api() from app.js, which adds the token header.
 const POLL_MS = 2000;
 const PLAN_POLL_MS = 1000;
-const runUi = { groups: [], timer: null, status: null, planned: false, busy: false,
+const runUi = { groups: [], allOn: false, timer: null, status: null, planned: false, busy: false,
   stopBusy: false, pollFailed: false, seq: 0, applied: 0, timerInFlight: false };
 
 // PURE-BEGIN
@@ -24,9 +24,13 @@ function groupByRepo(items) {
 }
 
 function enqueuePayload(entries) {
-  const paths = [];
-  entries.forEach((e) => { if (e.checked && paths.indexOf(e.path) < 0) paths.push(e.path); });
-  return { paths: paths };
+  const paths = [], github = [];  // github: per path, the repo whose origin the server re-checks
+  entries.forEach((e) => {
+    if (!e.checked || paths.indexOf(e.path) >= 0) return;
+    paths.push(e.path);
+    github.push(e.gh || null);
+  });
+  return github.some((g) => g) ? { paths: paths, github: github } : { paths: paths };
 }
 
 function progressValues(st) {
@@ -108,6 +112,17 @@ function copiesByCanonical(dups) {
 function hiddenCopiesText(n) {
   return n + (n === 1 ? " duplicate copy hidden" : " duplicate copies hidden");
 }
+
+// One entry per path; a path in both lists counts as ticked if either is.
+function mergeEntries(...lists) {
+  const byPath = new Map();
+  lists.flat().forEach((e) => {
+    const seen = byPath.get(e.path);
+    if (seen) { seen.checked = seen.checked || e.checked; seen.gh = seen.gh || e.gh; }
+    else byPath.set(e.path, { path: e.path, repo: e.repo, checked: !!e.checked, gh: e.gh });
+  });
+  return Array.from(byPath.values());
+}
 // PURE-END
 
 async function runCall(method, url, body) {
@@ -164,12 +179,16 @@ function buildRunSection() {
   serr.id = "run-status-error";
   const list = el("div", null, "run-plan-list");
   list.id = "run-plan-list";
-  root.replaceChildren(bar, help, msg, serr, list, prog);
+  const gh = el("div", null, "run-gh");
+  gh.id = "run-gh-list";
+  root.replaceChildren(bar, help, msg, serr, list, gh, prog);
 }
 
 function renderPlan(plan) {
   runUi.groups = groupByRepo(plan.items);
   runUi.planned = true;
+  runUi.allOn = false;
+  if (typeof resetProjects === "function") resetProjects();
   const list = $("run-plan-list");
   list.replaceChildren();
   const sum = planDedupSummary(plan);
@@ -214,12 +233,13 @@ function renderPlan(plan) {
 }
 
 function checkedEntries() {
-  return Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => ({
-    path: runUi.groups[Number(b.dataset.idx)].path,
-    repo: runUi.groups[Number(b.dataset.idx)].repo,
-    checked: b.checked,
-  }));
+  const local = Array.from(document.querySelectorAll("#run-plan-list input[type=checkbox]")).map((b) => {
+    const g = runUi.groups[Number(b.dataset.idx)];
+    return { path: g.path, repo: g.repo, checked: b.checked };
+  });  // projects.js adds the ticked GitHub repos' checkouts
+  return mergeEntries(local, typeof githubEntries === "function" ? githubEntries() : []);
 }
+
 
 function syncButtons() {
   const fl = buttonFlags({
@@ -313,6 +333,7 @@ function doPlan() {
     if (!st.plan) throw new Error("the plan scan returned no result");
     renderPlan(st.plan);
     runNotice("plan loaded; nothing is selected", true);
+    if (typeof loadProjects === "function") loadProjects();
   });
 }
 
@@ -357,7 +378,9 @@ async function doStop() {
 }
 
 function setAllChecked(on) {
-  document.querySelectorAll("#run-plan-list input[type=checkbox]").forEach((b) => { b.checked = on; });
+  runUi.allOn = on;
+  document.querySelectorAll("#run-plan-list input[type=checkbox], #run-gh-list input[type=checkbox]")
+    .forEach((b) => { if (!b.disabled) b.checked = on; });
   syncButtons();
 }
 

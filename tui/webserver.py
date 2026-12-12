@@ -61,6 +61,7 @@ WEB_DIR = os.path.join(HERE, "web")
 STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
+    "projects.js": "text/javascript; charset=utf-8",
     "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
@@ -76,6 +77,7 @@ REVISION_RE = re.compile(r"r1:(?:absent|[0-9a-f]{64})")
 # it, never the request body: it scopes the receipt (receipt_keys.scope_hash).
 WEB_OPERATOR = "web"
 MAX_BODY = 64 * 1024
+ENQUEUE_BODY = 512 * 1024  # a selection of hundreds of checkouts with long paths
 # R22: an idle connection frees its thread after Handler.timeout seconds, and
 # connections beyond MAX_THREADS are closed instead of spawning more threads.
 MAX_THREADS = 32
@@ -251,16 +253,28 @@ def get_plan(h: "Handler", query: dict) -> None:
     call_run(h, "plan_state")
 
 
+def get_projects(h: "Handler", query: dict) -> None:
+    call_run(h, "projects")
+
+
 def post_plan_start(h: "Handler", query: dict) -> None:
     call_run(h, "plan_start")
 
 
 def post_enqueue(h: "Handler", query: dict) -> None:
-    payload = h.read_json()
+    payload = h.read_json(ENQUEUE_BODY)
     paths = payload.get("paths") if isinstance(payload, dict) else None
     if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
         raise BadRequest("paths must be a list of strings")
-    call_run(h, "enqueue", paths)
+    github = payload.get("github")
+    if github is not None:
+        # One repo name (or null) per path, in order: a path-keyed map would repeat
+        # every path and a big selection would not fit the request limit.
+        if not (isinstance(github, list) and len(github) == len(paths) and all(
+                g is None or (isinstance(g, str) and runctl.REPO_NAME_RE.fullmatch(g)) for g in github)):
+            raise BadRequest("github must list an owner/repo name or null for each path")
+        github = {p: g for p, g in zip(paths, github) if g}
+    call_run(h, "enqueue", paths, *([github] if github else []))
 
 
 def post_run_start(h: "Handler", query: dict) -> None:
@@ -386,6 +400,7 @@ ROUTES = {
     ("GET", "/api/finding"): get_finding,
     ("POST", "/api/act"): post_act,
     ("GET", "/api/plan"): get_plan,
+    ("GET", "/api/projects"): get_projects,
     ("POST", "/api/plan/start"): post_plan_start,
     ("POST", "/api/enqueue"): post_enqueue,
     ("POST", "/api/run/start"): post_run_start,
@@ -462,12 +477,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(status, {"ok": False, "error": code, "message": message})
         self.send_json(status, {"ok": False, "message": message})
 
-    def read_json(self) -> object:
+    def read_json(self, limit: int = MAX_BODY) -> object:
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             raise BadRequest("Content-Length required") from None
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > limit:
             raise BadRequest("body too large")
         try:
             return json.loads(self.rfile.read(length))
@@ -727,7 +742,7 @@ def validate_fleet_finding(value: str) -> None:
 
 
 def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=None, root=None,
-                managed_credentials=None, managed_controller=None):
+                managed_credentials=None, managed_controller=None, gh_account=None):
     """Build (server, token). port=0 picks a free port: read server.server_port.
 
     run_mod defaults to a RunController for ROOT; constructing one runs nothing.
@@ -752,7 +767,7 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.operator = WEB_OPERATOR
     server.managed_credentials = managed_credentials
     server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
-    server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root)
+    server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root, gh_account=gh_account)
     return server, server.token
 
 
@@ -762,6 +777,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
+    ap.add_argument("--gh-account", metavar="LOGIN",
+                    help="list this GitHub login's repositories in the Run tab's project "
+                         "selector (never the active gh login)")
     ap.add_argument("--managed-credentials", metavar="FILE",
                     help="enable managed-run operator controls on 127.0.0.1")
     ap.add_argument("--paseo-managed-credentials", metavar="FILE",
@@ -773,6 +791,9 @@ def main() -> None:
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
     os.umask(0o077)
+    # No git run from this server (the scans, the staging CLI) may write Trace2
+    # events: with trace2.configParams they carry remote URLs, credentials included.
+    os.environ.update(GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
     if args.paseo_managed_credentials:
         if (args.managed_credentials or args.fleet_finding or args.port is not None
                 or args.host != "127.0.0.1"):
@@ -800,7 +821,7 @@ def main() -> None:
         if credentials and args.distinct_from:
             managed_web.require_distinct(credentials, args.distinct_from)
         server, token = make_server(args.host, port, finding=args.fleet_finding,
-                                    managed_credentials=credentials)
+                                    managed_credentials=credentials, gh_account=args.gh_account)
     except ValueError as e:
         ap.error(str(e))
     except OSError as e:

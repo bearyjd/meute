@@ -94,7 +94,7 @@
 #                                  --json prints the inventory and ranking as one JSON object
 #                                  defaults to this checkout's parent directory
 #   tui                           the triage inbox, in the terminal (PRP-003 screen 1)
-#   web [--host H] [--port P] [--insecure-public] [--managed-credentials FILE [--distinct-from PASEO_FILE]]
+#   web [--host H] [--port P] [--insecure-public] [--gh-account LOGIN] [--managed-credentials FILE [--distinct-from PASEO_FILE]]
 #                                  the inbox in a browser; loopback by default
 #   web --paseo-managed-credentials FILE [--distinct-from BROWSER_FILE]
 #                                  the managed API on an owner-only Unix socket
@@ -833,7 +833,7 @@ cmd_tui() {
 # acknowledgement. The server only accepts requests whose Host header is the
 # bound host:port, so a non-loopback bind must use the address the browser uses.
 cmd_web() {
-  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials="" distinct_from=""
+  local host="127.0.0.1" port="8642" insecure_public=0 fleet_finding="" managed_credentials="" paseo_credentials="" distinct_from="" gh_account=""
   while (( $# )); do
     case "$1" in
       --host) (( $# >= 2 )) || die "web: --host needs a value"; host="$2"; [[ "$host" != --* ]] || die "web: --host needs a value, got '${host}'"; shift ;;
@@ -843,6 +843,7 @@ cmd_web() {
       --paseo-managed-credentials) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --paseo-managed-credentials needs a file"; paseo_credentials="$2"; shift ;;
       --distinct-from) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --distinct-from needs a file"; distinct_from="$2"; shift ;;
       --fleet-finding) (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || die "web: --fleet-finding needs a repo/report#number"; fleet_finding="$2"; shift ;;
+      --gh-account) (( $# >= 2 )) && [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$ ]] || die "web: --gh-account needs a GitHub login"; gh_account="$2"; shift ;;
       *) die "web: unknown argument $1" ;;
     esac
     shift
@@ -880,6 +881,7 @@ cmd_web() {
   local -a managed_args=()
   [[ -z "$managed_credentials" ]] || managed_args+=(--managed-credentials "$managed_credentials")
   [[ -z "$distinct_from" ]] || managed_args+=(--distinct-from "$distinct_from")
+  [[ -z "$gh_account" ]] || managed_args+=(--gh-account "$gh_account")
   exec python3 "${MEUTE_ROOT}/tui/webserver.py" --host "$host" --port "$port" "${managed_args[@]}"
 }
 
