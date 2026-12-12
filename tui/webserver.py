@@ -787,6 +787,9 @@ def main() -> None:
     # Owner-only files on a shared host (P2.4): the run log and every run the
     # server starts inherit this, also when it is launched without bin/meute.
     os.umask(0o077)
+    # No git run from this server (the scans, the staging CLI) may write Trace2
+    # events: with trace2.configParams they carry remote URLs, credentials included.
+    os.environ.update(GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
     if args.paseo_managed_credentials:
         if (args.managed_credentials or args.fleet_finding or args.port is not None
                 or args.host != "127.0.0.1"):

@@ -139,8 +139,8 @@ def stop_scope(unit: str) -> None:
 
 GH_REPOS_TTL = 300  # seconds a GitHub repo list is reused before gh is asked again
 GH_REPOS_TIMEOUT = 150
-MAX_VERIFIED = 50  # GitHub-ticked paths one enqueue may carry
-VERIFY_BUDGET = 20  # seconds for all their origin checks
+MAX_VERIFIED = 200  # GitHub-ticked paths one enqueue may carry
+VERIFY_BUDGET = 30  # seconds for all their origin checks
 GH_RETRY_AFTER = 30  # seconds before a failed lookup is tried again
 GIT_ORIGIN_BUDGET = 30  # seconds for all the origin lookups of one listing
 REPO_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9._-]+")
@@ -172,11 +172,20 @@ def _git_argv(path: str, *args: str) -> list[str]:
     return ["env", "-i", *keep, *off, "sh", "-c", 'exec "$@" 2>/dev/null', "sh", "git", "-C", path, *args]
 
 
+# What the origin probe asks git for: every remote.origin.* setting, and the
+# keys that change how a fetch connects (ssh command, git proxy, http proxies).
+ORIGIN_QUERY = r"^(remote\.origin\.|core\.(sshcommand|gitproxy)$|https?\..*proxy)"
+# Settings of remote.origin that cannot change where or how a fetch goes.
+ORIGIN_KEYS = frozenset({"url", "fetch", "pushurl", "push", "tagopt", "prune", "prunetags"})
+# Scopes whose settings belong to this checkout; global and system ones are the
+# user's own and apply to every repository.
+CHECKOUT_SCOPES = frozenset({"local", "worktree", "command"})
+
+
 def git_origin_argv(path: str) -> list[str]:
-    """Every remote.origin.* setting in the checkout's config (included files
-    too), as `key value` lines: unlike `remote get-url` this does not apply
-    url.<base>.insteadOf."""
-    return _git_argv(path, "config", "--includes", "--local", "--get-regexp", r"^remote\.origin\.")
+    """The settings above, as `scope<TAB>key value` lines (included files too).
+    Unlike `remote get-url` this does not apply url.<base>.insteadOf."""
+    return _git_argv(path, "config", "--includes", "--show-scope", "--get-regexp", ORIGIN_QUERY)
 
 
 def git_fetch_url_argv(path: str) -> list[str]:
@@ -184,23 +193,23 @@ def git_fetch_url_argv(path: str) -> list[str]:
     return _git_argv(path, "remote", "get-url", "--all", "origin")
 
 
-# Settings of remote.origin that cannot change where or how a fetch goes.
-ORIGIN_KEYS = frozenset({"url", "fetch", "pushurl", "push", "tagopt", "prune", "prunetags"})
-
-
 def checkout_repo(stored: str, effective: str) -> str | None:
     """owner/repo only when the checkout has exactly one origin URL, it is on
-    github.com, nothing else configured on the remote (a vcs helper, a proxy, a
-    mirror) could change the transport, and fetching really goes to that same
-    repository."""
+    github.com, this checkout's own config sets nothing else that could change
+    the transport (a vcs helper, a proxy, an ssh command), and fetching really
+    goes to that same repository."""
     urls = []
     for line in stored.splitlines():
-        key, _, value = line.partition(" ")
-        key = key.lower().removeprefix("remote.origin.")
-        if key not in ORIGIN_KEYS:
+        scope, _, rest = line.partition("\t")
+        key, _, value = rest.partition(" ")
+        key = key.lower()
+        if key.startswith("remote.origin."):
+            if key.removeprefix("remote.origin.") not in ORIGIN_KEYS:
+                return None
+            if key == "remote.origin.url":
+                urls.append(value)
+        elif scope in CHECKOUT_SCOPES:
             return None
-        if key == "url":
-            urls.append(value)
     two = effective.splitlines()
     if len(urls) != 1 or len(two) != 1:
         return None

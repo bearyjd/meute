@@ -56,7 +56,7 @@ class Runner:
                 return 1, ""
             if "remote" in argv:  # what a fetch would use: the stored URL unless overridden
                 return 0, self.effective.get(path, self.origins[path])
-            return 0, "".join(f"remote.origin.url {u}\n" for u in self.origins[path].split())
+            return 0, "".join(f"local\tremote.origin.url {u}\n" for u in self.origins[path].split())
         return self.gh_rc, self.gh_out
 
 
@@ -158,6 +158,21 @@ class OriginLookupTests(unittest.TestCase):
                 self.git(d, "config", f"remote.origin.{key}", "somewhere")
                 self.assertIsNone(self.lookup(d), key)
 
+    def test_transport_settings_in_the_checkout_do_not_match_but_the_users_own_do(self):
+        for key, value in (("core.sshCommand", "ssh -J mirror"), ("core.gitProxy", "nc mirror"),
+                           ("http.proxy", "http://mirror:3128"),
+                           ("http.https://github.com/.proxy", "http://mirror:3128")):
+            with tempfile.TemporaryDirectory() as d:
+                self.repo(d, "https://github.com/me/alpha")
+                self.git(d, "config", key, value)
+                self.assertIsNone(self.lookup(d), key)
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, ".gitconfig"), "w") as fh:
+                fh.write("[core]\n\tsshCommand = ssh -i ~/.ssh/mine\n[http]\n\tproxy = http://corp:3128\n")
+            self.repo(d, "https://github.com/me/alpha")
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(self.lookup(d), "me/alpha")  # the user's own settings are fine
+
     def test_global_trace2_config_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as home:
             sink = os.path.join(home, "trace.log")
@@ -211,7 +226,7 @@ class ProjectsTests(unittest.TestCase):
         self.assertEqual(r.gh_calls()[0][-3:], ["list", "--account", "me"])
         git = next(a for a in r.calls if a[0] == "env")
         self.assertEqual(git[1], "-i")
-        self.assertEqual(git[-5:], ["config", "--includes", "--local", "--get-regexp", r"^remote\.origin\."])
+        self.assertEqual(git[-5:], ["config", "--includes", "--show-scope", "--get-regexp", runctl.ORIGIN_QUERY])
         self.assertIn("2>/dev/null", " ".join(git))
 
     def test_concurrent_requests_share_one_lookup(self):
