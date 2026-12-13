@@ -53,6 +53,11 @@
 #                                  uid, capabilities, /work, /out, the network
 #   pause [--for 3d] [-r why]     stand the fleet down; every slot declines until it expires
 #   resume                        lift the pause early
+#   budget show [--json]          the weekly ceiling on meute's own consumption, and this week's spend
+#   budget set {--weekly-cost USD | --weekly-runs N} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
+#                                  change that ceiling in the manifest, for good (a one-line edit,
+#                                  comments kept, old file saved as .bak, change logged in
+#                                  state/budget-changes.log); an expiring override is `policy set`
 #   policy set k=v... --for 8h [-r why]
 #                                 override quota_floor_percent, weekly_runs, weekly_cost_usd,
 #                                 community_share or tier3_max_in_flight until it expires (7d max)
@@ -725,6 +730,57 @@ cmd_resume() {
   fi
 }
 
+# `meute budget`: the permanent weekly ceiling. The work is lib/budget.py; this is
+# the command line and the human wording.
+cmd_budget() {
+  local sub="${1:-show}"; shift || true
+  local json=0 kind="" amount="" reason="" actor="cli" expect="" out
+  case "$sub" in
+    show)
+      while (( $# )); do
+        case "$1" in --json) json=1 ;; *) die "budget show: unknown option $1" ;; esac
+        shift
+      done
+      out="$(python3 "$MANIFEST_PY" show-budget "$MANIFEST")" || die "budget show: could not read ${MANIFEST}"
+      if (( json )); then printf '%s\n' "$out"; return 0; fi
+      jq -r '
+        def ceiling: if .kind == "cost" then "$" + .value + " a week"
+          elif .kind == "runs" then .value + " runs a week" else "none set" end;
+        "weekly ceiling   \(.effective | ceiling)" + (if (.override | length) > 0 then "   (an override is in force; the manifest says \(.manifest | ceiling))" else "" end),
+        "this week        " + .week + "   $" + .spent + " spent"
+          + (if .remaining != null then ", $" + .remaining + " left" else "" end)' <<< "$out"
+      ;;
+    set)
+      while (( $# )); do
+        case "$1" in
+          --weekly-cost) [[ -z "$kind" ]] || die "budget set: give --weekly-cost or --weekly-runs, not both"
+            kind=cost; amount="${2:-}"; [[ -n "$amount" ]] || die "--weekly-cost needs an amount in dollars"; shift 2 ;;
+          --weekly-runs) [[ -z "$kind" ]] || die "budget set: give --weekly-cost or --weekly-runs, not both"
+            kind=runs; amount="${2:-}"; [[ -n "$amount" ]] || die "--weekly-runs needs a number"; shift 2 ;;
+          -r|--reason) reason="${2:-}"; [[ -n "$reason" ]] || die "-r needs a reason"; shift 2 ;;
+          --actor) actor="${2:-}"; [[ -n "$actor" ]] || die "--actor needs a name"; shift 2 ;;
+          --expect) expect="${2:-}"; [[ -n "$expect" ]] || die "--expect needs cost:AMOUNT, runs:N or none"; shift 2 ;;
+          --json) json=1; shift ;;
+          *) die "budget set: unknown option $1 (try: meute budget set --weekly-cost 20 -r why)" ;;
+        esac
+      done
+      [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD or --weekly-runs N"
+      manifest_is_tracked \
+        && die "budget set: refusing to write repos.yaml (tracked schema doc, hand-commented) -- create repos.local.yaml first: cp repos.yaml repos.local.yaml"
+      out="$(python3 "$MANIFEST_PY" set-budget "$MANIFEST" "$kind" "$amount" "$actor" "$reason" "$expect")" \
+        || die "budget set: nothing was changed"
+      if (( json )); then printf '%s\n' "$out"; return 0; fi
+      jq -r '
+        def ceiling: if .kind == "cost" then "$" + .value + " a week"
+          elif .kind == "runs" then .value + " runs a week" else "none" end;
+        if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
+        else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
+      jq -e '.changed' <<< "$out" >/dev/null && note "takes effect at the next run; the old manifest is kept as $(basename "$MANIFEST").bak"
+      ;;
+    *) die "unknown budget command: ${sub} (try: meute budget show | set --weekly-cost USD)" ;;
+  esac
+}
+
 cmd_policy() {
   local sub="${1:-show}"; shift || true
   case "$sub" in
@@ -910,6 +966,7 @@ main() {
     container) cmd_container "$@" ;;
     pause)    cmd_pause "$@" ;;
     resume)   cmd_resume "$@" ;;
+    budget)   cmd_budget "$@" ;;
     policy)   cmd_policy "$@" ;;
     select)   exec python3 -B "${MEUTE_ROOT}/lib/run_selections.py" --state-dir "$STATE_DIR" \
                 --manifest "$MANIFEST" --policy-file "$(policy_override_file)" "$@" ;;

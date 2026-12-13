@@ -1,0 +1,208 @@
+"""`meute budget`: the weekly ceiling on meute's own consumption, shown and set.
+
+policy.weekly_cost_usd (list-price dollars) or policy.weekly_runs (successful
+runs) is the stop point of the self-budget gate (contrib/quota-self-budget.sh).
+Exactly one of them may be set; two ceilings would mean neither is the ceiling.
+
+`set-budget` is the one machine writer of that line. It differs from the other
+writers in lib/manifest_write.py in one way that matters here: it edits the
+single line in the text and does not re-dump the document, because a live
+repos.local.yaml carries long comments (and a private alert command) that
+PyYAML would destroy. Everything else follows the same rule: refuse repos.yaml,
+validate the document as it WILL be, back the old one up, then replace it
+atomically. Every change is appended to state/budget-changes.log.
+
+Imported by manifest.py for its COMMANDS table, after every name imported
+below exists there; import manifest first, never this module on its own.
+"""
+
+from __future__ import annotations
+
+import datetime
+import decimal
+import fcntl
+import json
+import os
+import re
+
+import yaml
+
+from manifest import ManifestError, load, parse_manifest, repo_root
+from manifest_write import refuse_tracked_manifest, replace_atomically, validate_merged
+
+KINDS = {"cost": "weekly_cost_usd", "runs": "weekly_runs"}
+MAX_COST = decimal.Decimal(10000)
+MAX_RUNS = 1000
+LOG_NAME = "budget-changes.log"
+ACTOR = re.compile(r"[A-Za-z0-9_.:@-]{1,64}")
+KEY_LINE = re.compile(r"^(?P<indent>\s+)(?P<key>weekly_cost_usd|weekly_runs)\s*:(?P<tail>.*)$")
+INDENTED_KEY = re.compile(r"^(?P<indent>\s+)[A-Za-z_][\w-]*\s*:")
+TOP_KEY = re.compile(r"^[^\s#\-][^:\n]*:")
+POLICY_LINE = re.compile(r"^policy:(?P<rest>.*)$")
+
+
+def parse_amount(kind: str, text: str) -> str:
+    """The value as it is written into the manifest, or ManifestError."""
+    if kind == "cost":
+        try:
+            value = decimal.Decimal(str(text).strip())
+        except decimal.InvalidOperation:
+            raise ManifestError(f"weekly cost must be a number of dollars, not {text!r}") from None
+        if not value.is_finite() or value <= 0 or value > MAX_COST:
+            raise ManifestError(f"weekly cost must be more than 0 and at most {MAX_COST} dollars")
+        if value != value.quantize(decimal.Decimal("0.01")):
+            raise ManifestError("weekly cost takes at most two decimals (dollars and cents)")
+        return f"{value:.2f}"
+    if kind == "runs":
+        if not re.fullmatch(r"[0-9]{1,6}", str(text).strip()) or not 1 <= int(text) <= MAX_RUNS:
+            raise ManifestError(f"weekly runs must be a whole number from 1 to {MAX_RUNS}")
+        return str(int(text))
+    raise ManifestError(f"unknown budget kind {kind!r} (cost or runs)")
+
+
+def current(data: dict) -> dict:
+    """The manifest's own ceiling: {"kind": "cost"|"runs"|None, "value": str|None}."""
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    cost, runs = policy.get("weekly_cost_usd"), policy.get("weekly_runs")
+    if cost is not None and runs is not None:
+        raise ManifestError("policy: set weekly_runs or weekly_cost_usd, not both")
+    if cost is not None:
+        return {"kind": "cost", "value": f"{float(cost):.2f}"}
+    if runs is not None:
+        return {"kind": "runs", "value": str(int(runs))}
+    return {"kind": None, "value": None}
+
+
+def describe(ceiling: dict) -> str:
+    return f"{ceiling['kind']}:{ceiling['value']}" if ceiling["kind"] else "none"
+
+
+def edit_text(text: str, key: str, value: str) -> str:
+    """`text` with policy.<key> set to value and the other ceiling's line gone.
+
+    Comment lines (including commented-out examples of either key) and every
+    other line stay as they are; a trailing comment on the replaced line stays.
+    """
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if POLICY_LINE.match(line)), None)
+    if start is None:
+        lead = "" if not text else ("" if text.endswith("\n") else "\n") + "\n"
+        return f"{text}{lead}policy:\n  {key}: {value}\n"
+    rest = POLICY_LINE.match(lines[start]).group("rest").split("#", 1)[0].strip()
+    if rest:
+        raise ManifestError(f"policy is written inline in this manifest ({rest}); edit it by hand")
+    end = next((j for j in range(start + 1, len(lines)) if TOP_KEY.match(lines[j])), len(lines))
+    indent = next((m.group("indent") for m in map(INDENTED_KEY.match, lines[start + 1:end]) if m), "  ")
+    block, placed = [], False
+    for line in lines[start + 1:end]:
+        match = KEY_LINE.match(line)
+        if not match:
+            block.append(line)
+        elif match.group("key") == key and not placed:
+            comment = " #" + match.group("tail").split(" #", 1)[1].rstrip("\n") \
+                if " #" in match.group("tail") else ""
+            block.append(f"{match.group('indent')}{key}: {value}{comment}\n")
+            placed = True
+        # the other ceiling, and a duplicate of this one, are dropped
+    if not placed:
+        block.insert(0, f"{indent}{key}: {value}\n")
+    before = lines[:start + 1]
+    if before[-1] and not before[-1].endswith("\n"):
+        before[-1] += "\n"
+    return "".join(before + block + lines[end:])
+
+
+def audit(root: str, actor: str, old: dict, new: dict, reason: str) -> None:
+    reason = " ".join(reason.split())[:200]
+    row = "\t".join((datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                     actor, describe(old), describe(new), reason)) + "\n"
+    fd = os.open(os.path.join(root, "state", LOG_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, row.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def cmd_set_budget(args: list) -> int:
+    """set-budget MANIFEST KIND AMOUNT ACTOR REASON EXPECTED: one JSON line.
+
+    KIND is cost or runs. EXPECTED is "" or what the manifest must hold now
+    (`cost:5.00`, `runs:20`, `none`): a caller that read the ceiling first
+    cannot overwrite a change somebody else made in between.
+    """
+    manifest, kind, amount, actor, reason, expected = args[:6]
+    refuse_tracked_manifest("budget set", manifest)
+    if not ACTOR.fullmatch(actor):
+        raise ManifestError("budget set: the actor name must be 1-64 of letters, digits and _.:@-")
+    value = parse_amount(kind, amount)
+    target = os.path.realpath(manifest)
+    root = repo_root(manifest)
+    os.makedirs(os.path.join(root, "state"), mode=0o700, exist_ok=True)
+    with open(os.path.join(root, "state", ".budget.lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(target, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        old = current(parse_manifest(text, target))
+        if expected and expected != describe(old):
+            raise ManifestError(f"budget set: the ceiling changed meanwhile: expected {expected}, "
+                                f"found {describe(old)}; read it again")
+        new = {"kind": kind, "value": value}
+        if old == new:
+            print(json.dumps({"ok": True, "changed": False, "old": old, "new": new}))
+            return 0
+        new_text = edit_text(text, KINDS[kind], value)
+        new_data = parse_manifest(new_text, target)
+        if current(new_data) != new:
+            raise ManifestError("budget set: this manifest's policy block cannot be edited safely; "
+                                "edit it by hand")
+        validate_merged(new_data, root)
+        replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
+        replace_atomically(target, lambda handle: handle.write(new_text))
+        audit(root, actor, old, new, reason)
+    print(json.dumps({"ok": True, "changed": True, "old": old, "new": new}))
+    return 0
+
+
+def week_spend(log_path: str, week: str) -> float:
+    """Summed cost= of this ISO week's rows in state/log, as `meute status` adds it."""
+    total = 0.0
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if f"week={week}" not in line:
+                    continue
+                for field in line.rstrip("\n").split("\t"):
+                    if field.startswith("cost="):
+                        try:
+                            cost = float(field[5:])
+                        except ValueError:
+                            continue
+                        if cost > 0:
+                            total += cost
+    except FileNotFoundError:
+        pass
+    return total
+
+
+def cmd_show_budget(args: list) -> int:
+    """show-budget MANIFEST: one JSON line with the ceiling, any override, the week's spend."""
+    from policy_override import now_epoch, resolve
+    manifest = args[0]
+    data = load(manifest)
+    root = repo_root(manifest)
+    override_file = os.environ.get("POLICY_OVERRIDE_FILE") or os.path.join(root, "state", "policy-override")
+    policy, applied, _ignored = resolve(data, override_file, now_epoch())
+    effective = ({"kind": "cost", "value": f"{float(policy['weekly_cost_usd']):.2f}"}
+                 if policy.get("weekly_cost_usd") is not None else
+                 {"kind": "runs", "value": str(int(policy["weekly_runs"]))}
+                 if policy.get("weekly_runs") is not None else {"kind": None, "value": None})
+    week = datetime.date.today().strftime("%G-%V")
+    spent = round(week_spend(os.path.join(root, "state", "log"), week), 2)
+    out = {"manifest": current(data), "effective": effective,
+           "override": [key for key in applied if key in KINDS.values()],
+           "week": week, "spent_usd": spent, "spent": f"{spent:.2f}"}
+    if effective["kind"] == "cost":
+        out["remaining_usd"] = round(max(float(effective["value"]) - spent, 0.0), 2)
+        out["remaining"] = f"{out['remaining_usd']:.2f}"
+    print(json.dumps(out))
+    return 0
