@@ -3887,6 +3887,10 @@ PY2
       # Print only the structured assertion, without captured URLs or browser output.
       sed -nE 's/^AssertionError: (browser smoke: browser=(firefox|chromium|chromium-browser|google-chrome), exit=(running|-?[0-9]+), missing_ready=(none|inbox|run|inbox,run), client_errors=[0-9]+)$/        \1/p' <<< "$out"
     fi
+    if [[ "$rc" != 0 && "${f##*/}" != test_browser_smoke.py ]]; then
+      # A failure that only shows up in CI is undiagnosable from "expected [0], got [1]".
+      tail -n 30 <<< "$out" | sed 's/^/        | /'
+    fi
   done
 }
 

@@ -11,6 +11,13 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
+### Added
+- `meute budget show|set`: read and change the permanent weekly ceiling
+  (`--weekly-cost USD` or `--weekly-runs N`) in `repos.local.yaml` with a
+  one-line, comment-preserving edit, a `.bak`, an optional `--expect`
+  compare-and-set, and a row in `state/budget-changes.log`. It refuses the
+  tracked `repos.yaml`. `policy set --for` stays the expiring override.
+
 ### Fixed
 - Staged manual runs dispatch the approved manifest, policy, queue entry and
   prompt from a private snapshot.

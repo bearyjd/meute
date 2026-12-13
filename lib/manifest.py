@@ -24,6 +24,10 @@ Subcommands
     add-repo <manifest> <json>       -- append a repo; refuses to write repos.yaml
     set-image-digest <manifest> <repo> <digest>
                                      -- pin a repo's image.digest; refuses to write repos.yaml
+    set-budget <manifest> <cost|runs> <amount> <actor> <reason> <expected>
+                                     -- set the weekly ceiling (one line edit, comments kept);
+                                        refuses to write repos.yaml; lib/budget.py
+    show-budget <manifest>           -- the ceiling, any override, this week's spend (JSON)
 
 The queue is *candidates only*. Gating that depends on live repo state (weekly
 community share, tier-3 in-flight cap, cursor position) belongs to run.sh.
@@ -1020,6 +1024,7 @@ from manifest_write import (  # noqa: E402
     cmd_set_image_digest,
 )
 from policy_override import cmd_policy_check, cmd_policy_effective  # noqa: E402
+from budget import cmd_set_budget, cmd_show_budget  # noqa: E402
 
 
 COMMANDS = {
@@ -1040,6 +1045,8 @@ COMMANDS = {
     "list-stages": (cmd_list_stages, 1),
     "add-repo": (cmd_add_repo, 2),
     "set-image-digest": (cmd_set_image_digest, 3),
+    "set-budget": (cmd_set_budget, 6),
+    "show-budget": (cmd_show_budget, 1),
 }
 
 
