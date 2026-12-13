@@ -16,7 +16,7 @@ operations and the API reference.
   Anything else that runs as that user can read the credentials file and the
   database and is not defended against.
 - **Token scopes are shared.** Whoever can call the Paseo plugin uses that
-  token's scopes (`read`, `start`, `stop`, `reconcile`). Issue the plugin the
+  token's scopes (`read`, `start`, `stop`, `reconcile`, `budget`). Issue the plugin the
   narrowest scopes it needs; do not hand `reconcile` to a client that should
   only watch.
 - **Separate tokens per listener.** The browser listener
@@ -71,7 +71,9 @@ JSON array:
 ```
 
 `operator` matches `[A-Za-z0-9._@:-]{1,64}` and is recorded on every receipt;
-`scopes` is a non-empty subset of `read`, `start`, `stop`, `reconcile`.
+`scopes` is a non-empty subset of `read`, `start`, `stop`, `reconcile`, `budget`.
+`budget` lets the holder change the permanent weekly ceiling (see below); it is
+never implied by the other scopes and is the only scope that edits the manifest.
 
 The plugin file is `{"token": "..."}`; clients send
 `Authorization: Bearer <token>`, with `Host: localhost` over the socket.
@@ -180,6 +182,8 @@ know: new fields can be added to any object without a version bump (the
 | `POST start` | `start` | `{"selection_id", "request_key"}` | 202 run (`launching`) or 200 run |
 | `POST stop` | `stop` | `{"run_id", "request_key"}` | 202 run (`stopping`) or 200 run |
 | `POST reconcile` | `reconcile` | `{"run_id", "request_key"}` | 200 run |
+| `GET budget` | `read` | none | 200 `{"manifest", "effective", "override", "week", "spent", "remaining"}` |
+| `POST budget` | `budget` | `{"kind": "cost"\|"runs", "amount", "expect"?, "reason"?}` | 200 `{"ok", "changed", "old", "new"}` |
 | `GET inbox`, `GET finding` | `read` | as the browser inbox | 200 |
 
 `runs` always contains every run that is `launching`, `running` or `stopping`,
@@ -200,6 +204,18 @@ A run object has: `id`, `origin`, `slot`, `phase` (`launching`, `running`,
 `scratch_cleanup_pending`, `retire_pending` and `can_stop`. `retire_pending`
 is true while Meute still owes a reset of the run's `failed` systemd unit
 after a stop (see Stopping); a client can show it as an unretired unit.
+
+### Budget
+
+`POST budget` runs `meute budget set` for the authenticated operator (recorded as
+`paseo:<operator>` in `state/budget-changes.log`). `kind` is `cost` (dollars,
+at most two decimals) or `runs`; `expect` (`cost:5.00`, `runs:20`, `none`) makes
+the change a compare-and-set, so a client that read the ceiling first cannot
+overwrite someone else's change (`budget-changed`). The edit is one line of
+`repos.local.yaml`, with a `.bak`; it takes effect at the next run. It is not
+gated by `state/fleet-writes.enabled`: the `budget` scope is the owner's grant.
+A temporary override (`meute policy set --for`) still wins while it lasts and is
+reported in `override`.
 
 ### Errors
 
@@ -222,6 +238,9 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 409 | `selection-changed` | `start`: the manifest or policy changed after staging |
 | 409 | `selection-inactive` | `start`: the selection is cancelled or expired |
 | 409 | `container-run` | `start`: the selection needs a container, not the host |
+| 409 | `budget-changed` | `budget`: `expect` no longer matches the manifest |
+| 409 | `budget-unwritable` | `budget`: only the tracked `repos.yaml` exists |
+| 400 | `budget-refused` | `budget`: the amount or the manifest was refused (message says why) |
 | 409 | `run-not-unconfirmed` | `reconcile`: the run is not `unconfirmed` |
 | 409 | `reconciliation-evidence-unavailable` | `reconcile`: drain could not be verified |
 | 500 | `internal-error` | unexpected server error (all routes) |

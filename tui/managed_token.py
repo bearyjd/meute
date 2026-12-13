@@ -18,7 +18,7 @@ def main(argv=None) -> int:
     actions = cli.add_subparsers(dest="action", required=True)
     create = actions.add_parser("create", help="add an operator and print its token once")
     create.add_argument("--operator", required=True)
-    create.add_argument("--scopes", required=True, help="comma list of read,start,stop,reconcile")
+    create.add_argument("--scopes", required=True, help="comma list of read,start,stop,reconcile,budget")
     create.add_argument("--credentials", required=True, metavar="FILE")
     create.add_argument("--plaintext-file", metavar="FILE",
                         help='write {"token": ...} here (mode 0600) instead of stdout')

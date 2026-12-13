@@ -454,3 +454,84 @@ class PaseoSocketTests(unittest.TestCase):
                 with webserver.make_paseo_server(root, {}):
                     self.fail("regular file was overwritten")
             self.assertEqual(address.read_text(), "keep")
+
+
+class ManagedBudgetTests(ManagedFixture):
+    def setUp(self):
+        super().setUp()
+        self.server.managed_credentials[hashlib.sha256(("b" * 43).encode()).hexdigest()] = (
+            "keeper", frozenset({"read", "budget"}))
+        self.keeper = {"Authorization": "Bearer " + "b" * 43}
+        self.controller.budget.return_value = {"ok": True, "changed": True}
+
+    def post(self, body, who=None):
+        return self.request("POST", PREFIX + "budget", body, who or self.keeper, token=False)
+
+    def test_reading_needs_read_and_setting_needs_the_budget_scope(self):
+        self.assertEqual(self.request("GET", PREFIX + "budget", None, headers("viewer"), token=False)[0].status, 200)
+        self.controller.budget.assert_called_once_with("show-budget")
+        for who in ("viewer", "alice"):
+            self.assertEqual(self.post({"kind": "cost", "amount": "20"}, headers(who))[0].status, 403)
+        self.controller.budget.assert_called_once()
+
+    def test_set_passes_the_authenticated_operator_and_exact_fields(self):
+        response, _ = self.post({"kind": "cost", "amount": "20", "expect": "cost:5.00", "reason": "raise"})
+        self.assertEqual(response.status, 200)
+        self.controller.budget.assert_called_with("set-budget", "cost", "20", "paseo:keeper", "raise", "cost:5.00")
+        self.post({"kind": "runs", "amount": 12})
+        self.controller.budget.assert_called_with("set-budget", "runs", "12", "paseo:keeper", "", "")
+
+    def test_malformed_requests_never_reach_the_manifest(self):
+        before = self.controller.budget.call_count
+        for body in ({"kind": "cost"}, {"kind": "gold", "amount": "1"}, {"kind": "cost", "amount": True},
+                     {"kind": "cost", "amount": "1", "actor": "root"}, {"kind": "cost", "amount": "1", "expect": "x"}, {"kind": "cost", "amount": "1", "expect": ""},
+                     {"kind": "cost", "amount": 1.5}, {"kind": "cost", "amount": "1.234"}, {"kind": "runs", "amount": "0x5"},
+                     {"kind": "cost", "amount": "1", "expect": "cost:5"},
+                     {"kind": "cost", "amount": "1", "reason": "x" * 201}, [], "20"):
+            self.assertEqual(self.post(body)[0].status, 400, body)
+        self.assertEqual(self.controller.budget.call_count, before)
+
+    def test_a_refused_change_is_a_stable_error_code(self):
+        self.controller.budget.side_effect = webserver.managed_web.CommandError(409, "budget-changed", "moved")
+        response, body = self.post({"kind": "cost", "amount": "20", "expect": "none"})
+        self.assertEqual((response.status, json.loads(body)["error"]), (409, "budget-changed"))
+
+
+class ControllerBudgetTests(unittest.TestCase):
+    """The real adapter against a throwaway checkout: lib/ is the repo's own."""
+
+    def setUp(self):
+        import os
+        from test_budget import BASE
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        shutil.copytree(Path(__file__).resolve().parent.parent / "lib", root / "lib")
+        (root / "tasks").mkdir()
+        (root / "tasks" / "audit-security.md").write_text("audit\n")
+        (root / "repos.local.yaml").write_text(BASE)
+        self.root = root
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MEUTE_MANIFEST", None)
+        self.controller = webserver.managed_web.Controller(root)
+
+    @unittest.skipUnless(subprocess.run(["/usr/bin/python3", "-c", "import yaml"],
+                                        capture_output=True).returncode == 0, "no system PyYAML")
+    def test_show_set_and_the_refusals(self):
+        self.assertEqual(self.controller.budget("show-budget")["manifest"], {"kind": "cost", "value": "5.00"})
+        out = self.controller.budget("set-budget", "cost", "20", "paseo:keeper", "why", "cost:5.00")
+        self.assertEqual((out["changed"], out["new"]["value"]), (True, "20.00"))
+        with self.assertRaises(webserver.managed_web.CommandError) as moved:
+            self.controller.budget("set-budget", "cost", "30", "paseo:keeper", "", "cost:5.00")
+        self.assertEqual(moved.exception.code, "budget-changed")
+        with self.assertRaises(webserver.managed_web.CommandError) as bad:
+            self.controller.budget("set-budget", "cost", "0", "paseo:keeper", "", "")
+        self.assertEqual((bad.exception.status, bad.exception.code), (400, "budget-refused"))
+        self.assertNotIn(str(self.root), str(bad.exception))
+        (self.root / "repos.local.yaml").unlink()
+        (self.root / "repos.yaml").write_text("version: 1\n")
+        with self.assertRaises(webserver.managed_web.CommandError) as tracked:
+            self.controller.budget("set-budget", "cost", "9", "paseo:keeper", "", "")
+        self.assertEqual(tracked.exception.code, "budget-unwritable")
