@@ -775,7 +775,9 @@ cmd_budget() {
           elif .kind == "runs" then .value + " runs a week" else "none" end;
         if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
         else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
-      jq -e '.changed' <<< "$out" >/dev/null && note "takes effect at the next run; the old manifest is kept as $(basename "$MANIFEST").bak"
+      if jq -e '.changed' <<< "$out" >/dev/null; then
+        note "takes effect at the next run; the old manifest is kept as $(basename "$MANIFEST").bak"
+      fi
       ;;
     *) die "unknown budget command: ${sub} (try: meute budget show | set --weekly-cost USD)" ;;
   esac

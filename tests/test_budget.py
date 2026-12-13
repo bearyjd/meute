@@ -190,6 +190,42 @@ class SetBudgetTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(self.read(), before)
 
+    def test_policy_forms_the_line_edit_misreads_are_refused_untouched(self):
+        cases = {
+            "quoted policy key": BASE.replace("policy:", '"policy":', 1),
+            "block scalar mentioning the key": BASE.replace(
+                '  alert_cmd: "curl -fsS --data-binary @- https://example.invalid/topic"',
+                "  alert_cmd: >-\n    echo start\n    weekly_cost_usd: 8"),
+            "crlf": BASE.replace("\n", "\r\n"),
+        }
+        for name, text in cases.items():
+            with open(self.path, "w", newline="") as fh:
+                fh.write(text)
+            done = self.set("cost", "20", ok=False)
+            self.assertNotEqual(done.returncode, 0, name)
+            with open(self.path, newline="") as fh:
+                self.assertEqual(fh.read(), text, name)
+
+    def test_a_cost_with_extra_decimals_is_not_rounded_into_a_no_op(self):
+        with open(self.path, "w") as fh:
+            fh.write(BASE.replace("5.00   #", "5.004 #"))
+        done = self.set("cost", "9", expected="cost:5.00", ok=False)
+        self.assertNotEqual(done.returncode, 0)
+        out = json.loads(self.set("cost", "5.00").stdout)
+        self.assertTrue(out["changed"])
+        self.assertEqual(out["old"]["value"], "5.004")
+
+    def test_a_broken_audit_log_stops_the_change(self):
+        os.makedirs(os.path.join(self.root, "state", budget.LOG_NAME))
+        done = self.set("cost", "20", ok=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.read(), BASE)
+
+    def test_control_characters_in_the_reason_do_not_reach_the_log(self):
+        self.set("cost", "20", reason="a\x1b[2Kb")
+        row = self.read(os.path.join(self.root, "state", budget.LOG_NAME))
+        self.assertNotIn("\x1b", row)
+
     def test_simultaneous_sets_never_corrupt_the_file(self):
         results = []
 

@@ -24,6 +24,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 
 import yaml
 
@@ -60,6 +61,12 @@ def parse_amount(kind: str, text: str) -> str:
     raise ManifestError(f"unknown budget kind {kind!r} (cost or runs)")
 
 
+def _dollars(raw) -> str:
+    """Two decimals as written; a value with more (5.004) is shown as it is, never rounded."""
+    exact = decimal.Decimal(str(raw))
+    return f"{exact:.2f}" if exact == exact.quantize(decimal.Decimal("0.01")) else str(exact)
+
+
 def current(data: dict) -> dict:
     """The manifest's own ceiling: {"kind": "cost"|"runs"|None, "value": str|None}."""
     policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
@@ -67,7 +74,7 @@ def current(data: dict) -> dict:
     if cost is not None and runs is not None:
         raise ManifestError("policy: set weekly_runs or weekly_cost_usd, not both")
     if cost is not None:
-        return {"kind": "cost", "value": f"{float(cost):.2f}"}
+        return {"kind": "cost", "value": _dollars(cost)}
     if runs is not None:
         return {"kind": "runs", "value": str(int(runs))}
     return {"kind": None, "value": None}
@@ -75,6 +82,12 @@ def current(data: dict) -> dict:
 
 def describe(ceiling: dict) -> str:
     return f"{ceiling['kind']}:{ceiling['value']}" if ceiling["kind"] else "none"
+
+
+def _without_ceiling(data: dict) -> dict:
+    policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    kept = {k: v for k, v in policy.items() if k not in KINDS.values()}
+    return {**{k: v for k, v in data.items() if k != "policy"}, "policy": kept}
 
 
 def edit_text(text: str, key: str, value: str) -> str:
@@ -112,11 +125,21 @@ def edit_text(text: str, key: str, value: str) -> str:
     return "".join(before + block + lines[end:])
 
 
-def audit(root: str, actor: str, old: dict, new: dict, reason: str) -> None:
+def open_audit(root: str) -> int:
+    """The log, opened before anything is changed so a broken log stops the change."""
+    fd = os.open(os.path.join(root, "state", LOG_NAME),
+                 os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ManifestError(f"budget set: {LOG_NAME} is not a regular file")
+    return fd
+
+
+def audit(fd: int, actor: str, old: dict, new: dict, reason: str) -> None:
+    reason = "".join(ch if ch.isprintable() else " " for ch in reason)
     reason = " ".join(reason.split())[:200]
     row = "\t".join((datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                      actor, describe(old), describe(new), reason)) + "\n"
-    fd = os.open(os.path.join(root, "state", LOG_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, row.encode("utf-8"))
     finally:
@@ -140,25 +163,40 @@ def cmd_set_budget(args: list) -> int:
     os.makedirs(os.path.join(root, "state"), mode=0o700, exist_ok=True)
     with open(os.path.join(root, "state", ".budget.lock"), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with open(target, "r", encoding="utf-8") as handle:
+        with open(target, "r", encoding="utf-8", newline="") as handle:
             text = handle.read()
-        old = current(parse_manifest(text, target))
+        if "\r" in text:
+            raise ManifestError("budget set: this manifest has CRLF line ends; edit it by hand")
+        try:
+            old_data = parse_manifest(text, target)
+        except yaml.YAMLError as err:
+            raise ManifestError(f"budget set: cannot read {target}: {err}") from None
+        old = current(old_data)
         if expected and expected != describe(old):
             raise ManifestError(f"budget set: the ceiling changed meanwhile: expected {expected}, "
                                 f"found {describe(old)}; read it again")
         new = {"kind": kind, "value": value}
+        validate_merged(old_data, root)
         if old == new:
             print(json.dumps({"ok": True, "changed": False, "old": old, "new": new}))
             return 0
         new_text = edit_text(text, KINDS[kind], value)
-        new_data = parse_manifest(new_text, target)
-        if current(new_data) != new:
+        try:
+            new_data = parse_manifest(new_text, target)
+        except yaml.YAMLError:
+            raise ManifestError("budget set: this manifest's policy block cannot be edited safely; "
+                                "edit it by hand") from None
+        # The edit may change the ceiling and nothing else: any other difference in the
+        # parsed document (a doubled policy:, a block scalar line, an anchor) means the
+        # line surgery misread the file, so it is refused rather than written.
+        if current(new_data) != new or _without_ceiling(new_data) != _without_ceiling(old_data):
             raise ManifestError("budget set: this manifest's policy block cannot be edited safely; "
                                 "edit it by hand")
         validate_merged(new_data, root)
+        log_fd = open_audit(root)
         replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
         replace_atomically(target, lambda handle: handle.write(new_text))
-        audit(root, actor, old, new, reason)
+        audit(log_fd, actor, old, new, reason)
     print(json.dumps({"ok": True, "changed": True, "old": old, "new": new}))
     return 0
 
