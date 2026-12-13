@@ -231,7 +231,7 @@ class SetBudgetTests(unittest.TestCase):
 
         def one(amount):
             results.append(self.set("cost", amount, ok=False).returncode)
-        threads = [threading.Thread(target=one, args=(str(n),)) for n in range(2, 10)]
+        threads = [threading.Thread(target=one, args=(str(n),)) for n in range(6, 14)]
         for t in threads:
             t.start()
         for t in threads:
