@@ -1,0 +1,33 @@
+# A systemd user unit that keeps `meute web` running (loopback only).
+#
+# Install (replace the two paths if your checkout is not ~/meute, and the login
+# after --gh-account, or drop that option to disable the project selector):
+#
+#   mkdir -p ~/.config/systemd/user
+#   sed "s#@MEUTE_ROOT@#$HOME/meute#g; s#@GH_LOGIN@#YOUR-LOGIN#g" \
+#       contrib/systemd/meute-web.service > ~/.config/systemd/user/meute-web.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now meute-web.service
+#
+# The page's access token changes on every start. The URL that carries it is in
+# the journal, readable only by this user:
+#
+#   journalctl --user -u meute-web -n 3 -o cat
+#
+# Stop and disable: systemctl --user disable --now meute-web.service
+[Unit]
+Description=Meute web GUI (loopback only; the URL with its access token is in the journal)
+Documentation=https://github.com/bearyjd/meute
+
+[Service]
+WorkingDirectory=@MEUTE_ROOT@
+ExecStart=@MEUTE_ROOT@/bin/meute web --gh-account @GH_LOGIN@
+# claude and gh are usually in the first two; add the directory of any other tool a run needs.
+Environment=PATH=%h/.local/bin:%h/.local/npm/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
