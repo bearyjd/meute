@@ -70,7 +70,7 @@
 #                                 no run, no queue entry, and the scheduler never reads it
 #   managed-run <start|stop|list|status|reconcile|recover>
 #                                 local managed host-run prototype, with JSON results
-#   managed-token create --operator N --scopes read,start,stop,reconcile --credentials FILE [--plaintext-file F]
+#   managed-token create --operator N --scopes read,start,stop,reconcile,budget --credentials FILE [--plaintext-file F]
 #   managed-token check --browser FILE --paseo FILE
 #                                 issue a managed API token (prints it once) / verify the
 #                                 browser and Paseo credential files share none

@@ -12,6 +12,9 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## [Unreleased]
 
 ### Added
+- Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
+  ceiling, any override and the week's spend; `POST` (`budget`) sets it through
+  `meute budget set`, as `paseo:<operator>`, with optional compare-and-set.
 - `meute budget show|set`: read and change the permanent weekly ceiling
   (`--weekly-cost USD` or `--weekly-runs N`) in `repos.local.yaml` with a
   one-line, comment-preserving edit, a `.bak`, an optional `--expect`

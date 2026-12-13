@@ -23,7 +23,7 @@ LIST_MAX = 200
 # Stable error codes for responses that are not produced by a managed command.
 STATUS_CODES = {400: "bad-request", 401: "unauthorized", 403: "forbidden",
                 404: "not-found", 500: "internal-error", 503: "unavailable"}
-SCOPES = frozenset({"read", "start", "stop", "reconcile"})
+SCOPES = frozenset({"read", "start", "stop", "reconcile", "budget"})
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
@@ -135,6 +135,38 @@ class Controller:
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, AttributeError):
             error = ""
         raise CommandError(*MESSAGES.get(error, UNAVAILABLE))
+
+    def manifest(self):
+        """The manifest `meute` itself would use: MEUTE_MANIFEST, repos.local.yaml, repos.yaml."""
+        override = os.environ.get("MEUTE_MANIFEST")
+        if override:
+            return os.path.abspath(override)
+        local = self.root / "repos.local.yaml"
+        return str(local if local.is_file() else self.root / "repos.yaml")
+
+    def budget(self, *args):
+        """Run `manifest.py show-budget|set-budget`; returns its JSON line or raises CommandError."""
+        operation, rest = args[0], args[1:]
+        try:
+            process = subprocess.run(
+                ["/usr/bin/python3", str(self.root / "lib" / "manifest.py"), operation,
+                 self.manifest(), *rest],
+                cwd=self.root, capture_output=True, text=True, timeout=20,
+                env={**os.environ, "MEUTE_ROOT": str(self.root)})
+            if process.returncode == 0:
+                return json.loads(process.stdout)
+            message = (process.stderr.strip().splitlines() or [""])[-1]
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            raise CommandError(*UNAVAILABLE) from None
+        # stderr is never relayed: it can quote paths and manifest text. Match on it, answer fixed.
+        if "changed meanwhile" in message:
+            raise CommandError(409, "budget-changed",
+                               "The ceiling changed since it was read; read it again")
+        if "repos.yaml" in message and "refusing" in message:
+            raise CommandError(409, "budget-unwritable",
+                               "No repos.local.yaml: create it before the budget can be changed")
+        raise CommandError(400, "budget-refused",
+                           "The budget change was refused; check the amount and the manifest on the host")
 
     def recover(self):
         """Run the recovery pass; never raises, returns whether it completed."""

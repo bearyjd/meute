@@ -24,6 +24,7 @@ for use behind an authenticated gateway. It creates no legacy token.
 
 from __future__ import annotations
 
+import hashlib
 import argparse
 import errno
 import fcntl
@@ -321,7 +322,44 @@ MANAGED_ROUTES = {
     ("POST", "start"): "start",
     ("POST", "stop"): "stop",
     ("POST", "reconcile"): "reconcile",
+    ("GET", "budget"): "read",
+    ("POST", "budget"): "budget",
 }
+
+BUDGET_FIELDS = {"kind", "amount", "expect", "reason"}
+BUDGET_EXPECT = re.compile(r"none|cost:[0-9]+\.[0-9]{2}|runs:[0-9]+")
+BUDGET_COST = re.compile(r"[0-9]{1,5}(\.[0-9]{1,2})?")
+BUDGET_RUNS = re.compile(r"[0-9]{1,4}")
+
+
+def budget_actor(operator: str) -> str:
+    actor = f"paseo:{operator}"
+    if len(actor) <= 64:
+        return actor
+    return actor[:55] + "~" + hashlib.sha256(operator.encode()).hexdigest()[:8]
+
+
+def managed_budget(h: "Handler", method: str, operator: str) -> None:
+    controller = h.server.managed_controller
+    if method == "GET":
+        return h.send_json(200, controller.budget("show-budget"))
+    payload = h.read_json()
+    if (not isinstance(payload, dict) or not {"kind", "amount"} <= set(payload)
+            or not set(payload) <= BUDGET_FIELDS):
+        raise BadRequest("expected kind, amount and optionally expect, reason")
+    kind, amount = payload["kind"], payload["amount"]
+    expect, reason = payload.get("expect", ""), payload.get("reason", "")
+    if kind not in ("cost", "runs") or isinstance(amount, bool) or not isinstance(amount, (str, int)):
+        raise BadRequest("kind is cost or runs; amount is a string or whole number")
+    if not (BUDGET_COST if kind == "cost" else BUDGET_RUNS).fullmatch(str(amount)):
+        raise BadRequest("amount is not a valid number for this kind")
+    if "expect" in payload and (not isinstance(expect, str) or not BUDGET_EXPECT.fullmatch(expect)):
+        raise BadRequest("expect is none, cost:N.NN or runs:N")
+    if not isinstance(reason, str) or len(reason) > 200:
+        raise BadRequest("reason is text of at most 200 characters")
+    # Who changed it is the authenticated operator, never a field of the body.
+    h.send_json(200, controller.budget("set-budget", kind, str(amount), budget_actor(operator),
+                                       reason, expect))
 
 
 def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
@@ -340,6 +378,8 @@ def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
         if name == "session":
             return h.send_json(200, {"operator": operator, "scopes": sorted(scopes),
                                      "api_version": managed_web.API_VERSION})
+        if name == "budget":
+            return managed_budget(h, method, operator)
         if name == "inbox":
             return get_inbox(h, query)
         if name == "finding":
