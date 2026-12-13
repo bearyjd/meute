@@ -117,7 +117,12 @@ class WebTestCase(unittest.TestCase):
             hdrs["Content-Length"] = str(len(data))
         for k, v in hdrs.items():
             conn.putheader(k, v)
-        conn.endheaders(data)
+        try:
+            conn.endheaders(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # A server that refuses an over-limit body answers from the headers and closes without
+            # reading it; a large send then races that close. The refusal is still waiting to be read.
+            pass
         resp = conn.getresponse()
         raw = resp.read()
         conn.close()
