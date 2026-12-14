@@ -245,6 +245,7 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 409 | `run-not-unconfirmed` | `reconcile`: the run is not `unconfirmed` |
 | 409 | `reconciliation-evidence-unavailable` | `reconcile`: drain could not be verified |
 | 500 | `internal-error` | unexpected server error (all routes) |
+| 503 | `systemd-too-old` | `start`: the host's systemd is older than 254 (see the operations runbook) |
 | 503 | `unavailable` | the managed run service failed or refused for another reason |
 
 `admission-closed` is a reconciliation evidence value in a run's

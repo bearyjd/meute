@@ -1,6 +1,7 @@
 """Regression checks for the host-run state machine without a user manager."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -577,6 +578,54 @@ class QuickStopTests(unittest.TestCase):
                 db.execute("UPDATE runs SET phase='running', invocation='i', cgroup='/c'")
             self.assertEqual(managed.request_stop(db, run_id, "local", "stop-run")["phase"],
                              "stopping")
+
+
+class SystemdFloorTests(unittest.TestCase):
+    def test_version_parsing(self):
+        for text, version in (("systemd 252 (252.31-1~deb12u1)\n+PAM", 252),
+                              ("systemd 254\n", 254), ("systemd 259 (259.9-0ubuntu0.1)", 259),
+                              ("", None), ("not systemd 255", None), ("systemd x", None)):
+            self.assertEqual(managed.parse_systemd_version(text), version, text)
+
+    def run_cli(self, version, *argv):
+        with (patch.object(managed, "systemd_version", return_value=version),
+              patch.object(sys, "argv", ["managed_runs.py", *argv]),
+              patch.object(sys, "stderr", new=io.StringIO()) as err,
+              patch.object(sys, "stdout", new=io.StringIO()) as out):
+            code = managed.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_old_systemd_is_refused_before_any_launch(self):
+        with patch.object(managed, "launch") as launch, patch.object(managed, "database") as database:
+            for argv in (("start", "a" * 32, "--key", "start-example"), ("scheduled", "daily")):
+                code, _, err = self.run_cli(252, *argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(err), {"error": "systemd too old for managed runs",
+                                                   "found": 252, "minimum": 254})
+            launch.assert_not_called()
+            database.assert_not_called()
+
+    def test_floor_is_inclusive_and_unknown_version_does_not_refuse(self):
+        for version in (254, 255, None):
+            with patch.object(managed, "systemd_version", return_value=version):
+                managed.require_systemd()
+        with patch.object(managed, "systemd_version", return_value=253):
+            with self.assertRaises(managed.SystemdTooOld) as caught:
+                managed.require_systemd()
+        self.assertEqual(caught.exception.version, 253)
+
+    def test_check_action_reports_version_and_exit_status(self):
+        self.assertEqual(self.run_cli(252, "systemd-check")[0], 1)
+        code, out, _ = self.run_cli(255, "systemd-check")
+        self.assertEqual((code, json.loads(out)), (0, {"ok": True, "version": 255, "minimum": 254}))
+        self.assertEqual(self.run_cli(None, "systemd-check")[0], 0)
+
+    def test_systemd_version_reads_systemctl_and_survives_failure(self):
+        done = subprocess.CompletedProcess([], 0, stdout="systemd 252 (252.1)\n")
+        with patch.object(managed.subprocess, "run", return_value=done):
+            self.assertEqual(managed.systemd_version(), 252)
+        with patch.object(managed.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(managed.systemd_version())
 
 
 class RetireFailedUnitTests(unittest.TestCase):

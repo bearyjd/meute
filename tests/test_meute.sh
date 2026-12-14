@@ -2248,6 +2248,15 @@ test_doctor() {
   has "doctor: warns an unwired quota gate"   "$out" "measures NOTHING yet"
   has "doctor: says how to wire it"           "$out" "meute install-statusline"
   has "doctor: says unwired Codex is unavailable" "$out" "subscription (Codex): unavailable"
+
+  # An old systemd cannot launch managed runs (--expand-environment needs 254).
+  local oldsd="$FIXTURE/old-systemd"; mkdir -p "$oldsd"
+  printf '#!/bin/sh\necho "systemd 252 (252.31-1~deb12u1)"\n' > "$oldsd/systemctl"; chmod +x "$oldsd/systemctl"
+  out="$(PATH="$oldsd:$PATH" meute doctor 2>&1)"
+  has "doctor: names the old systemd and its version" "$out" "systemd too old for managed runs: found 252, need 254"
+  printf '#!/bin/sh\necho "systemd 255 (255.4-1ubuntu8)"\n' > "$oldsd/systemctl"
+  out="$(PATH="$oldsd:$PATH" meute doctor 2>&1)"
+  has "doctor: accepts a new enough systemd" "$out" "systemd 255 (managed runs need 254 or newer)"
 }
 
 # install-timers used to hardcode ~/.local/bin:~/.npm-global/bin into the unit's

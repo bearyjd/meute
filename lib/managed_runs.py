@@ -47,6 +47,42 @@ class FleetHeld(Refused):
         self.run_id = run_id
 
 
+# systemd-run --expand-environment= is "Added in version 254" (systemd-run(1)).
+SYSTEMD_MINIMUM = 254
+
+
+class SystemdTooOld(Refused):
+    def __init__(self, version):
+        super().__init__("systemd too old for managed runs")
+        self.version = version
+
+
+def parse_systemd_version(text):
+    """The major version from `systemctl --version` output, or None."""
+    match = re.match(r"systemd (\d+)", text.lstrip())
+    return int(match.group(1)) if match else None
+
+
+def systemd_version():
+    try:
+        result = subprocess.run(["systemctl", "--version"], capture_output=True, text=True,
+                                timeout=4)
+        return parse_systemd_version(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, TypeError, AttributeError):
+        return None
+
+
+def require_systemd():
+    """Refuse up front on a systemd that lacks what managed launches pass.
+
+    An unreadable version is not a refusal: the launch itself still reports a
+    systemd-run that rejects an option.
+    """
+    version = systemd_version()
+    if version is not None and version < SYSTEMD_MINIMUM:
+        raise SystemdTooOld(version)
+
+
 class RunActive(Refused):
     """A manual start while a managed run is launching or running."""
 
@@ -889,6 +925,7 @@ def main():
     status = actions.add_parser("status")
     status.add_argument("run_id")
     actions.add_parser("recover")
+    actions.add_parser("systemd-check")
     gate = actions.add_parser("_gate")
     gate.add_argument("--current", default="")
     gate.add_argument("--required", action="store_true")
@@ -902,7 +939,13 @@ def main():
     watch.add_argument("recovery_id")
     args = cli.parse_args()
     try:
+        if args.action == "systemd-check":
+            version = systemd_version()
+            ok = version is None or version >= SYSTEMD_MINIMUM
+            print(json.dumps({"ok": ok, "version": version, "minimum": SYSTEMD_MINIMUM}))
+            return 0 if ok else 1
         if args.action in {"start", "scheduled"}:
+            require_systemd()
             try:
                 import dbus  # noqa: F401
                 from gi.repository import GLib  # noqa: F401
@@ -952,6 +995,10 @@ def main():
                 return 1
         print(json.dumps(result))
         return 0
+    except SystemdTooOld as exc:
+        print(json.dumps({"error": str(exc), "found": exc.version,
+                          "minimum": SYSTEMD_MINIMUM}), file=sys.stderr)
+        return 1
     except (FleetHeld, RunActive) as exc:
         print(json.dumps({"error": str(exc), "run_id": exc.run_id}), file=sys.stderr)
         return FLEET_HELD_EXIT if args.action == "_gate" else 1

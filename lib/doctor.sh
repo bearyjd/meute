@@ -127,6 +127,7 @@ cmd_doctor() {
 
   doctor_stale
   doctor_containers
+  doctor_managed_systemd
 
   printf '\n  quota gates\n'
   # doctor must not die on a broken manifest — it exists to report one.
@@ -277,6 +278,26 @@ cmd_doctor() {
 
   printf '\n  %s error(s), %s warning(s)\n\n' "$DOCTOR_ERRORS" "$DOCTOR_WARNINGS"
   (( DOCTOR_ERRORS == 0 ))
+}
+
+# Managed runs call `systemd-run --expand-environment=no` (systemd 254+).
+# Silent when systemd cannot be queried: a host without systemd has no managed runs.
+doctor_managed_systemd() {
+  local out version minimum ok
+  out="$(python3 "$MEUTE_ROOT/lib/managed_runs.py" systemd-check 2>/dev/null)" || true
+  [[ -n "$out" ]] || return 0
+  version="$(jq -r '.version // empty' <<<"$out" 2>/dev/null)"
+  minimum="$(jq -r '.minimum // empty' <<<"$out" 2>/dev/null)"
+  ok="$(jq -r '.ok' <<<"$out" 2>/dev/null)"
+  [[ -n "$version" ]] || return 0
+  printf '\n  managed runs\n'
+  if [[ "$ok" == "true" ]]; then
+    d_ok "systemd ${version} (managed runs need ${minimum} or newer)"
+  elif [[ -e "$MEUTE_ROOT/state/.managed-runs-initialized" ]]; then
+    d_err "systemd too old for managed runs: found ${version}, need ${minimum} or newer"
+  else
+    d_warn "systemd too old for managed runs: found ${version}, need ${minimum} or newer"
+  fi
 }
 
 # PRP-004: a container repo runs in the image it pins, and every proxied run

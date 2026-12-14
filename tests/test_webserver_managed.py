@@ -207,7 +207,7 @@ class ManagedContractTests(ManagedFixture):
                   "reconciliation-evidence-unavailable", "selection-consumed",
                   "selection-changed", "selection-inactive", "container-run"},
             500: {"internal-error"},
-            503: {"unavailable"},
+            503: {"unavailable", "systemd-too-old"},
         })
         docs = (Path(__file__).resolve().parents[1] / "docs" / "managed-api.md").read_text()
         for codes in by_status.values():
