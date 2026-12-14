@@ -45,11 +45,31 @@ test_engines_codex() {
 
   codex_case limit-429 '{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}
 ' '' ''
-  is "codex: a bare error event with the 429 retry wording flags the hold" "$RATE_LIMITED" "1"
+  is "codex: the retry-loop 429 wording is not proof of a spent pool: no hold" "$RATE_LIMITED" "0"
+  has "codex: ...but it is logged as an error with its detail" "$ENGINE_DETAIL" "exceeded retry limit"
 
   codex_case limit-http '{"type":"error","message":"HTTP 429: quota exceeded"}
 ' '' ''
-  is "codex: an explicit HTTP 429 error event flags the hold" "$RATE_LIMITED" "1"
+  is "codex: an HTTP 429 error event is no hold" "$RATE_LIMITED" "0"
+  codex_case limit-code '{"type":"error","message":"usage_limit_reached"}
+' '' ''
+  is "codex: the usage_limit_reached code alone holds" "$RATE_LIMITED" "1"
+  codex_case limit-have '{"type":"turn.failed","error":{"message":"You have hit your usage limit"}}
+' '' ''
+  is "codex: wording not in the binary does not hold" "$RATE_LIMITED" "0"
+  local pre
+  for pre in "exceeded retry limit, last status: 4290" "usage_limit_reachedness" "HTTP429 endpoint 401" "You've hit your usage limits"; do
+    codex_case "boundary" "{\"type\":\"turn.failed\",\"error\":{\"message\":\"$pre\"}}
+" '' ''
+    is "codex: prefix lookalike '$pre' is no hold" "$RATE_LIMITED" "0"
+  done
+  codex_case timeout-limit '{"type":"error","message":"You'\''ve hit your usage limit."}
+' '' '' 124
+  is "codex: a killed run's last event (rc 124) is no hold source" "$RATE_LIMITED" "0"
+  has "codex: ...but stays the detail" "$ENGINE_DETAIL" "usage limit"
+  codex_case timeout-429 '{"type":"error","message":"HTTP 429: quota exceeded"}
+' '' '' 124
+  is "codex: a 429 cut off by the timeout is no hold" "$RATE_LIMITED" "0"
   codex_case limit-nested '{"type":"error","error":{"message":"You'\''ve hit your usage limit."}}
 ' '' ''
   is  "codex: a nested error.message is read" "$RATE_LIMITED" "1"
@@ -91,7 +111,7 @@ test_engines_codex() {
 {"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}
 ' 'partial' '' 1
   is  "codex: rc!=0 with a terminal 429 error is an error" "$ENGINE_STATUS" "error"
-  is  "codex: ...and holds" "$RATE_LIMITED" "1"
+  is  "codex: ...but a retry-loop 429 is no hold" "$RATE_LIMITED" "0"
   has "codex: ...with the CLI detail" "$ENGINE_DETAIL" "exceeded retry limit"
   codex_case rc-terminal-0 '{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}
 ' 'fine' '' 0
@@ -116,9 +136,17 @@ test_engines_codex() {
 ' '' ''
   is "codex: a bare 429 or a tool's own rate limit does not set the hold" "$RATE_LIMITED" "0"
   codex_case stderr-only '' '' 'warning: rate limit
-hit your usage limit (stderr is never trusted)'
+HTTP 429: quota exceeded
+You'\''ve hit your usage limit. (stderr is never trusted)'
   is  "codex: stderr text never sets the hold" "$RATE_LIMITED" "0"
   has "codex: ...but the last stderr line is the detail" "$ENGINE_DETAIL" "stderr is never trusted"
+  codex_case stderr-429 '' '' 'HTTP 429: quota exceeded'
+  is "codex: a matching-shape stderr line sets no hold" "$RATE_LIMITED" "0"
+  codex_case stderr-limit '' '' 'You'\''ve hit your usage limit.'
+  is "codex: even the exact usage-limit wording on stderr sets no hold" "$RATE_LIMITED" "0"
+  codex_case ok-rc1 '{"type":"turn.completed","usage":{}}
+' 'half' '401 Unauthorized' 1
+  has "codex: a final message with rc!=0 keeps the stderr detail" "$ENGINE_DETAIL" "401 Unauthorized"
 
   codex_case nothing '' '' ''
   is "codex: nothing at all keeps the old detail" "$ENGINE_STATUS:$ENGINE_DETAIL" "error:codex produced no final message"
@@ -139,6 +167,10 @@ hit your usage limit (stderr is never trusted)'
   hasnt "codex: detail has no tab" "$ENGINE_DETAIL" "$(printf '\t')"
   is    "codex: detail has no newline" "$(printf '%s' "$ENGINE_DETAIL" | wc -l)" "0"
   hasnt "codex: a token-shaped string is redacted" "$ENGINE_DETAIL" "abcdefghijklmnopqrstuvwxyz0123456789"
+  codex_case jwt '{"type":"turn.failed","error":{"message":"401 Unauthorized: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHh4eHgifQ.c2lnbmF0dXJl rejected"}}
+' '' ''
+  hasnt "codex: a bearer JWT in a 401 is redacted" "$ENGINE_DETAIL" "eyJhbGci"
+  has   "codex: ...and the diagnostic survives" "$ENGINE_DETAIL" "401 Unauthorized"
   codex_case unreadable-out '' '' ''
   CODEX_LAST="$root/none"; extract_codex "$root/missing" "$root/missing2" || true
   is "codex: missing capture files are tolerated" "$ENGINE_STATUS" "error"
@@ -183,6 +215,7 @@ PY
   printf '%s\n' '{"type":"turn.failed","error":{"message":"401 Unauthorized: token expired"}}' > "$root/stub/event"
   out="$(run)"
   has "codex hold e2e: a 401 run logs an error from the stub" "$(tail -n 1 "$root/state/log")" "token expired"
+  has "codex hold e2e: ...with status=error" "$(tail -n 1 "$root/state/log")" "status=error"
   [[ ! -e "$root/state/hold" ]] && ok "codex hold e2e: a 401 leaves no hold" || bad "codex hold e2e: a 401 leaves no hold" "state/hold exists"
 
   : > "$root/state/cursor"
@@ -199,5 +232,5 @@ PY
   before="$(grep -c 'engine=codex' "$root/state/log")"
   out="$(run)"
   is  "codex hold e2e: HTTP 429 run wrote exactly one log line" "$(( $(grep -c 'engine=codex' "$root/state/log") - before ))" "1"
-  [[ -e "$root/state/hold" ]] && ok "codex hold e2e: an explicit HTTP 429 creates state/hold" || bad "codex hold e2e: an explicit HTTP 429 creates state/hold" "no hold file"
+  [[ ! -e "$root/state/hold" ]] && ok "codex hold e2e: an HTTP 429 error creates no hold" || bad "codex hold e2e: an HTTP 429 error creates no hold" "state/hold exists"
 }

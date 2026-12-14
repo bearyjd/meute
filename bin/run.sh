@@ -715,7 +715,7 @@ run_entry() {
     codex)  extract_codex "$out" "$err" "$rc" || true ;;
   esac
   if (( rc != 0 )) && [[ "$ENGINE_STATUS" == "ok" ]]; then
-    ENGINE_STATUS="error"; ENGINE_DETAIL="engine exited ${rc}"
+    ENGINE_STATUS="error"; ENGINE_DETAIL="engine exited ${rc}${ENGINE_DETAIL:+: $ENGINE_DETAIL}"
   fi
   [[ -n "$REPORT" ]] || { ENGINE_STATUS="error"; ENGINE_DETAIL="${ENGINE_DETAIL:-empty report}"; }
   # The token secret was present at the preflight, but it can vanish before

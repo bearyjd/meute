@@ -211,24 +211,21 @@ engine_argv_codex() {
 # The message of a codex failure that is the provider declining for a spent
 # pool. A false positive stands the WHOLE fleet down for RATE_LIMIT_HOLD, a
 # false negative only wastes slots, so this is deliberately narrow: the
-# message must BEGIN with wording read out of codex-cli 0.177.0's own binary
-# (not observed on a live failure). Anchored at the start so a 401 or 5xx
-# whose body merely quotes a quota phrase never matches:
-#   "You've hit your usage limit."             the usage-limit error
-#   usage_limit_reached                        the same error's code
-#   "exceeded retry limit, last status: 429"   the retry loop giving up on 429
-#   "429 Too Many Requests" / "HTTP 429"       the status as a client prints it
-# Not matched on purpose: a bare "429" (a port, an id, a line number), "rate
-# limit" alone (an MCP server or a tool's own limit), 401 and 5xx -- the same
-# decision as extract_claude: only a spent pool stays spent for hours.
+# message must BEGIN with one of two signatures of codex-cli 0.177.0's usage-
+# limit error (wording read out of its binary, not seen on a live failure),
+# followed by a non-word character or the end of the message:
+#   "You've hit your usage limit."   the usage-limit error
+#   usage_limit_reached              the same error's code
+# Not matched on purpose: "exceeded retry limit, last status: 429" and any
+# other 429 wording (codex retries short-lived per-minute limits and overload
+# before giving up with that text, so it is not proof of a spent pool; it is
+# logged as a plain error with its detail), a bare "429", "rate limit" alone,
+# 401 and 5xx -- the same decision as extract_claude: only a spent pool stays
+# spent for hours.
 codex_is_rate_limit() {
   local m="${1,,}"
   m="${m#"${m%%[![:space:]]*}"}"
-  [[ "$m" == "you've hit your usage limit"* || "$m" == "you’ve hit your usage limit"* \
-     || "$m" == "you have hit your usage limit"* || "$m" == "usage_limit_reached"* \
-     || "$m" == "exceeded retry limit, last status: 429"* \
-     || "$m" == "429 too many requests"* ]] && return 0
-  [[ "$m" =~ ^http[[:space:]/]*429([^0-9]|$) ]]
+  [[ "$m" =~ ^(you[\'\’]ve\ hit\ your\ usage\ limit|usage_limit_reached)([^a-z0-9_]|$) ]]
 }
 
 # codex exec --json writes one JSONL event per line to stdout. Used here:
@@ -272,10 +269,19 @@ extract_codex() {
   [[ "$rc" =~ ^[0-9]+$ ]] || rc=0
   (( rc != 0 )) && [[ -n "$term_error" ]] && terminal=1
   if [[ -s "$CODEX_LAST" ]] && (( failed_n == 0 && terminal == 0 )); then
-    REPORT="$(cat "$CODEX_LAST")"; ENGINE_STATUS="ok"; ENGINE_DETAIL=""; return 0
+    REPORT="$(cat "$CODEX_LAST")"; ENGINE_STATUS="ok"; ENGINE_DETAIL=""
+    if (( rc != 0 )) && [[ -n "$err" && -r "$err" ]]; then
+      # The runner turns this into an error; keep the CLI's stderr for it.
+      tail_err="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1)" || tail_err=""
+      [[ -z "$tail_err" ]] || ENGINE_DETAIL="$(engine_detail_clean "$tail_err")"
+    fi
+    return 0
   fi
   REPORT=""; ENGINE_STATUS="error"
-  local hold_msg="${failed:-$term_error}"
+  # A run the runner killed (timeout 124, kill 137, TERM 143) may have been
+  # cut off mid-backoff: its last event proves nothing about the pool.
+  local hold_msg="$failed"
+  case "$rc" in 124|137|143) ;; *) hold_msg="${failed:-$term_error}" ;; esac
   msg="${hold_msg:-$last_error}"
   local from_events=1
   if [[ -z "$msg" && -n "$err" && -r "$err" ]]; then
