@@ -48,6 +48,19 @@ health_cadence_seconds() {
   printf '%s\n' "$max"
 }
 
+# When install-timers last armed the timers, as an epoch; empty when unknown.
+# The unit file says so where HOME is the Meute user's own. Under a private or
+# replaced HOME (a monitoring plugin, a container) it is not there, so
+# install-timers also records the time in state/timers-armed. state/'s own
+# mtime is no fallback: every saved scan renews it, which hid a timer that
+# never fired (#92).
+_health_armed() {
+  local at
+  at="$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/meute-$1.timer" 2>/dev/null)" || at=""
+  [[ -n "$at" ]] || at="$(head -n 1 "${STATE_DIR}/timers-armed" 2>/dev/null)" || at=""
+  [[ "$at" =~ ^[0-9]+$ ]] && printf '%s\n' "$at" || true
+}
+
 # ISO time of the first field of a state/log line, as an epoch; empty if not one.
 _health_epoch() { [[ -n "$1" ]] && date -d "$1" +%s 2>/dev/null || true; }
 
@@ -58,8 +71,7 @@ health_check_log() {
   if [[ ! -s "$LOG_FILE" ]]; then
     # Measured from when install-timers wrote the daily timer (state/ if it
     # did not), so a fresh install is not reported before its first fire.
-    armed="$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/meute-daily.timer" 2>/dev/null \
-               || stat -c %Y "$STATE_DIR" 2>/dev/null)" || armed=0
+    armed="$(_health_armed daily)"; armed="${armed:-0}"
     (( now - armed > 2 * cadence )) \
       && printf 'no run has been logged yet (state/log is empty): the timer may never have fired\n'
     return 0
@@ -185,11 +197,14 @@ health_check_scan() {
     return 0
   fi
   IFS=$'\t' read -r last stale short <<< "$summary"
-  # Never succeeded: counted from when install-timers wrote the timer.
+  # state/scan.json records the last success, wherever the timer unit lives.
+  # Never succeeded: counted from when install-timers armed the timer, and
+  # reported at once when nothing says when that was.
   since="$last"
-  [[ "$since" != - ]] \
-    || since="$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/meute-scan.timer" 2>/dev/null)" || since=""
-  if [[ -n "$since" ]] && (( now - since > limit )); then
+  [[ "$since" != - ]] || since="$(_health_armed scan)"
+  if [[ -z "$since" ]]; then
+    printf 'the repository scan has never succeeded (see: meute scan)\n'
+  elif (( now - since > limit )); then
     printf 'the repository scan has not succeeded for %sh (see: meute scan)\n' $(( (now - since) / 3600 ))
   fi
   (( stale != 1 )) || subject="repository has"

@@ -2932,6 +2932,202 @@ class NotifyTest(Case):
         self.assertEqual(sorted(self.fx.queued()), ["me/lib#7", "me/lib#8"])
 
 
+class LimitedTokenTest(Case):
+    """#90 B: a token that lists only what it was granted hides repositories,
+    and what was filed in them meanwhile is not backlog when they appear."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.repo("me/app")
+        self.world.issue("me/app", 1)
+        self.world.repo("me/hidden", user=False)
+        self.fx.scan()
+        self.fx.later()
+
+    def limited(self):
+        self.world.data["scopes"] = None
+
+    def reveal(self, name="me/hidden"):
+        self.world.data["user"].append(self.world.key(name))
+
+    def test_what_a_hidden_repository_gained_meanwhile_is_new_when_it_appears(self):
+        self.limited()
+        self.world.issue("me/hidden", 1, created=self.fx.now - 600)
+        self.assertEqual(self.fx.scan().code, 0)
+        self.fx.later()
+        self.reveal()
+        result = self.fx.scan()
+        self.assertEqual(result.new, ["me/hidden#1"])
+
+    def test_still_so_after_the_listing_that_missed_it_has_moved_the_sources_on(self):
+        self.limited()
+        for _ in range(3):
+            self.fx.later()
+            self.fx.scan()
+        self.world.issue("me/hidden", 1, created=self.fx.now - 3 * HOUR)
+        self.fx.later()
+        self.reveal()
+        self.assertEqual(self.fx.scan().new, ["me/hidden#1"])
+
+    def test_the_same_with_a_token_that_has_scopes_is_backlog_as_before(self):
+        self.world.issue("me/hidden", 1, created=self.fx.now - 600)
+        self.fx.scan()
+        self.fx.later()
+        self.reveal()
+        self.assertEqual(self.fx.scan().new, [])
+
+    def test_a_repository_excluded_in_plain_view_is_not_backlog_when_included(self):
+        self.reveal("me/hidden")
+        self.limited()
+        self.world.issue("me/hidden", 1, created=self.fx.now - 600)
+        self.fx.scan(exclude=["me/hidden"])
+        self.fx.later()
+        self.assertEqual(self.fx.scan().new, [])
+
+    def test_a_scan_with_scopes_that_is_whole_ends_the_record(self):
+        self.limited()
+        self.fx.scan()
+        self.assertIn("limited", self.fx.state())
+        self.world.data["scopes"] = "repo, read:org"
+        self.fx.later()
+        self.fx.scan()
+        self.assertNotIn("limited", self.fx.state())
+
+    def test_a_row_it_cannot_use_keeps_the_record(self):
+        self.limited()
+        self.fx.scan()
+        self.world.data["scopes"] = "repo, read:org"
+        self.world.repo("-evil/x")
+        self.fx.later()
+        self.fx.scan()
+        self.assertIn("limited", self.fx.state())
+        self.world.issue("me/hidden", 1, created=self.fx.now - 600)
+        self.fx.later()
+        self.reveal()
+        self.assertEqual(self.fx.scan().new, ["me/hidden#1"])
+
+    def test_a_ledger_from_before_the_record_starts_it_at_the_first_limited_scan(self):
+        self.assertNotIn("limited", self.fx.state())
+        self.limited()
+        self.fx.scan()
+        record = self.fx.state()["limited"]
+        self.assertEqual(record["since"], self.fx.state()["baseline_at"])
+        self.assertEqual(record["listed"], [self.world.key("me/app")])
+
+    def test_a_malformed_record_is_refused_before_anything_is_saved(self):
+        self.limited()
+        self.fx.scan()
+        path = self.fx.state_dir / "scan.json"
+        good = json.loads(path.read_text())
+        listed = [self.world.key("me/app")]
+        for record in ({"since": "2000-01-01T00:00:00Z", "listed": listed},
+                       {"since": good["limited"]["since"], "listed": ["0101"]},
+                       {"since": good["limited"]["since"], "listed": ["+101"]},
+                       {"since": good["limited"]["since"], "listed": ["9" * 30]},
+                       {"since": good["limited"]["since"], "listed": [101, 102]},
+                       {"since": good["limited"]["since"], "listed": ["102", "101"]},
+                       {"since": "soon", "listed": listed}, {"listed": listed}, []):
+            path.write_text(json.dumps({**good, "limited": record}))
+            before = path.read_bytes()
+            self.fx.forget_calls()
+            result = self.fx.scan()
+            self.assertEqual(result.code, 3, record)
+            self.assertEqual((path.read_bytes(), self.fx.calls()), (before, []), record)
+
+
+class DeadlineTest(Case):
+    """#90 E: a repository has had its turn only if a call naming it went out."""
+
+    def fill(self, name, issues=1):
+        self.world.repo(name)
+        for number in range(1, issues + 1):
+            self.world.issue(name, number, created=NOW - 20 * DAY + number)
+
+    def tried(self):
+        return {r["name"]: r["tried_at"] for r in self.fx.state()["repos"].values()}
+
+    def expiring(self, when):
+        """Graphql, with the deadline gone just after the call `when` says."""
+        original = scan.Api.graphql
+        calls = []
+
+        def graphql(api, query, variables):
+            reply = original(api, query, variables)
+            calls.append(query)
+            if when(query, calls):
+                api.gh.deadline = time.monotonic() - 1
+            return reply
+        return mock.patch.object(scan.Api, "graphql", graphql)
+
+    def test_a_deadline_before_dispatch_marks_nothing_tried(self):
+        for name in ("me/a", "me/b"):
+            self.fill(name)
+        self.fx.scan()
+        before = self.tried()
+        self.fx.later()
+        original = scan.Api.graphql
+
+        def out_of_time(api, query, variables):
+            api.gh.deadline = time.monotonic() - 1
+            return original(api, query, variables)
+
+        with mock.patch.object(scan.Api, "graphql", out_of_time):
+            result = self.fx.scan()
+        self.assertEqual(result.code, 1)
+        self.assertEqual(self.tried(), before)
+
+    def test_a_page_refused_at_the_deadline_is_not_tried(self):
+        for name in ("me/a", "me/b"):
+            self.fill(name)
+        self.fx.scan()
+        before = self.tried()
+        self.fx.later()
+        self.fx.forget_calls()
+        with self.expiring(lambda query, calls: "orderBy" not in query):
+            self.fx.scan()
+        self.assertEqual(self.tried(), before)
+        self.assertEqual(len(self.fx.queries("items")), 0)
+
+    def test_a_timed_out_counts_query_is_recorded_when_its_halves_are_refused(self):
+        for name in ("me/a", "me/b", "me/c", "me/d"):
+            self.fill(name)
+        self.fx.scan()
+        first = self.tried()
+        self.fx.later()
+        self.world.rule(type="counts", min_aliases=2, sleep=3)
+        with mock.patch.object(scan, "COUNTS_BATCH", 2), \
+                mock.patch.object(gh_triage, "CALL_TIMEOUT", 1.0), \
+                self.expiring(lambda query, calls: len(calls) == 1):
+            self.fx.scan()
+        second = self.tried()
+        self.assertGreater(second["me/a"], first["me/a"])
+        self.assertGreater(second["me/b"], first["me/b"])
+        self.assertEqual((second["me/c"], second["me/d"]), (first["me/c"], first["me/d"]))
+        # So the next scan asks the two it never reached first.
+        self.world.heal()
+        self.fx.forget_calls()
+        self.fx.later()
+        with mock.patch.object(scan, "COUNTS_BATCH", 2):
+            self.fx.scan()
+        self.assertEqual(asked(self.fx.queries("counts")[0]), ["me/c", "me/d"])
+
+    def test_a_batch_that_recovers_through_its_halves_does_not_mark_every_repository(self):
+        for name in ("me/a", "me/b"):
+            self.fill(name)
+        self.fill("me/empty", issues=0)
+        self.fx.scan()
+        first = self.tried()
+        self.fx.later()
+        self.world.rule(type="counts", min_aliases=2, sleep=3)
+        # Counts recover in halves; the deadline then goes before any item page.
+        with mock.patch.object(gh_triage, "CALL_TIMEOUT", 1.0), \
+                self.expiring(lambda query, calls: len(calls) == 5):
+            self.fx.scan()
+        second = self.tried()
+        self.assertEqual((second["me/a"], second["me/b"]), (first["me/a"], first["me/b"]))
+        self.assertGreater(second["me/empty"], first["me/empty"])
+
+
 class OldLedgerTest(Case):
     """Ledgers written while notifications could name items one by one."""
 
@@ -3474,14 +3670,110 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn("readonly", done.stderr)
         self.assertFalse(old_to.exists())
         self.assertFalse(new_to.exists())
+        self.assertEqual(self.fx.state()["queued"], [], "turned off, the queue goes with it")
         # Still on, with a new destination: it goes there, as the manifest now says.
         self.manifest({"notify": "counts"}, alert=f"cat >> {q(old_to)}")
         path = self.edit_during_scan({"notify": "counts"}, f"cat >> {q(new_to)}")
         self.fx.later()
+        self.world.issue("me/app", 4, created=self.fx.now - 60)
         done = self.meute("--notify", PATH=path)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(old_to.exists())
         self.assertIn("1 new item from other people", new_to.read_text())
+
+    def queued_one(self, **section):
+        """A ledger holding one queued item, and a manifest that asked for it."""
+        self.manifest({"notify": "counts", **section}, alert="cat >> " + q(self.fx.dir / "sent"))
+        self.assertEqual(self.meute("--json").returncode, 0)
+        self.fx.later()
+        self.world.issue("me/app", 3, created=self.fx.now - 60)
+        self.assertEqual(self.meute("--json").returncode, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+        self.fx.later()
+
+    def test_notify_turned_off_during_a_scan_drops_the_queue_for_good(self):
+        self.queued_one()
+        path = self.edit_during_scan({}, "cat >> " + q(self.fx.dir / "sent"))
+        self.assertEqual(self.meute("--json", PATH=path).returncode, 0)
+        self.assertEqual(self.fx.state()["queued"], [])
+        # Turned on again before the next scan: nothing old goes out.
+        self.manifest({"notify": "counts"}, alert="cat >> " + q(self.fx.dir / "sent"))
+        self.fx.later()
+        self.assertEqual(self.meute("--notify").returncode, 0)
+        self.assertFalse((self.fx.dir / "sent").exists())
+
+    def test_notify_staying_on_keeps_the_queue(self):
+        self.queued_one()
+        path = self.edit_during_scan({"notify": "counts", "include": ["*/*"]},
+                                     "cat >> " + q(self.fx.dir / "sent"))
+        self.assertEqual(self.meute("--json", PATH=path).returncode, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+
+    def test_a_manifest_that_lost_its_section_is_not_taken_for_notify_off(self):
+        # It may be a prefix of one being saved in place.
+        self.queued_one()
+        path = self.edit_during_scan(None, "cat >> " + q(self.fx.dir / "sent"))
+        self.assertEqual(self.meute("--json", PATH=path).returncode, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+
+    def test_a_manifest_still_being_rewritten_leaves_the_queue(self):
+        self.queued_one()
+        front = self.fx.dir / "front"
+        front.mkdir(exist_ok=True)
+        data = {"version": 1, "policy": {"alert_cmd": ""}, "scan": {"include": ["*/*"]}}
+        off = self.fx.dir / "off.yaml"
+        off.write_text(yaml.safe_dump(data))
+        # On the first call, a writer that saves the manifest (notify off) every
+        # 0.3 s for a few seconds, past the end of the scan.
+        (front / "gh").write_text(
+            f"#!/bin/sh\nif [ ! -e {q(front)}/started ]; then touch {q(front)}/started\n"
+            f"( for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do cp {q(off)} {q(off)}.$n; "
+            f"echo \"# $n\" >> {q(off)}.$n; mv -f {q(off)}.$n {q(self.root / 'repos.yaml')}; "
+            f"sleep 0.3; done ) > /dev/null 2>&1 &\nfi\n"
+            f"exec {q(self.fx.bin / 'gh')} \"$@\"\n")
+        (front / "gh").chmod(0o755)
+        done = self.meute("--json", PATH=f"{front}{os.pathsep}{self.fx.env()['PATH']}")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("changed while it was read", done.stderr)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+
+    def test_a_manifest_replaced_by_a_fifo_cannot_hang_a_scan_holding_the_lock(self):
+        for flags in (("--json",), ("--notify",)):
+            self.queued_one()
+            front = self.fx.dir / "front"
+            front.mkdir(exist_ok=True)
+            fifo = self.fx.dir / "fifo"
+            (front / "gh").write_text(
+                f"#!/bin/sh\nif [ ! -e {q(fifo)} ]; then mkfifo {q(fifo)}; "
+                f"mv -f {q(fifo)} {q(self.root / 'repos.yaml')}; touch {q(fifo)}.done; fi\n"
+                f"exec {q(self.fx.bin / 'gh')} \"$@\"\n")
+            (front / "gh").chmod(0o755)
+            for leftover in self.fx.dir.glob("fifo*"):
+                leftover.unlink()
+            done = self.meute(*flags, PATH=f"{front}{os.pathsep}{self.fx.env()['PATH']}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len(self.fx.state()["queued"]), 1)
+            (self.root / "repos.yaml").unlink()
+            self.manifest({})
+            self.fx.state_dir.joinpath("scan.json").unlink()
+            self.world.data["repos"]["101"]["issues"] = [
+                i for i in self.world.data["repos"]["101"]["issues"] if i["number"] != 3]
+
+    def test_another_accounts_queue_is_not_dropped_by_a_scan_that_never_verified_its_own(self):
+        self.queued_one()
+        self.manifest({"account": "second"})
+        self.world.rule("user", status=500)
+        done = self.meute("--json")
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
+
+    def test_a_pin_the_scan_did_not_start_with_does_not_drop_the_queue(self):
+        self.world.data["tokens"]["me"] = PINNED
+        self.world.data[f"login of {PINNED}"] = "me"
+        self.queued_one(account="me")
+        path = self.edit_during_scan({"account": "someone"}, "cat > /dev/null")
+        self.assertEqual(self.meute("--json", PATH=path).returncode, 0)
+        self.assertEqual(len(self.fx.state()["queued"]), 1)
 
     def test_nothing_is_left_in_tmpdir(self):
         self.manifest({"notify": "counts"}, alert="cat > /dev/null")
