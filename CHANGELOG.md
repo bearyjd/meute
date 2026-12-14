@@ -22,6 +22,17 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Fixed
+- Managed API: `start` while another managed run is `launching` or `running` is refused
+  with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the
+  runner lock. A replayed request key still returns its stored receipt, and a dead run that
+  still reads `running` is settled by one recovery pass first. `fleet-held` keeps its
+  meaning (a stopping or unreconciled `unconfirmed` run).
+- Managed runs need systemd 254 or newer (`systemd-run --expand-environment`). `start` and
+  `scheduled` now refuse with "systemd too old for managed runs" and the version found
+  (HTTP `503 systemd-too-old`), `meute doctor` reports it, and the runbook states the minimum.
+- Managed runs: the `failed` systemd unit of a run that finished with a non-zero exit, and of
+  an `unconfirmed` run once reconciled, is retired like a stopped run's. Earlier runs are not
+  retired retroactively.
 - Staged manual runs dispatch the approved manifest, policy, queue entry and
   prompt from a private snapshot.
 - An initialized but missing run ledger blocks managed and legacy starts.
