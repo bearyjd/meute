@@ -2820,4 +2820,13 @@ PY
     is "install-timers: meute-${v}.service has OnFailure in [Unit]" \
        "$(awk '/^\[/{s=$0} /^OnFailure=/{print s "|" $0}' "$unit/meute-${v}.service" 2>/dev/null)" "[Unit]|OnFailure=meute-alert.service"
   done
+  # #92: a real install-timers records the arm time health anchors on.
+  local armed; armed="$(head -n 1 "$state/timers-armed" 2>/dev/null)"
+  [[ "$armed" =~ ^[0-9]+$ ]] && ok "install-timers: writes state/timers-armed (epoch)" || bad "install-timers: writes state/timers-armed (epoch)" "got '$armed'"
+  # An unwritable state/ must not fail the install.
+  rm -f "$state/timers-armed"; chmod 555 "$state"
+  out="$("${H[@]}" "$root/bin/meute" install-timers 2>&1)"; rc=$?
+  chmod 755 "$state"
+  is "install-timers: an unwritable state/ does not fail the install" "$rc" "0"
+  has "install-timers: an unwritable state/ is noted" "$out" "could not write"
 }
