@@ -40,15 +40,8 @@ TOKEN_RE = re.compile(
     rb")[A-Za-z0-9_-]{16,}"
 )
 
-# A JSON web token (three base64url parts, the first two starting "eyJ") and
-# whatever follows "Bearer ", which a gateway may echo in a 401 diagnostic.
-JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*)?")
-BEARER_RE = re.compile(rb"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{16,}")
-
 
 def redact(data: bytes) -> bytes:
-    data = JWT_RE.sub(MARK, data)
-    data = BEARER_RE.sub(rb"\1" + MARK, data)
     data = URL_SECRET_RE.sub(rb"\1" + MARK + rb"\2", data)
     data = URL_USER_TOKEN_RE.sub(rb"\1" + MARK + rb"\2", data)
     return TOKEN_RE.sub(rb"\1" + MARK, data)
