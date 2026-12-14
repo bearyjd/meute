@@ -798,24 +798,24 @@ run_entry() {
   fi
 
   # Opt-in (repos: `review: true`, set on the entry only for a tier-3 ticket
-  # task): a build that committed leaves the row the review stage will read,
-  # and the ticket stays queued so that row is consumed. Nothing runs the stage
-  # yet. In container mode the row names the ref the commit really reached.
+  # task): an ok build that committed leaves the row the review stage will
+  # read, and the ticket stays queued so the row is consumed. Nothing runs the
+  # stage yet. The row names a ref only if its tip is the commit just made --
+  # in container mode the ref the import reached; otherwise no row, and the
+  # ticket is retired below exactly as without the key. The ticket id is safe
+  # as a row key: the queue that produced this entry refused any that is not.
   local ticket_id; ticket_id="$(jq -r '.ticket_id' <<< "$entry")"
-  local row_written=0 row_branch="$BRANCH"
+  local row_written=0
   if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
-        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" \
-        && "$ticket_id" != *[[:cntrl:]]* ]]; then
-    if (( CONTAINER_MODE )); then
-      [[ "$imported" == "aside" ]] && row_branch="$SCRATCH_IMPORT_REF"
-      [[ -n "$imported" ]] || row_branch=""
-    fi
-    # The ref must hold the new commit: an engine that detached HEAD leaves
-    # the branch at the base, and host cleanup deletes it.
-    local row_at=""
+        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+    local row_branch="$BRANCH" row_at="" built_at=""
+    (( ! CONTAINER_MODE )) || row_branch="$SCRATCH_IMPORT_REF"
+    built_at="$(git -C "$WORKTREE" rev-parse --verify -q "HEAD^{commit}" 2>/dev/null)" || built_at=""
     [[ -z "$row_branch" ]] \
       || row_at="$(git -C "$REPO_PATH" rev-parse --verify -q "${row_branch}^{commit}" 2>/dev/null)" || row_at=""
-    if [[ -n "$row_at" && "$row_at" != "$BASE_SHA" ]]; then
+    if [[ -z "$built_at" || "$row_at" != "$built_at" ]]; then
+      ENGINE_DETAIL="${ENGINE_DETAIL:+${ENGINE_DETAIL}; }review-row-skipped:branch-is-not-the-commit"
+    else
       kv_set_row "${STATE_DIR}/stages" "${repo}/${ticket_id}" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine"
       row_written=1
     fi

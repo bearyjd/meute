@@ -1602,14 +1602,23 @@ contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
 `push:` and `auto_merge:` are accepted by the manifest schema but nothing acts
 on them yet: publishing is PRP-004 phase 5, not built.
 `review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
-default. When true, a tier-3 build that committed also writes one `state/stages`
-row (`stage=review`, branch, base, build report, engine); a build that
-committed nothing writes none. `review: true` requires a `tier3-review` tier, and
-a ticket with a row is left queued rather than retired. Nothing reads these rows
-yet: the review stage is not built, and a stage entry is still aborted by the
-runner. Once a row exists, each weekly fire therefore selects that ticket's
-stage entry and logs it as an aborted error until the review stage is built.
-A build whose engine did not finish ok writes no row and the ticket is rebuilt.
+default, and a manifest that never sets it true behaves as before. When true, a
+tier-3 build (a `requires_specced_ticket` task) that finished ok and committed
+writes one `state/stages` row (`stage=review`, branch, base, build report,
+engine) and leaves the ticket queued instead of retiring it. No row is written
+when the build committed nothing, when its engine did not finish ok (the ticket
+is rebuilt), or when the branch tip is not the commit the run made (the log
+line carries `review-row-skipped:` and the ticket is retired as without the
+key). Nothing reads these rows yet: the review stage is not built, and the
+runner still aborts a stage entry. So once a row exists, that ticket is not
+built again; each time the rotation reaches its stage entry the runner logs an
+aborted error for it, unless the reviewing engine (the one that did not build)
+has no readable quota or is under the floor, in which case the entry is not
+run and no abort is logged. To undo, set `review: false` and delete the
+ticket's line from `state/stages`. `review: true` is refused at validation
+unless a `tier3-review` tier exists, no `community:` entry shares the repo's
+name (rows are keyed `<name>/<ticket>`), and none of the repo's ticket ids
+contains a control character or a backslash.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

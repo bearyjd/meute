@@ -22,7 +22,11 @@ if [[ "$1" == "auth" ]]; then printf '{"loggedIn":true,"subscriptionType":"max",
 here="$(dirname "${BASH_SOURCE[0]}")"
 edit="$(cat "$here/edit")"
 mode="$(cat "$here/mode" 2>/dev/null)"
-[[ "$mode" != detach ]] || git checkout -q --detach
+if [[ "$mode" == commit-detach ]]; then
+  printf 'committed by the stub\n' >> "$edit"
+  git -c user.email=s@s -c user.name=s commit -qam 'the engine commits itself'
+fi
+[[ "$mode" != *detach ]] || git checkout -q --detach
 [[ -z "$edit" ]] || printf 'changed by the stub\n' >> "$edit"
 if [[ "$mode" == fail ]]; then
   jq -n '{is_error:true,result:"engine failed",total_cost_usd:0.01,num_turns:1}'; exit 1
@@ -71,8 +75,19 @@ stages_write_run() { # root edit-file-or-empty [mode]
 }
 
 # The log line minus what differs between two runs of the same build: the
-# commit hash and the duration.
-stages_write_normal_log() { tail -1 "$1/state/log" | sed -E 's/^[^ \t]+[ \t]//; s/commit=[0-9a-f]+/commit=SHA/; s/(report|branch)=[^ \t]*/\1=X/; s/dur=[0-9a-z]+/dur=D/'; }
+# timestamp, the week and date, the commit hash and the duration.
+stages_write_normal_log() {
+  tail -1 "$1/state/log" | sed -E 's/^[^\t]+\t//; s/week=[0-9-]+/week=W/; s/[0-9]{4}-[0-9]{2}-[0-9]{2}/DATE/g; s/commit=[0-9a-f]+/commit=SHA/; s/dur=[0-9a-z]+/dur=D/'
+}
+# What origin/main (36a3f62) logs, prints and leaves in state/ for this
+# fixture's build with no `review:` key, taken by running stages_write_fixture
+# and stages_write_run against a checkout of that commit. Review off must
+# reproduce all three.
+STAGES_WRITE_MAIN_LOG="$(printf '%s\t' week=W slot=weekly status=ok kind=personal repo=r task=t tier=tier3 \
+  lens=none engine=claude auth=stub/max branch=meute/t-DATE quota=100:stub quota_age=- budget=- \
+  commit=SHA report=reports/r/t-DATE.md cost=0.01 turns=1 code=ok dur=D runtime=host image=- stage=-)pr=-"
+STAGES_WRITE_MAIN_OUT="meute: ticket T-1 delivered on meute/t-DATE; retired from the queue"
+STAGES_WRITE_MAIN_STATE=".lock,cursor,cursor.lock,lock-info,log,tmp"
 
 test_stages_write() {
   local base="$FIXTURE/stages-write" out row
@@ -106,6 +121,23 @@ test_stages_write() {
     "tiers.tier3-review: required when a repos: entry sets review: true"
   yaml_edit "$root/repos.yaml" "$root/ok2.yaml" 'del d["tiers"]["tier3-review"]'
   is  "review key: absent needs no review tier" "$(validate "$root/ok2.yaml" "$root")" "ok: $root/ok2.yaml"
+  # A row is keyed <repo>/<ticket> in a tab-separated file that lib/state.sh
+  # rewrites through awk -v: with review on, an id that cannot be such a key
+  # is refused before a build can write it. With review off nothing changes.
+  p4_reject "review key: true refuses a tab in a ticket id" "$root" \
+    'd["repos"][0]["review"] = True; d["repos"][0]["tickets"][0]["id"] = "NL\t14"' \
+    "no control character or backslash when review is true"
+  p4_reject "review key: true refuses a backslash in a ticket id" "$root" \
+    'd["repos"][0]["review"] = True; d["repos"][0]["tickets"][0]["id"] = "NL\\05514"' \
+    "no control character or backslash when review is true"
+  yaml_edit "$root/repos.yaml" "$root/odd.yaml" 'd["repos"][0]["tickets"][0]["id"] = "NL\t\\14"'
+  is  "review key: absent leaves such an id valid, as on main" "$(validate "$root/odd.yaml" "$root")" "ok: $root/odd.yaml"
+  p4_reject "review key: true refuses a community entry of the same name" "$root" \
+    'd["repos"][0]["review"] = True; d["community"][0]["name"] = "netlens"' \
+    "repos.netlens.review: a community: entry is also named 'netlens'"
+  yaml_edit "$root/repos.yaml" "$root/twin.yaml" 'd["community"][0]["name"] = "netlens"'
+  is  "review key: absent leaves a same-named community entry valid, as on main" \
+      "$(validate "$root/twin.yaml" "$root")" "ok: $root/twin.yaml"
 
   # review: true + a commit -> exactly one row, five filled columns.
   root="$base/on"; stages_write_fixture "$root" true
@@ -122,8 +154,10 @@ test_stages_write() {
   has "stages write: build report" "$(cut -f5 <<< "$row")" "reports/r/t-"
   [[ -f "$root/$(cut -f5 <<< "$row")" ]] && ok "stages write: ...which exists" || bad "stages write: ...which exists" "$(cut -f5 <<< "$row")"
   is  "stages write: engine is the build engine" "$(cut -f6 <<< "$row")" "claude"
-  is  "stages write: the branch exists in the repo" \
-      "$(git -C "$root/git-r" rev-parse --verify -q "$(cut -f3 <<< "$row")" >/dev/null && echo yes)" "yes"
+  is  "stages write: the branch tip is the commit the log line names" \
+      "$(git -C "$root/git-r" rev-parse --short "$(cut -f3 <<< "$row")")" \
+      "$(tail -1 "$root/state/log" | sed -E 's/.*\tcommit=([0-9a-f]+)\t.*/\1/')"
+  hasnt "stages write: a ticket with a row is not retired" "$out" "retired from the queue"
   is  "stages write: the row loads for the queue builder" \
       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/repos.yaml" | jq -r .stage)" "review"
 
@@ -134,28 +168,20 @@ test_stages_write() {
   [[ -e "$root/state/stages" ]] && bad "stages write: commit=none writes no row" "$(cat "$root/state/stages")" \
     || ok "stages write: commit=none writes no row"
 
-  # review false / absent -> no stages file, and the log line is the same.
-  local off="$base/off" absent="$base/absent"
-  stages_write_fixture "$off" false; stages_write_fixture "$absent" absent
-  stages_write_run "$off" f.txt >/dev/null; stages_write_run "$absent" f.txt >/dev/null
-  [[ -e "$off/state/stages" ]] && bad "stages write: review false creates no state/stages" "exists" \
-    || ok "stages write: review false creates no state/stages"
-  [[ -e "$absent/state/stages" ]] && bad "stages write: review absent creates no state/stages" "exists" \
-    || ok "stages write: review absent creates no state/stages"
-  has "stages write: the review-off build committed" "$(tail -1 "$off/state/log")" "status=ok"
-  is  "stages write: review false and absent log the same line" \
-      "$(stages_write_normal_log "$off")" "$(stages_write_normal_log "$absent")"
-  hasnt "stages write: the log line never mentions review" "$(tail -1 "$off/state/log")" "review"
-  # Main's field set, pinned: a new field on this line is a behaviour change.
-  local fields
-  for fields in "$off" "$absent"; do
-    is  "stages write: review-off log line carries main's exact fields" \
-        "$(tail -1 "$fields/state/log" | tr '\t ' '\n\n' | sed -n 's/^\([a-z_]*\)=.*/\1/p' | paste -sd,)" \
-        "week,slot,status,kind,repo,task,tier,lens,engine,auth,branch,quota,quota_age,budget,commit,report,cost,turns,code,dur,runtime,image,stage,pr"
+  # review false / absent -> no stages file, and the run is main's: the same
+  # log line, the same output, the same files in state/.
+  local off out_off
+  for off in false absent; do
+    root="$base/$off"; stages_write_fixture "$root" "$off"
+    # The run's last line of output is the log line, compared on its own.
+    out_off="$(stages_write_run "$root" f.txt | sed -E '$d; s/[0-9]{4}-[0-9]{2}-[0-9]{2}/DATE/g')"
+    [[ -e "$root/state/stages" ]] && bad "stages write: review $off creates no state/stages" "exists" \
+      || ok "stages write: review $off creates no state/stages"
+    is  "stages write: review $off logs main's line" "$(stages_write_normal_log "$root")" "$STAGES_WRITE_MAIN_LOG"
+    is  "stages write: review $off prints what main prints" "$out_off" "$STAGES_WRITE_MAIN_OUT"
+    is  "stages write: review $off leaves main's files in state/" \
+        "$(ls -A "$root/state" | LC_ALL=C sort | paste -sd,)" "$STAGES_WRITE_MAIN_STATE"
   done
-  is  "stages write: review off leaves only the files main creates in state/" \
-      "$(ls "$off/state" | grep -v '^\(log\|cursor\|.*\.lock\)$' | sort | paste -sd,)" \
-      "$(ls "$absent/state" | grep -v '^\(log\|cursor\|.*\.lock\)$' | sort | paste -sd,)"
 
   # A machine-written ticket (meute promote): mark-delivered would clear
   # `specced` and strand the row, so the ticket is left queued instead.
@@ -190,17 +216,31 @@ test_stages_write() {
     || ok "stages write: a failed build leaves no row"
 
   # An engine that detached HEAD: the scratch branch never got the commit.
+  # No row; what happens to the ticket is main's behaviour, untouched.
   root="$base/detached"; stages_write_fixture "$root" true
-  stages_write_run "$root" f.txt detach >/dev/null
+  out="$(stages_write_run "$root" f.txt detach)"
   [[ -e "$root/state/stages" ]] && bad "stages write: a branch without the commit leaves no row" "$(cat "$root/state/stages")" \
     || ok "stages write: a branch without the commit leaves no row"
+  has "stages write: ...and the log line says why" "$(tail -1 "$root/state/log")" "review-row-skipped:branch-is-not-the-commit"
+  has "stages write: ...and the ticket is retired as on main" "$out" "retired from the queue"
 
-  # A community entry that shares a repo's name never reads that repo's row.
+  # An engine that committed on the branch, then detached and left more
+  # edits: the branch tip is not the commit this run logs, so no row may send
+  # half the work to review.
+  root="$base/half"; stages_write_fixture "$root" true
+  stages_write_run "$root" f.txt commit-detach >/dev/null
+  [[ "$(tail -1 "$root/state/log")" =~ commit=[0-9a-f]{7,} ]] \
+    && ok "stages write: half-detached build made a commit" || bad "stages write: half-detached build made a commit" "$(tail -1 "$root/state/log")"
+  [[ -e "$root/state/stages" ]] && bad "stages write: a branch behind the logged commit leaves no row" "$(cat "$root/state/stages")" \
+    || ok "stages write: a branch behind the logged commit leaves no row"
+
+  # With no repo opted in, the queue reads state/stages exactly as on main:
+  # a same-named community ticket still takes the row.
   root="$base/val"
   mkdir -p "$root/state"
   printf 'netlens/NL-14\treview\tmeute/x\tabc\treports/x.md\tclaude\n' > "$root/state/stages"
   yaml_edit "$root/repos.yaml" "$root/same.yaml" \
     'c = d["community"][0]; c["name"] = "netlens"; c["tasks"] = ["draft-ticket"]; c["tickets"] = [{"id": "NL-14", "title": "t", "specced": True}]'
-  is  "stages write: a same-named community entry is not turned into a review stage" \
-      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/same.yaml" weekly 2>&1 | jq -sr 'map(select(.kind=="community" and .ticket_id=="NL-14"))[0].stage_entry')" "false"
+  is  "stages write: review absent: a community entry reads rows as on main" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/same.yaml" weekly 2>&1 | jq -sr 'map(select(.kind=="community" and .ticket_id=="NL-14"))[0].stage_entry')" "true"
 }

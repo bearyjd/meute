@@ -106,6 +106,9 @@ IMAGE_TAG = re.compile(r"^agent-([A-Za-z0-9._-]+):g[0-9a-f]+$")
 IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 # The owner's GitHub repository, `owner/name`. It is the only source of the
 # push URL and the `-R` for gh; nothing derives it from `git remote`.
+# A state/stages key is one tab-separated field on one line, and lib/state.sh
+# hands it to awk -v, which reads backslash escapes.
+ROW_KEY_UNSAFE = re.compile(r"[\x00-\x1f\x7f\\]")
 OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 POLICY_DEFAULTS = {
@@ -615,9 +618,6 @@ def checked_ticket(where: str, ticket: dict) -> None:
         raise ManifestError(f"{where}.network: network is a tier key only")
     if "review" in ticket:
         raise ManifestError(f"{where}.review: set per repo, in a repos: entry")
-    # state/stages is tab-separated, one row per line.
-    if any(ord(char) < 32 or ord(char) == 127 for char in str(ticket.get("id", ""))):
-        raise ManifestError(f"{where}.id: must not contain control characters")
     if "review_engine" in ticket:
         raise ManifestError(
             f"{where}.review_engine: not a field - the review engine is derived from engine")
@@ -827,6 +827,36 @@ def resolved_runtime(project: dict, tier: dict, defaults: dict) -> str:
     return project.get("runtime") or defaults["runtime"]
 
 
+def checked_review_optin(sections: dict, machine: dict, tiers: dict) -> None:
+    """What a repo with `review: true` needs before its first row can exist.
+
+    A build on such a repo writes a state/stages row, and every later queue
+    build reads it: anything the row would trip over is refused here, while
+    the manifest is still the only thing wrong. A manifest where no repo opts
+    in is not looked at, so it validates exactly as it did without the key.
+    """
+    opted = [project for project in sections["repos"] if project.get("review") is True]
+    if not opted:
+        return
+    # A review row expands onto this tier; without it the queue stops.
+    if REVIEW_TIER not in tiers:
+        raise ManifestError(f"tiers.{REVIEW_TIER}: required when a repos: entry sets review: true")
+    community = {project["name"] for project in sections["community"]}
+    for project in opted:
+        name = project["name"]
+        # Rows are keyed <name>/<ticket>, with no section in the key.
+        if name in community:
+            raise ManifestError(
+                f"repos.{name}.review: a community: entry is also named {name!r}, "
+                "and state/stages rows are keyed by name")
+        for ticket in with_machine_tickets(project, machine).get("tickets") or []:
+            ticket_id = str(ticket.get("id", ""))
+            if ROW_KEY_UNSAFE.search(ticket_id):
+                raise ManifestError(
+                    f"repos.{name}.tickets[{ticket_id!r}].id: no control character or "
+                    "backslash when review is true -- the id is a state/stages row key")
+
+
 def build_queue(data: dict, slot: str, root: str) -> list:
     """Personal repos first, community second - the 80/20 ordering is structural."""
     defaults = merged_defaults(data)
@@ -835,14 +865,10 @@ def build_queue(data: dict, slot: str, root: str) -> list:
     entries = []
     machine = load_machine_tickets(root)
     stages = load_stages(root)
-    # A repo that opts in will leave review rows, and a row cannot be expanded
-    # without the review tier: refuse before one can exist, not after.
-    if any(isinstance(p, dict) and p.get("review") is True for p in data.get("repos") or []) \
-            and REVIEW_TIER not in tiers:
-        raise ManifestError(f"tiers.{REVIEW_TIER}: required when a repos: entry sets review: true")
     sections = {key: checked_projects(data, key, tasks, root)
                 for key in ("triage", "repos", "community")}
     checked_triage_names(sections)
+    checked_review_optin(sections, machine, tiers)
     # Triage first: the 80/20 ordering stays structural, and open issues and
     # PRs are the cheapest signal there is.
     for kind, key in (("personal", "triage"), ("personal", "repos"), ("community", "community")):
@@ -875,9 +901,7 @@ def build_queue(data: dict, slot: str, root: str) -> list:
                 entry = build_entry(kind, project, task_name, task, tier_name,
                                     tiers[tier_name], defaults, root)
                 if task.get("requires_specced_ticket"):
-                    for item in expand_tickets(
-                            entry, project, stages if kind == "personal" else {}, tiers,
-                            want_specced=True):
+                    for item in expand_tickets(entry, project, stages, tiers, want_specced=True):
                         (in_flight if item["stage_entry"] else fresh).append(item)
                 elif task.get("requires_candidate_ticket"):
                     fresh.extend(expand_tickets(entry, project, stages, tiers, want_specced=False))
