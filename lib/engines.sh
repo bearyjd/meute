@@ -7,8 +7,13 @@
 #   ENGINE_STATUS  ok | error
 #   ENGINE_DETAIL  short reason when status is error
 #   COST, TURNS    accounting for state/log, or "-" when unavailable
-#   RATE_LIMITED   1 when the provider itself declined with HTTP 429 (claude
-#                  only for now -- codex's failure shape is not yet observed)
+#   RATE_LIMITED   1 when the provider itself declined with a rate or usage
+#                  limit. claude reports an HTTP status; codex gives only
+#                  message text, matched narrowly (see extract_codex). The
+#                  codex 429 shape has NOT been observed on a live run: the
+#                  match is built from the wording in the installed binary
+#                  and the documented event stream, and awaits PRP-004's
+#                  observation week.
 #
 # Add an engine by adding a pair here and a case arm in run_entry.
 #
@@ -203,12 +208,71 @@ engine_argv_codex() {
   return 0
 }
 
+# The message of a codex failure that is the provider declining for a spent
+# pool. A false positive stands the WHOLE fleet down for RATE_LIMIT_HOLD, a
+# false negative only wastes slots, so this is deliberately narrow and names
+# only wording read out of codex-cli 0.177.0's own binary:
+#   "You've hit your usage limit."        the usage-limit error, plan pool spent
+#   usage_limit_reached                   the same error's code
+#   "exceeded retry limit, last status: 429"   the retry loop giving up on 429
+#   "429 Too Many Requests"               the HTTP status line, as a client prints it
+# Not matched on purpose: a bare "429" (a port, an id, a line number), "rate
+# limit" alone (an MCP server or a tool's own limit), 401 and 5xx -- the same
+# decision as extract_claude: only a spent pool stays spent for hours.
+codex_is_rate_limit() {
+  local m="${1,,}"
+  [[ "$m" == *"hit your usage limit"* || "$m" == *"usage_limit_reached"* \
+     || "$m" == *"exceeded retry limit, last status: 429"* \
+     || "$m" == *"429 too many requests"* ]]
+}
+
+# codex exec --json writes one JSONL event per line to stdout. Used here:
+#   turn.completed            one per turn; counted into TURNS. Its usage
+#                             (tokens) is NOT logged: codex reports no USD
+#                             figure, COST stays "-" and nothing is invented,
+#                             since the weekly budget sums cost=.
+#   turn.failed  .error.message   the run failed
+#   error        .message         a stream error (also emitted for retried,
+#                                 survivable failures, so it only counts when
+#                                 the run produced no final message)
+# Lines that are not JSON are skipped. Only an event's message can set the
+# hold, never a stderr line. The CLI's message goes through
+# engine_detail_clean like claude's. A run is ok only with a final message
+# and no turn.failed, whatever the exit status (the caller adds nonzero rc).
 extract_codex() {
-  COST="-"; TURNS="-"
-  if [[ -s "$CODEX_LAST" ]]; then
+  local out="${1:-}" err="${2:-}"
+  COST="-"; TURNS="-"; RATE_LIMITED=0
+  local events="" turns=0 failed_n=0 failed="" last_error="" msg="" tail_err=""
+  if [[ -n "$out" && -r "$out" ]]; then
+    events="$(jq -R -c 'fromjson? | select(type == "object")' "$out" 2>/dev/null)" || events=""
+  fi
+  if [[ -n "$events" ]]; then
+    turns="$(jq -s '[.[] | select(.type == "turn.completed")] | length' <<<"$events" 2>/dev/null)" || turns=0
+    [[ "$turns" =~ ^[0-9]+$ ]] || turns=0
+    (( turns > 0 )) && TURNS="$turns"
+    failed_n="$(jq -s '[.[] | select(.type == "turn.failed")] | length' <<<"$events" 2>/dev/null)" || failed_n=0
+    [[ "$failed_n" =~ ^[0-9]+$ ]] || failed_n=0
+    failed="$(jq -rs '[.[] | select(.type == "turn.failed") | (.error.message? // .message? // "") | strings] | last // empty' <<<"$events" 2>/dev/null)" || failed=""
+    last_error="$(jq -rs '[.[] | select(.type == "error") | (.message? // "") | strings] | last // empty' <<<"$events" 2>/dev/null)" || last_error=""
+  fi
+  if [[ -s "$CODEX_LAST" ]] && (( failed_n == 0 )); then
     REPORT="$(cat "$CODEX_LAST")"; ENGINE_STATUS="ok"; ENGINE_DETAIL=""; return 0
   fi
-  REPORT=""; ENGINE_STATUS="error"; ENGINE_DETAIL="codex produced no final message"
+  REPORT=""; ENGINE_STATUS="error"
+  msg="${failed:-$last_error}"
+  local from_events=1
+  if [[ -z "$msg" && -n "$err" && -r "$err" ]]; then
+    tail_err="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1)" || tail_err=""
+    msg="$tail_err"; from_events=0
+  fi
+  if [[ -z "$msg" ]]; then
+    ENGINE_DETAIL="codex produced no final message"
+  elif (( from_events )) && codex_is_rate_limit "$msg"; then
+    RATE_LIMITED=1
+    ENGINE_DETAIL="$(engine_detail_clean "rate-limited: ${msg}")"
+  else
+    ENGINE_DETAIL="$(engine_detail_clean "$msg")"
+  fi
   return 1
 }
 
