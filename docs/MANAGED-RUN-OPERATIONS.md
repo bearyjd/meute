@@ -11,7 +11,7 @@ systemd (Debian 12 ships 252) rejects it. Meute checks the version before it
 launches: `meute managed-run start` and `scheduled` refuse with
 `systemd too old for managed runs` and the version found, the browser and Paseo API
 answer `503 systemd-too-old`, and `meute doctor` reports it (a failure once a managed
-store exists, otherwise a warning). `systemctl --version` shows the running version.
+store exists, otherwise a warning). The check runs `systemctl --version`, which reports the installed systemd, not necessarily the running user manager: after a package upgrade the manager can stay older until it re-executes or the host reboots, so restart the user manager (or reboot) after upgrading systemd. An unreadable version is not a refusal; the launch then reports whatever `systemd-run` says.
 The legacy, unmanaged slots do not use these options.
 
 ## Prepare a maintenance window
