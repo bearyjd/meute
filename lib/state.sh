@@ -73,6 +73,6 @@ _kv_set_row() {
   row="$key"
   local field
   for field in "$@"; do row+="$(printf '\t%s' "$field")"; done
-  printf '%s\n' "$row" >> "$tmp"
+  printf '%s\n' "$row" >> "$tmp" || { rm -f "$tmp"; return 1; }
   mv "$tmp" "$file"
 }

@@ -25,8 +25,10 @@
 #     and global git config off, GIT_CONFIG_COUNT/PARAMETERS removed, and a
 #     fixed credential helper (PUBLISH_CREDENTIAL_HELPER, default
 #     `!gh auth git-credential`);
-#   - a PR already open for the branch (a rerun after a failed snapshot) is
-#     reused, so its row can still be recorded;
+#   - a draft PR of our own (same repo, not a fork's; same base) already open
+#     for the branch (a rerun after a failed snapshot) is reused, so its row
+#     can still be recorded; a failed lookup is a failure;
+#   - branch and base must differ, and the body file must not be a symlink;
 #   - the PR is always a draft, and every gh call carries -R, because the clone's
 #     origin is a local path;
 #   - `gh pr checks` runs once, without --watch; the unit never waits on CI;
@@ -54,10 +56,12 @@ _publish_err() { printf 'publish: %s\n' "$*" >&2; }
 # stdin: stdout of `gh pr checks`; $1: its exit status; $2: its stderr.
 # Prints the snapshot, or returns 1 when the output cannot be trusted: the rows
 # must agree with the exit status (0 = no fail/pending row, 1 = a fail row,
-# 8 = a pending row and no fail row), have all four fields, and stderr must be
-# empty whenever there are rows.
+# 8 = a pending row and no fail row; cancel rows are counted apart from fails by
+# gh, so they exit 0 alone and 8 with a pending row, and fail wins), have all
+# four fields, and stderr must be empty whenever there are rows. A cancel row is
+# reported as fail. `pass` needs at least one real pass row: all-skipped is none.
 publish_classify_checks() {
-  local rc="$1" err="$2" rows line status any_pending=0 any_fail=0 n=0
+  local rc="$1" err="$2" rows line status any_pending=0 any_fail=0 any_cancel=0 n_pass=0 n=0
   rows="$(cat)"
   case "$rc" in 0|1|8) ;; *) return 1 ;; esac
   if [[ -z "$rows" ]]; then
@@ -72,8 +76,10 @@ publish_classify_checks() {
     status="$(printf '%s' "$line" | cut -f2)"
     n=$((n + 1))
     case "$status" in
-      pass|skipping) ;;
-      fail|cancel) any_fail=1 ;;
+      pass) n_pass=$((n_pass + 1)) ;;
+      skipping) ;;
+      fail) any_fail=1 ;;
+      cancel) any_cancel=1 ;;
       pending) any_pending=1 ;;
       *) return 1 ;;
     esac
@@ -84,10 +90,12 @@ publish_classify_checks() {
     echo fail
   elif (( any_pending )); then
     [[ "$rc" == 8 ]] || return 1
-    echo pending
+    if (( any_cancel )); then echo fail; else echo pending; fi
   else
     [[ "$rc" == 0 ]] || return 1
-    echo pass
+    if (( any_cancel )); then echo fail
+    elif (( n_pass > 0 )); then echo pass
+    else echo none; fi
   fi
 }
 
@@ -115,16 +123,19 @@ _publish_push() {
 publish_run() {
   [[ "$#" == 7 ]] || { _publish_err "usage: publish_run clone-dir repo branch base title body-file prs-file"; return 2; }
   local clone="$1" repo="$2" branch="$3" base="$4" title="$5" body="$6" prs="$7"
-  local out url lurl lrepo n checks_out checks_err checks_rc snap errf
+  local out url bodycopy lurl lrepo n checks_out checks_err checks_rc snap errf
 
   [[ -d "$clone" ]] || { _publish_err "clone dir missing"; return 2; }
+  clone="$(cd "$clone" && pwd -P)" || { _publish_err "clone dir missing"; return 2; }
   [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
     || { _publish_err "repo must be owner/name"; return 2; }
   [[ "$branch" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ && "$branch" != *..* ]] \
     || { _publish_err "unsafe branch name"; return 2; }
   [[ "$base" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] \
     || { _publish_err "unsafe base branch name"; return 2; }
-  [[ -f "$body" ]] || { _publish_err "body file missing"; return 2; }
+  [[ "$branch" != "$base" ]] || { _publish_err "branch and base are the same"; return 2; }
+  # A symlink here could point gh at any file the publisher can read.
+  [[ -f "$body" && ! -L "$body" ]] || { _publish_err "body file missing or a symlink"; return 2; }
   [[ -n "$title" && "$prs" != "" ]] || { _publish_err "title and prs-file required"; return 2; }
   # An unreadable ledger must stop us before anything is published.
   if [[ -e "$prs" && ! ( -f "$prs" && -r "$prs" ) ]]; then
@@ -134,11 +145,19 @@ publish_run() {
   _publish_push "$clone" "$repo" "$branch" \
     || { _publish_err "push failed"; return 1; }
 
-  out="$(gh pr list -R "$repo" --state open --head "$branch" --json url --jq '.[0].url // empty' 2>/dev/null)" || out=""
+  # Reuse only our own PR: same-repo head (not a fork's), a draft, and the
+  # same base. A failed lookup is a failure, never "no PR".
+  out="$(gh pr list -R "$repo" --state open --head "$branch" \
+           --json url,isCrossRepository,isDraft,baseRefName \
+           --jq "[.[] | select((.isCrossRepository|not) and .isDraft and .baseRefName == \"$base\")][0].url // empty")" \
+    || { _publish_err "pr list failed"; return 1; }
   if [[ -z "$out" ]]; then
+    bodycopy="$(mktemp)" || return 1
+    cat < "$body" > "$bodycopy" || { rm -f "$bodycopy"; return 1; }
     out="$(gh pr create -R "$repo" --draft --base "$base" --head "$branch" \
-             --title "$title" --body-file "$body")" \
-      || { _publish_err "pr create failed"; return 1; }
+             --title "$title" --body-file "$bodycopy")" \
+      || { rm -f "$bodycopy"; _publish_err "pr create failed"; return 1; }
+    rm -f "$bodycopy"
   fi
   url="${out##*$'\n'}"
   lurl="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"

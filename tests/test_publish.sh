@@ -9,9 +9,14 @@ _pub_stubs() {
   cat > "$d/bin/git" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_DIR/git-calls"
+pre=()
 for a in "$@"; do
   case "$a" in
     push)
+      if [[ -n "${STUB_REAL_GIT:-}" ]]; then
+        # what config would a real push see here? (-c options and env included)
+        PATH="$STUB_REAL_PATH" git "${pre[@]}" config --show-origin --list > "$STUB_DIR/push-config" 2>&1
+      fi
       printf 'cwd=%s global=%s nosys=%s count=%s params=%s\n' "$PWD" "${GIT_CONFIG_GLOBAL-unset}" \
         "${GIT_CONFIG_NOSYSTEM-unset}" "${GIT_CONFIG_COUNT-unset}" "${GIT_CONFIG_PARAMETERS-unset}" >> "$STUB_DIR/git-push-env"
       exit "${STUB_GIT_RC:-0}" ;;
@@ -20,6 +25,7 @@ for a in "$@"; do
       [[ -z "${STUB_GIT_FETCH_RC:-}" || "$a" == init ]] || exit "$STUB_GIT_FETCH_RC"
       exit 0 ;;
   esac
+  pre+=("$a")
 done
 exit 0
 SH
@@ -28,7 +34,14 @@ SH
 printf '%s\n' "$*" >> "$STUB_DIR/gh-calls"
 case "$1 $2" in
   "pr list")
-    printf '%s' "${STUB_GH_LIST_OUT-}"; exit "${STUB_GH_LIST_RC:-0}" ;;
+    [[ "${STUB_GH_LIST_RC:-0}" == 0 ]] || { echo "api error" >&2; exit "$STUB_GH_LIST_RC"; }
+    printf '%s' "${STUB_GH_LIST_OUT-}"
+    if [[ -n "${STUB_GH_LIST_JSON:-}" ]]; then
+      # apply the caller's own --jq filter to scripted JSON, as gh would
+      f=""; while [[ $# -gt 0 ]]; do [[ "$1" == --jq ]] && f="$2"; shift; done
+      printf '%s' "$STUB_GH_LIST_JSON" | jq -r "$f"
+    fi
+    exit 0 ;;
   "pr create")
     printf '%s\n' "${STUB_GH_CREATE_OUT-https://github.com/acme/widgets/pull/7}"
     [[ "${STUB_GH_CREATE_RC:-0}" == 0 ]] || { echo "boom" >&2; exit "$STUB_GH_CREATE_RC"; }
@@ -97,9 +110,24 @@ test_publish() {
   rows="a${t}pass${t}1s${t}u"$'\n'"b${t}fail${t}2s${t}u"$'\n'
   _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=1
   is "publish: a failed check is fail" "$(cut -f3 "$d/state/prs")" "fail"
-  rows="a${t}pending${t}0${t}u"$'\n'"b${t}cancel${t}2s${t}u"$'\n'
+  rows="a${t}pending${t}0${t}u"$'\n'"b${t}fail${t}2s${t}u"$'\n'
   _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=1
   is "publish: fail wins over pending" "$(cut -f3 "$d/state/prs")" "fail"
+  # gh 2.46 counts cancel apart from fail: cancel alone exits 0, with pending 8
+  rows="a${t}pass${t}1s${t}u"$'\n'"b${t}cancel${t}2s${t}u"$'\n'
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=0
+  is "publish: a cancelled check (exit 0) is recorded as fail" "$(cut -f3 "$d/state/prs")" "fail"
+  rows="a${t}pending${t}0${t}u"$'\n'"b${t}cancel${t}2s${t}u"$'\n'
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=8
+  is "publish: cancel plus pending (exit 8) is recorded as fail" "$(cut -f3 "$d/state/prs")" "fail"
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=1
+  [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: cancel plus pending with exit 1 is inconsistent, fails closed" \
+    || bad "publish: cancel plus pending with exit 1 is inconsistent, fails closed" "rc=$PUB_RC"
+  # only skipped checks: no CI really ran, so not green
+  rows="a${t}skipping${t}0${t}u"$'\n'
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_CHECKS_RC=0
+  is "publish: all checks skipped is none, not pass" "$(cut -f3 "$d/state/prs")" "none"
+  has "publish: ...and says not mergeable" "$PUB_OUT" "no CI - not mergeable"
 
   # zero checks: real gh prints nothing on stdout, a sentence on stderr, exit 1
   _pub_run "$d" "STUB_GH_CHECKS_ERR=no checks reported on the 'meute/t-1' branch" STUB_GH_CHECKS_RC=1
@@ -172,6 +200,25 @@ test_publish() {
   is "publish: ...without a pr create" "$(grep -c '^pr create' "$d/gh-calls")" "0"
   is "publish: ...checking the reused number" "$(grep '^pr checks' "$d/gh-calls")" "pr checks -R acme/widgets 9"
 
+  # a failed lookup is a failure, not "no PR"
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_LIST_RC=1
+  [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a failed pr list is nonzero, no row" \
+    || bad "publish: a failed pr list is nonzero, no row" "rc=$PUB_RC"
+  is "publish: ...and nothing is created" "$(grep -c '^pr create' "$d/gh-calls")" "0"
+  # only our own draft PR on the same base is reused
+  local own='{"url":"https://github.com/acme/widgets/pull/9","isCrossRepository":false,"isDraft":true,"baseRefName":"main"}'
+  local fork='{"url":"https://github.com/acme/widgets/pull/8","isCrossRepository":true,"isDraft":true,"baseRefName":"main"}'
+  local ready='{"url":"https://github.com/acme/widgets/pull/6","isCrossRepository":false,"isDraft":false,"baseRefName":"main"}'
+  local otherbase='{"url":"https://github.com/acme/widgets/pull/5","isCrossRepository":false,"isDraft":true,"baseRefName":"dev"}'
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" "STUB_GH_LIST_JSON=[$fork,$ready,$otherbase,$own]"
+  is "publish: among foreign PRs only our own draft is reused" "$(cut -f2 "$d/state/prs")" "https://github.com/acme/widgets/pull/9"
+  local k
+  for k in fork ready otherbase; do
+    _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" "STUB_GH_LIST_JSON=[${!k}]"
+    is "publish: a $k PR is not adopted, a new draft is created" "$(grep -c '^pr create' "$d/gh-calls")" "1"
+    is "publish: ...and the row is the new PR" "$(cut -f2 "$d/state/prs")" "https://github.com/acme/widgets/pull/7"
+  done
+
   # unreadable ledger: refused before anything is pushed; the old rows survive
   mkdir -p "$d/state"; printf 'old\tu\tpass\n' > "$d/state/prs"; chmod 000 "$d/state/prs"
   if [[ ! -r "$d/state/prs" ]]; then
@@ -185,6 +232,9 @@ test_publish() {
       || bad "publish: kv_set_row fails when it cannot read the old rows" "rc=0"
     chmod 600 "$d/state/prs"
     is "publish: the old rows survive" "$(cat "$d/state/prs")" "old${t}u${t}pass"
+  else
+    skip "publish: unreadable-ledger checks (refused before push, kv_set_row fails, old rows survive)" \
+         "chmod 000 does not hide a file from this user (root?)"
   fi
   rm -rf "$d/state"
 
@@ -201,6 +251,12 @@ test_publish() {
   [[ ! -e "$d/leak" ]] && ok "publish: nothing in the clone's config ran" || bad "publish: nothing in the clone's config ran" "leak exists"
   is "publish: the push went to the explicit URL, not a rewritten one" \
      "$(grep ' push ' "$d/git-calls" | grep -c 'https://github.com/acme/widgets.git refs/heads/meute/t-1:')" "1"
+  # what a real git push would see (real `git config --list` under the push's own -c and env)
+  hasnt "publish: the push's config has no insteadOf from the clone" "$(cat "$d/push-config")" "example.invalid"
+  hasnt "publish: the push's config has no proxy from the clone" "$(cat "$d/push-config")" "127.0.0.1:9"
+  hasnt "publish: the push's config has no clone credential helper" "$(cat "$d/push-config")" "/leak"
+  has "publish: the push's config has only the fixed credential helper" "$(cat "$d/push-config")" "credential.helper=!gh auth git-credential"
+  hasnt "publish: no config file at all is read from the clone" "$(cat "$d/push-config")" "$c/.git"
   hasnt "publish: the push ran outside the clone" "$(cat "$d/git-push-env")" "cwd=$c"
   # branch gone but a tag of the same name exists: the tag must not be pushed
   ( cd "$c" && "$real" checkout -q --detach && "$real" branch -q -D meute/t-1 && "$real" tag meute/t-1 )
@@ -208,6 +264,28 @@ test_publish() {
   [[ "$PUB_RC" != 0 && ! -s "$d/gh-calls" && ! -e "$d/git-push-env" ]] \
     && ok "publish: a tag with the branch's name is never pushed" \
     || bad "publish: a tag with the branch's name is never pushed" "rc=$PUB_RC"
+
+  # relative clone path, resolved by the caller's cwd
+  : > "$d/git-calls"
+  PUB_OUT="$(cd "$d" && env STUB_DIR="$d" PATH="$d/bin:$PATH" bash -c 'source "$1"; publish_run ./clone acme/widgets meute/t-1 main t "$2" "$3"' _ \
+    "$REPO/lib/publish.sh" "$d/body.md" "$d/state/prs" 2>/dev/null)"; PUB_RC=$?
+  has "publish: a relative clone path is made absolute for the fetch" "$(grep '^fetch ' "$d/git-calls")" "-- $d/clone refs/heads"
+  rm -rf "$d/state"
+
+  # branch == base would fast-forward the default branch: refused before any git call
+  : > "$d/git-calls"
+  PATH="$d/bin:$PATH" STUB_DIR="$d" bash -c 'source "$1"; publish_run "$4" acme/widgets main main t "$2" "$3"' _ \
+    "$REPO/lib/publish.sh" "$d/body.md" "$d/state/prs" "$d/clone" 2>/dev/null
+  [[ $? != 0 && ! -s "$d/git-calls" ]] && ok "publish: branch equal to base is refused before any git call" \
+    || bad "publish: branch equal to base is refused before any git call" "git was called"
+
+  # a symlinked body could leak any file the publisher can read
+  printf 'SECRET\n' > "$d/secret"; ln -sf "$d/secret" "$d/body-link.md"
+  : > "$d/git-calls"; : > "$d/gh-calls"
+  PATH="$d/bin:$PATH" STUB_DIR="$d" bash -c 'source "$1"; publish_run "$4" acme/widgets meute/t-1 main t "$2" "$3"' _ \
+    "$REPO/lib/publish.sh" "$d/body-link.md" "$d/state/prs" "$d/clone" 2>/dev/null
+  [[ $? != 0 && ! -s "$d/git-calls" && ! -s "$d/gh-calls" ]] && ok "publish: a symlinked body file is refused before any call" \
+    || bad "publish: a symlinked body file is refused before any call" "ran"
 
   # --- argument validation: nothing runs ---
   : > "$d/git-calls"
@@ -224,10 +302,14 @@ test_publish() {
 # The invariant that replaces PRP-001's "never push": exactly one git push in
 # bin/ and lib/, in lib/publish.sh, and nothing merges or calls it yet.
 test_publish_invariants() {
-  local pushes merges callers
+  local pushes merges callers hits
   pushes="$(grep -rnE 'git( -c [^ ]+)* push|push --no-verify' "$REPO/bin" "$REPO/lib" -I 2>/dev/null \
             | grep -v '__pycache__' | grep -vE '^[^:]+:[0-9]+:\s*#' | cut -d: -f1)"
   is "publish: exactly one git push in bin/ and lib/, in lib/publish.sh" "$pushes" "$REPO/lib/publish.sh"
+  # the plan's exact grep: every hit outside lib/publish.sh must be a comment
+  hits="$(grep -rnI 'git push\|pr merge' "$REPO/bin" "$REPO/lib" 2>/dev/null | grep -v '__pycache__' \
+          | grep -vE '^[^:]+:[0-9]+:\s*#' | grep -v "^$REPO/lib/publish.sh:" || true)"
+  is "publish: the exact 'git push|pr merge' grep finds only comments outside lib/publish.sh" "$hits" ""
   merges="$(grep -rnE 'pr merge|--auto-merge|gh api[^#]*merge' "$REPO/bin" "$REPO/lib" -I 2>/dev/null \
             | grep -v '__pycache__' | grep -vE '^[^:]+:[0-9]+:\s*#' || true)"
   is "publish: no code in bin/ or lib/ merges a PR" "$merges" ""
