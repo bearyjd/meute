@@ -189,17 +189,19 @@ codex_sandbox() {
 # `git add -A`). The runtime is a parameter for the same reason -- it decides
 # the sandbox above, and it comes from the entry, never from the environment.
 #
-# The prompt is still an argument here, so it is readable in
-# /proc/<pid>/cmdline. codex appends whatever is on stdin to a prompt given
-# this way, so the caller must give it an empty one.
+# The prompt is not an argument: `codex exec` reads its instructions from
+# stdin when none is given, so (as with claude) it stays out of
+# /proc/<pid>/cmdline. The caller feeds $prompt_file on stdin. An empty prompt
+# file is refused here (return 1, empty argv) rather than run: codex would
+# wait on, or act on, an empty stdin.
 engine_argv_codex() {
   local prompt_file="$1" workdir="$2" last_message="$3" runtime="${4:-host}"
-  ENGINE_ARGV_ENGINE="codex"
+  ENGINE_ARGV_ENGINE="codex"; ENGINE_ARGV=()
+  [[ -s "$prompt_file" ]] || return 1
   local sandbox; sandbox="$(codex_sandbox "$runtime" "${WRITES_CODE:-0}")"
   ENGINE_ARGV=( codex exec --json -o "$last_message" -s "$sandbox"
                 -c approval_policy="never" --cd "$workdir" --skip-git-repo-check )
   [[ -n "${MEUTE_CODEX_MODEL:-}" ]] && ENGINE_ARGV+=( -m "${MEUTE_CODEX_MODEL}" )
-  ENGINE_ARGV+=( "$(cat "$prompt_file")" )
   return 0
 }
 

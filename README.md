@@ -1616,16 +1616,11 @@ the host and `-s danger-full-access` inside a container, where the container is
 the boundary, and the final message is read from `-o` rather than a JSON envelope. Set
 `MEUTE_CODEX_MODEL` to pin a model.
 
-The two differ in who can read the prompt. `claude` gets it on stdin, on the
-host and in a container (`podman run -i`), so it is not on the engine's or
-podman's command line. If `MEUTE_PODMAN` names a wrapper, it must pass stdin
-through to `podman run` unchanged: one that closes it fails the run, and one
-that reads part of it hands claude a cut-off prompt that can still look like a
-successful run. Neither that nor the default `distrobox-host-exec` route has been
-tried. `codex` still gets the prompt as an argument: while a codex run is live,
-anyone who can see that process's arguments (by default every local user; not
-one in a separate PID namespace, or under `hidepid`) can read the whole prompt,
-including the repository's `spec`, ticket notes and issue text, in `ps` or
-`/proc/<pid>/cmdline`. Under `runtime: container` it is on the
-`podman run` command line too. For either engine, the short-lived step that
+Both engines get the prompt on stdin, on the host and in a container
+(`podman run -i`), so it is not on the engine's or podman's command line. If
+`MEUTE_PODMAN` names a wrapper, it must pass stdin through to `podman run`
+unchanged: one that closes it fails the run, and one that reads part of it
+hands the engine a cut-off prompt that can still look like a successful run.
+Neither that nor the default `distrobox-host-exec` route has been tried. An
+empty rendered prompt is refused rather than run. For either engine, the short-lived step that
 renders the template still takes those values as arguments.
