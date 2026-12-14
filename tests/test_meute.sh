@@ -41,6 +41,7 @@ hasnt(){ [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1" "[$2] unexpectedly contains
 skip() { printf '  skip  %s\n        %s\n' "$1" "$2"; }
 
 source "$REPO/tests/test_resilience.sh"
+source "$REPO/tests/test_codex_stdin.sh"
 
 meute() { "$FIXTURE/bin/meute" "$@"; }
 report() { python3 "$REPO/lib/report.py" "$@"; }
@@ -5520,8 +5521,9 @@ test_p2_engine_argv() {
            WRITES_CODE=1 MEUTE_CODEX_MODEL= engine_argv_codex "$root/prompt" /work /out/codex-last
            printf '%s\n' "${ENGINE_ARGV[@]}" )"
   is  "engine argv: codex is the command"        "$(head -1 <<< "$argv")" "codex"
-  # codex still takes it as an argument, so it is still readable in /proc.
-  is  "engine argv: codex takes the prompt as its last argument" "$(tail -1 <<< "$argv")" "do the thing"
+  # The prompt goes on stdin, so it is not in /proc/<pid>/cmdline.
+  hasnt "engine argv: codex takes no prompt as an argument" "$argv" "do the thing"
+  is  "engine argv: ...the last argument is a flag value" "$(tail -1 <<< "$argv")" "--skip-git-repo-check"
   has "engine argv: the workdir is a parameter"  "$argv" "/work"
   has "engine argv: so is the final-message file" "$argv" "/out/codex-last"
   has "engine argv: a writing tier gets workspace-write" "$argv" "workspace-write"
@@ -5799,14 +5801,13 @@ STUB
   is  "prompt stdin (container): the caller's stdin never reaches podman run" \
       "$(wc -c < "$croot/stub/leak")" "0"
 
-  # codex takes the prompt as an argument and appends anything on stdin to it,
-  # so it is given nothing there -- least of all the runner's own stdin.
+  # codex reads the prompt on stdin, as claude does, and never the caller's.
   printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$root/tasks/t.md"
   cat > "$root/stub/codex" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$1" == "login" ]]; then printf 'Logged in using ChatGPT\n'; exit 0; fi
 cat > "$(dirname "$0")/codex-stdin"
-printf '%s\n' "${@: -1}" > "$(dirname "$0")/codex-prompt"
+printf '%s\n' "$@" > "$(dirname "$0")/codex-args"
 while (( $# )); do [[ "$1" != -o ]] || printf '## Summary\nstub ran\n' > "$2"; shift; done
 STUB
   chmod +x "$root/stub/codex"
@@ -5814,10 +5815,10 @@ STUB
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 MEUTE_CODEX_QUOTA_CMD='echo 100' \
          "$root/bin/run.sh" daily --engine codex 2>&1 <<< 'CALLER-STDIN')"
   has "prompt stdin (codex host): the run completes" "$out" "status=ok"
-  is  "prompt stdin (codex host): the prompt is still its argument" \
-      "$(cat "$root/stub/codex-prompt" 2>/dev/null)" "PROMPT-CODEX lk"
-  is  "prompt stdin (codex host): and its stdin is empty" \
-      "$(wc -c < "$root/stub/codex-stdin" 2>/dev/null)" "0"
+  is  "prompt stdin (codex host): the prompt is not in its argv" \
+      "$(grep -c 'PROMPT-CODEX' "$root/stub/codex-args" 2>/dev/null)" "0"
+  is  "prompt stdin (codex host): the prompt is its stdin, not the caller's" \
+      "$(cat "$root/stub/codex-stdin" 2>/dev/null)" "PROMPT-CODEX lk"
 
   printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$croot/tasks/audit-security.md"
   : > "$croot/state/cursor"
@@ -5825,10 +5826,12 @@ STUB
          MEUTE_CODEX_QUOTA_CMD='echo 100' \
          "$croot/bin/run.sh" daily --repo netlens --engine codex 2>&1 <<< 'CALLER-STDIN')"
   has "prompt stdin (codex container): the run completes" "$out" "status=ok"
-  is  "prompt stdin (codex container): the prompt is still its argument" \
-      "$(grep -cx 'PROMPT-CODEX netlens' "$croot/stub/args")" "1"
-  is  "prompt stdin (codex container): and its stdin is empty" \
-      "$(wc -c < "$croot/stub/stdin" 2>/dev/null)" "0"
+  is  "prompt stdin (codex container): podman run is given -i" \
+      "$(cat "$croot/stub/attached" 2>/dev/null)" "1"
+  is  "prompt stdin (codex container): none of it is in the podman command" \
+      "$(grep -c 'PROMPT-CODEX' "$croot/stub/args" 2>/dev/null)" "0"
+  is  "prompt stdin (codex container): the prompt reaches the container" \
+      "$(cat "$croot/stub/stdin" 2>/dev/null)" "PROMPT-CODEX netlens"
   is  "prompt stdin (codex container): the preflight attaches no stdin" \
       "$(cat "$croot/stub/preflight-attached" 2>/dev/null)" "0"
 }
@@ -6842,6 +6845,7 @@ test_doctor_manifest_ignored
 test_p4_doctor_containers
 test_p2_container_argv
 test_p2_engine_argv
+test_codex_prompt_stdin
 test_p2_scratch_clone
 test_p2_scratch_import
 test_p2_fail_closed
