@@ -1607,7 +1607,9 @@ row (`stage=review`, branch, base, build report, engine); a build that
 committed nothing writes none. `review: true` requires a `tier3-review` tier, and
 a ticket with a row is left queued rather than retired. Nothing reads these rows
 yet: the review stage is not built, and a stage entry is still aborted by the
-runner.
+runner. Once a row exists, each weekly fire therefore selects that ticket's
+stage entry and logs it as an aborted error until the review stage is built.
+A build whose engine did not finish ok writes no row and the ticket is rebuilt.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

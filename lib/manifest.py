@@ -613,6 +613,11 @@ def checked_ticket(where: str, ticket: dict) -> None:
     """
     if "network" in ticket:
         raise ManifestError(f"{where}.network: network is a tier key only")
+    if "review" in ticket:
+        raise ManifestError(f"{where}.review: set per repo, in a repos: entry")
+    # state/stages is tab-separated, one row per line.
+    if any(ord(char) < 32 or ord(char) == 127 for char in str(ticket.get("id", ""))):
+        raise ManifestError(f"{where}.id: must not contain control characters")
     if "review_engine" in ticket:
         raise ManifestError(
             f"{where}.review_engine: not a field - the review engine is derived from engine")
@@ -870,7 +875,9 @@ def build_queue(data: dict, slot: str, root: str) -> list:
                 entry = build_entry(kind, project, task_name, task, tier_name,
                                     tiers[tier_name], defaults, root)
                 if task.get("requires_specced_ticket"):
-                    for item in expand_tickets(entry, project, stages, tiers, want_specced=True):
+                    for item in expand_tickets(
+                            entry, project, stages if kind == "personal" else {}, tiers,
+                            want_specced=True):
                         (in_flight if item["stage_entry"] else fresh).append(item)
                 elif task.get("requires_candidate_ticket"):
                     fresh.extend(expand_tickets(entry, project, stages, tiers, want_specced=False))

@@ -21,7 +21,12 @@ stages_write_fixture() {
 if [[ "$1" == "auth" ]]; then printf '{"loggedIn":true,"subscriptionType":"max","authMethod":"stub"}\n'; exit 0; fi
 here="$(dirname "${BASH_SOURCE[0]}")"
 edit="$(cat "$here/edit")"
+mode="$(cat "$here/mode" 2>/dev/null)"
+[[ "$mode" != detach ]] || git checkout -q --detach
 [[ -z "$edit" ]] || printf 'changed by the stub\n' >> "$edit"
+if [[ "$mode" == fail ]]; then
+  jq -n '{is_error:true,result:"engine failed",total_cost_usd:0.01,num_turns:1}'; exit 1
+fi
 jq -n '{is_error:false,result:"## Summary\nstub ran",total_cost_usd:0.01,num_turns:1}'
 STUB
   chmod +x "$root/stub/claude"
@@ -58,9 +63,10 @@ yaml.safe_dump({
 PY
 }
 
-stages_write_run() { # root edit-file-or-empty
+stages_write_run() { # root edit-file-or-empty [mode]
   local root="$1"
   printf '%s\n' "$2" > "$root/stub/edit"
+  printf '%s\n' "${3:-}" > "$root/stub/mode"
   env PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly --repo r --task t 2>&1
 }
 
@@ -169,7 +175,32 @@ test_stages_write() {
   # Only a tier-3 ticket task writes the row.
   root="$base/candidate"; stages_write_fixture "$root" true candidate
   stages_write_run "$root" f.txt >/dev/null
-  has "stages write: candidate task committed" "$(tail -1 "$root/state/log")" "commit="
+  has "stages write: candidate task committed" "$(tail -1 "$root/state/log")" "status=ok"
+  [[ "$(tail -1 "$root/state/log")" =~ commit=[0-9a-f]{7,} ]] \
+    && ok "stages write: candidate task made a real commit" || bad "stages write: candidate task made a real commit" "$(tail -1 "$root/state/log")"
   [[ -e "$root/state/stages" ]] && bad "stages write: a non-tier-3 ticket task writes no row" "$(cat "$root/state/stages")" \
     || ok "stages write: a non-tier-3 ticket task writes no row"
+
+  # An engine that failed after touching files: main keeps the ticket queued
+  # to be rebuilt, so no row may send the broken branch to review.
+  root="$base/failed"; stages_write_fixture "$root" true
+  stages_write_run "$root" f.txt fail >/dev/null
+  has "stages write: failed engine is logged as an error" "$(tail -1 "$root/state/log")" "status=error"
+  [[ -e "$root/state/stages" ]] && bad "stages write: a failed build leaves no row" "$(cat "$root/state/stages")" \
+    || ok "stages write: a failed build leaves no row"
+
+  # An engine that detached HEAD: the scratch branch never got the commit.
+  root="$base/detached"; stages_write_fixture "$root" true
+  stages_write_run "$root" f.txt detach >/dev/null
+  [[ -e "$root/state/stages" ]] && bad "stages write: a branch without the commit leaves no row" "$(cat "$root/state/stages")" \
+    || ok "stages write: a branch without the commit leaves no row"
+
+  # A community entry that shares a repo's name never reads that repo's row.
+  root="$base/val"
+  mkdir -p "$root/state"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc\treports/x.md\tclaude\n' > "$root/state/stages"
+  yaml_edit "$root/repos.yaml" "$root/same.yaml" \
+    'c = d["community"][0]; c["name"] = "netlens"; c["tasks"] = ["draft-ticket"]; c["tickets"] = [{"id": "NL-14", "title": "t", "specced": True}]'
+  is  "stages write: a same-named community entry is not turned into a review stage" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/same.yaml" weekly 2>&1 | jq -sr 'map(select(.kind=="community" and .ticket_id=="NL-14"))[0].stage_entry')" "false"
 }

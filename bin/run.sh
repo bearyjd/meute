@@ -804,12 +804,18 @@ run_entry() {
   local ticket_id; ticket_id="$(jq -r '.ticket_id' <<< "$entry")"
   local row_written=0 row_branch="$BRANCH"
   if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
-        && "$committed" != "-" && "$committed" != "none" ]]; then
+        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" \
+        && "$ticket_id" != *[[:cntrl:]]* ]]; then
     if (( CONTAINER_MODE )); then
       [[ "$imported" == "aside" ]] && row_branch="$SCRATCH_IMPORT_REF"
       [[ -n "$imported" ]] || row_branch=""
     fi
-    if [[ -n "$row_branch" ]]; then
+    # The ref must hold the new commit: an engine that detached HEAD leaves
+    # the branch at the base, and host cleanup deletes it.
+    local row_at=""
+    [[ -z "$row_branch" ]] \
+      || row_at="$(git -C "$REPO_PATH" rev-parse --verify -q "${row_branch}^{commit}" 2>/dev/null)" || row_at=""
+    if [[ -n "$row_at" && "$row_at" != "$BASE_SHA" ]]; then
       kv_set_row "${STATE_DIR}/stages" "${repo}/${ticket_id}" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine"
       row_written=1
     fi
