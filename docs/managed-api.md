@@ -135,6 +135,14 @@ backup, upgrade and rollback.
   unit that is gone or belongs to a different invocation is final: it is
   logged and never reset. None of this changes the stopped result. Recovery's
   messages go to the listener's stderr prefixed `managed-recover:`.
+- The same retirement applies to the other terminal runs that can leave a
+  `failed` unit: a run that ended `finished` with a non-zero `exit_code` (for
+  example 11, the runner lock), and an `unconfirmed` run, such as one killed
+  out of band, once it is reconciled. The unit must be the invocation the run
+  recorded. A run that is still `launching`, `running` or `stopping`, or
+  `unconfirmed` and not yet reconciled, is never touched. A clean exit leaves no
+  failed unit and creates no obligation. Runs that ended before this change are
+  not retired retroactively.
 - A stop of a **launching** run that was never admitted (no invocation or
   cgroup, same boot and machine) is closed directly as `stopped` with
   `proof.evidence = "admission-closed"` and no fleet hold: leaving `launching`
@@ -203,7 +211,7 @@ A run object has: `id`, `origin`, `slot`, `phase` (`launching`, `running`,
 `exit_code`, `reason`, `proof`, `reconciliation`, `fleet_hold`,
 `scratch_cleanup_pending`, `retire_pending` and `can_stop`. `retire_pending`
 is true while Meute still owes a reset of the run's `failed` systemd unit
-after a stop (see Stopping); a client can show it as an unretired unit.
+after a stop, a failed finish or a reconcile (see Stopping); a client can show it as an unretired unit.
 
 ### Budget
 

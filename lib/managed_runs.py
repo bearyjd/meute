@@ -723,8 +723,9 @@ def reconcile(db, run_id, operator, key):
         if reconciliation(row) is None:
             proof = drained_evidence(row)
             record = {"operator": operator, "evidence": proof, "observed_at": int(time.time())}
-            db.execute("""UPDATE runs SET reconciliation=?, launch_hash=NULL, scratch_pending=1
-                          WHERE id=?""", (json.dumps(record), run_id))
+            db.execute("""UPDATE runs SET reconciliation=?, launch_hash=NULL, scratch_pending=1,
+                          retire_pending=? WHERE id=?""",
+                       (json.dumps(record), int(bool(row["invocation"])), run_id))
         db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, run_id, run_id))
     return view(run_row(db, run_id))
 
@@ -771,18 +772,25 @@ def reset_failed(name):
 
 
 def retire_unit(row):
-    """Reset the exact unit of one stopped run; returns a short outcome word.
+    """Reset the exact unit of one terminal run; returns a short outcome word.
 
-    Only called once the stop proof is durable. The name comes from a validated
-    run id and nothing is reset unless the unit is the same invocation that the
-    proof recorded and is not running.
+    Only called once the run's outcome is durable: a stop proof, a finished
+    non-zero exit, or a reconciled unconfirmed run. The name comes from a
+    validated run id and nothing is reset unless the unit is the same
+    invocation the run recorded and is not running.
     """
     name = run_unit(row)
-    proof = json.loads(row["proof"]) if row["proof"] else {}
-    invocation = proof.get("invocation") if isinstance(proof, dict) else None
+    if row["phase"] == "stopped":
+        proof = json.loads(row["proof"]) if row["proof"] else {}
+        invocation = proof.get("invocation") if isinstance(proof, dict) else None
+    elif row["phase"] == "finished" or (row["phase"] == "unconfirmed"
+                                        and reconciliation(row) is not None):
+        invocation = row["invocation"]
+    else:
+        return "unit-active"  # Not terminal: never ours to reset yet.
     if not invocation or invocation != row["invocation"]:
         return "no-invocation-proof"
-    info = show_unit(run_unit(row))
+    info = show_unit(name)
     if info.get("LoadState") == "not-found":
         return "gone"
     if info.get("InvocationID") != invocation:
@@ -800,9 +808,13 @@ FINAL_RETIRE_OUTCOMES = {"retired", "gone", "invocation-changed", "no-invocation
 
 def retire_failed_units(db, *, only=None):
     for row in db.execute("""SELECT * FROM runs WHERE retire_pending=1
-                             AND phase='stopped' AND proof IS NOT NULL AND (id=? OR ? IS NULL)""",
-                          (only, only)).fetchall():
+                             AND phase IN ('stopped', 'finished', 'unconfirmed')
+                             AND (id=? OR ? IS NULL)""", (only, only)).fetchall():
         run_id = row["id"]
+        if row["phase"] == "stopped" and row["proof"] is None:
+            continue  # A stop obligation exists only with its proof.
+        if row["phase"] == "unconfirmed" and reconciliation(row) is None:
+            continue  # Still holding the fleet; reconcile first.
         try:
             outcome = retire_unit(row)
         except Exception as exc:  # The stop outcome is final; try again next pass.
@@ -903,7 +915,9 @@ def recover_locked(db, *, only=None):
                               WHERE id=? AND phase=? AND exit_code IS ?""",
                            (phase, reason, json.dumps(proof) if proof else None,
                             int(phase in {"finished", "stopped"}),
-                            int(phase == "stopped" and proof is not None), row["id"],
+                            int((phase == "stopped" and proof is not None)
+                                or (phase == "finished" and bool(row["invocation"])
+                                    and row["exit_code"] not in (None, 0))), row["id"],
                             row["phase"], row["exit_code"]))
 
 

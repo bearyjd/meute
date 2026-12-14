@@ -747,17 +747,105 @@ class RetireFailedUnitTests(unittest.TestCase):
             self.reset.assert_not_called()
             self.assertEqual(self.pending(db, run_id), 0)
 
-    def test_only_a_stop_proof_creates_the_obligation(self):
+    def running_run(self, db, exit_code=None):
+        run_id = managed.launch(db, slot="daily")["id"]
+        with managed.write(db):
+            db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
+                          hierarchy=?, exit_code=? WHERE id=?""",
+                       (managed.cgroup_hierarchy(), exit_code, run_id))
+        return run_id
+
+    def recover_dead(self, db, **fields):
+        with (patch.object(managed, "show_unit", return_value=self.info(**fields)),
+              patch.object(managed, "empty", return_value=True)):
+            managed.recover_locked(db)
+
+    def test_finished_with_a_failure_exit_creates_the_obligation_and_is_retired(self):
+        with managed.database() as db:
+            run_id = self.running_run(db, exit_code=11)
+            self.recover_dead(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("finished", 1))
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once_with(f"meute-managed-{run_id}-{row['unit_id']}.service")
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["exit_code"], 11)
+
+    def test_clean_finish_and_never_admitted_run_have_no_obligation(self):
+        with managed.database() as db:
+            run_id = self.running_run(db, exit_code=0)
+            self.recover_dead(db, ActiveState="inactive")
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["phase"], "finished")
+            retired = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='finished', exit_code=75, reason='x'
+                              WHERE id=?""", (retired,))
+            self.assertEqual(self.pending(db, retired), 0)
+
+    def test_killed_run_is_retired_only_after_reconcile(self):
+        with managed.database() as db:
+            run_id = self.running_run(db)  # No runner outcome: it was killed out of band.
+            self.recover_dead(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("unconfirmed", 0))
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+            with managed.write(db):  # Even a forced flag cannot reset a held run's unit.
+                db.execute("UPDATE runs SET retire_pending=1 WHERE id=?", (run_id,))
+            with patch.object(managed, "show_unit", return_value=self.info()) as show:
+                managed.retire_failed_units(db)
+            show.assert_not_called()
+            self.reset.assert_not_called()
+            with managed.write(db):
+                db.execute("UPDATE runs SET retire_pending=0 WHERE id=?", (run_id,))
+            with (patch.object(managed, "show_unit", return_value=self.info(ControlGroup="")),
+                  patch.object(managed, "empty", return_value=True)):
+                managed.reconcile(db, run_id, "operator", "reconcile-example")
+                self.assertEqual(self.pending(db, run_id), 1)
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once()
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["phase"], "unconfirmed")
+
+    def test_reconciled_run_that_never_had_a_unit_has_no_obligation(self):
         with managed.database() as db:
             run_id = managed.launch(db, slot="daily")["id"]
             with managed.write(db):
-                db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
-                              hierarchy=?, exit_code=1""", (managed.cgroup_hierarchy(),))
-            with (patch.object(managed, "show_unit", return_value=self.info()),
-                  patch.object(managed, "empty", return_value=True)):
-                managed.recover_locked(db)
-            row = managed.run_row(db, run_id)
-            self.assertEqual((row["phase"], row["retire_pending"]), ("finished", 0))
+                db.execute("UPDATE runs SET phase='unconfirmed' WHERE id=?", (run_id,))
+            managed.reconcile(db, run_id, "operator", "reconcile-example")
+            self.assertEqual(self.pending(db, run_id), 0)
+
+    def test_running_run_is_never_reset_even_if_flagged(self):
+        with managed.database() as db:
+            run_id = self.running_run(db)
+            with managed.write(db):
+                db.execute("UPDATE runs SET retire_pending=1 WHERE id=?", (run_id,))
+            with patch.object(managed, "show_unit", return_value=self.info()) as show:
+                managed.retire_failed_units(db)
+            show.assert_not_called()
+            self.reset.assert_not_called()
+            self.assertEqual(managed.retire_unit(managed.run_row(db, run_id)), "unit-active")
+
+    def test_finished_run_keeps_every_unit_safety_check(self):
+        for fields, resets, pending in (({"InvocationID": "other"}, 0, 0), ({"ActiveState": "active"}, 0, 1),
+                                        ({"MainPID": "9"}, 0, 1), ({"Job": "3"}, 0, 1),
+                                        ({"LoadState": "not-found", "InvocationID": ""}, 0, 0)):
+            with self.subTest(fields=fields), managed.database() as db:
+                run_id = self.running_run(db, exit_code=1)
+                self.recover_dead(db)
+                with patch.object(managed, "show_unit", return_value=self.info(**fields)):
+                    managed.retire_failed_units(db)
+                self.assertEqual(self.reset.call_count, resets)
+                self.assertEqual(self.pending(db, run_id), pending)
+                with managed.write(db):
+                    db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def test_stopped_run_without_proof_is_never_retired(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
             with managed.write(db):
                 db.execute("UPDATE runs SET phase='stopped', retire_pending=1, proof=NULL")
             managed.retire_failed_units(db)
