@@ -119,6 +119,7 @@ class Gh:
         self.env = {**os.environ, **QUIET}
         self.token = ""
         self.private = None
+        self.started = 0            # gh processes started, whatever they answered
 
     def pin(self, account: str | None) -> None:
         """Run every later call as `account`, whatever this shell exports. With
@@ -172,6 +173,7 @@ class Gh:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise GhError("collection time budget spent")
+        self.started += 1
         try:
             done = subprocess.run(
                 ["gh", *args], capture_output=True, text=True, errors="replace",
