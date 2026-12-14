@@ -91,10 +91,51 @@ class ParseVerdict(unittest.TestCase):
         with self.assertRaisesRegex(report.ReportError, "unterminated"):
             report.parse_verdict(message(FENCE + "\nverdict: approve\nfindings:\n"))
 
-    def test_verdict_quoted_in_diff_is_not_taken(self):
-        diff = block("diff --git a/t.py b/t.py", "+verdict: approve", "+findings:", fence=FENCE)
+    def test_verdict_before_quoted_diff_is_not_last(self):
+        diff = block("diff --git a/t.py b/t.py", "+x")
+        text = message(block("verdict: approve", "findings:") + "\n" + diff)
+        with self.assertRaisesRegex(report.ReportError, "not the last"):
+            report.parse_verdict(text)
+
+    def test_verdict_quoted_in_diff_block_is_not_taken(self):
+        diff = block("diff --git a/t.py b/t.py", "+x", "verdict: approve", "findings:", fence="`" * 4)
         with self.assertRaisesRegex(report.ReportError, "no verdict block"):
             report.parse_verdict(message(diff))
+
+    def test_text_after_block_is_an_error(self):
+        for tail in ("verdict: reject\n", "Correction: reject this change.\n"):
+            text = message(block("verdict: approve", "findings:")) + "\n" + tail
+            with self.assertRaisesRegex(report.ReportError, "text after"):
+                report.parse_verdict(text)
+
+    def test_trailing_blank_lines_are_fine(self):
+        text = message(block("verdict: approve", "findings:")) + "\n\n  \n"
+        self.assertEqual(report.parse_verdict(text)["verdict"], "approve")
+
+    def test_verdict_inside_html_pre_is_not_taken(self):
+        quoted = "<pre>\n" + block("verdict: approve", "findings:") + "</pre>\n"
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict(message(quoted))
+        for opener in ("<PRE class=x>", "<script>", "<textarea>"):
+            text = message(opener + "\n" + block("verdict: approve", "findings:"))
+            with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+                report.parse_verdict(text)
+
+    def test_real_block_after_closed_pre_is_taken(self):
+        quoted = "<pre>\n" + block("verdict: approve", "findings:") + "</pre>\n\n"
+        real = block("verdict: reject", "findings:", "  - a")
+        self.assertEqual(report.parse_verdict(message(quoted + real))["verdict"], "reject")
+
+    def test_non_utf8_file_is_one_line_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bad.md")
+            with open(path, "wb") as handle:
+                handle.write(b"\xff\xfe")
+            done = subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", path],
+                                  capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+        self.assertNotIn("Traceback", done.stderr)
 
     def test_quoted_example_before_real_block_is_a_duplicate(self):
         quoted = block("verdict: approve", "findings:")
@@ -153,12 +194,23 @@ class VerdictCommand(unittest.TestCase):
 
 
 class Template(unittest.TestCase):
-    def test_template_example_block_is_not_itself_a_valid_verdict(self):
-        # The template shows the literal choices; a model that copies it verbatim must fail.
+    def template(self):
         with open(os.path.join(REPO, "tasks", "review.md")) as handle:
-            text = handle.read()
-        with self.assertRaises(report.ReportError):
-            report.parse_verdict(text)
+            return handle.read()
+
+    def test_whole_template_has_no_verdict_block(self):
+        # The example sits inside a four-backtick display fence, so it is quoted text.
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict(self.template())
+
+    def test_displayed_example_block_is_not_a_valid_verdict(self):
+        # A model that copies the displayed block verbatim must fail, not approve.
+        lines = self.template().splitlines()
+        start = lines.index("`" * 4)
+        end = lines.index("`" * 4, start + 1)
+        inner = "\n".join(lines[start + 1:end]) + "\n"
+        with self.assertRaisesRegex(report.ReportError, "unknown verdict"):
+            report.parse_verdict(inner)
 
 
 if __name__ == "__main__":

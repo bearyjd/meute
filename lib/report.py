@@ -47,6 +47,8 @@ def read(path: str) -> tuple[dict, str]:
             text = handle.read()
     except OSError as error:
         raise ReportError(f"{path}: {error.strerror}") from error
+    except UnicodeDecodeError as error:
+        raise ReportError(f"{path}: not valid UTF-8") from error
     return split_report(text)
 
 
@@ -218,18 +220,39 @@ FINDINGS_LINE_RE = re.compile(r"^findings:[ \t]*$")
 FINDING_ITEM_RE = re.compile(r"^\s*-\s+(\S.*?)\s*$")
 
 
-def fenced_blocks(text: str) -> list:
-    """Every fenced block in text, in order, as a list of body lines.
+HTML_RAW_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+
+
+def fenced_blocks(text: str) -> tuple:
+    """Every fenced block in text, in order, plus the index of the last line.
+
+    Returns (blocks, lines) where each block is (body lines, index of its
+    closing fence line) and lines is text split into lines.
 
     CommonMark rules: a fence is three or more backticks or tildes, and it is
     closed only by the same character at least as long, so a quoted diff that
-    itself contains a shorter fence does not end the block early.
+    itself contains a shorter fence does not end the block early. A line that
+    opens a raw HTML block (<pre>, <script>, <style>, <textarea>) hides
+    everything up to its closing tag, as a renderer would show it as quoted
+    text; an unclosed one hides the rest of the message.
     """
+    lines = text.splitlines()
     blocks: list = []
     fence = None
     body: list = []
-    for line in text.splitlines():
+    raw_close = None
+    for index, line in enumerate(lines):
+        if raw_close is not None:
+            if raw_close in line.lower():
+                raw_close = None
+            continue
         if fence is None:
+            raw = HTML_RAW_RE.match(line)
+            if raw:
+                closer = f"</{raw.group(1).lower()}>"
+                if closer not in line.lower():
+                    raw_close = closer
+                continue
             match = FENCE_RE.match(line)
             # A backtick fence's info string may not contain a backtick.
             if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
@@ -238,13 +261,13 @@ def fenced_blocks(text: str) -> list:
         close = FENCE_RE.match(line)
         if (close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence)
                 and not close.group(2).strip()):
-            blocks.append(body)
+            blocks.append((body, index))
             fence = None
         else:
             body.append(line)
     if fence is not None:
         raise ReportError("verdict: unterminated code fence")
-    return blocks
+    return blocks, lines
 
 
 def parse_verdict(text: str) -> dict:
@@ -252,19 +275,22 @@ def parse_verdict(text: str) -> dict:
 
     The verdict block is a fenced block whose first non-blank line is
     `verdict: <word>`. It must be the LAST fenced block, so a verdict quoted
-    inside a diff or an example earlier in the message is never taken. Two such
-    blocks is an error, not a choice.
+    inside a diff or an example earlier in the message is never taken, and
+    nothing but blank lines may follow its closing fence. Two such blocks is an
+    error, not a choice.
     """
-    blocks = fenced_blocks(text)
+    blocks, all_lines = fenced_blocks(text)
     candidates = [b for b in blocks
-                  if next((ln for ln in b if ln.strip()), "").startswith("verdict:")]
+                  if next((ln for ln in b[0] if ln.strip()), "").startswith("verdict:")]
     if not candidates:
         raise ReportError("verdict: no verdict block")
     if len(candidates) > 1:
         raise ReportError("verdict: more than one verdict block")
-    block = candidates[0]
-    if blocks[-1] is not block:
+    block, end = candidates[0]
+    if blocks[-1][0] is not block:
         raise ReportError("verdict: the verdict block is not the last fenced block")
+    if any(ln.strip() for ln in all_lines[end + 1:]):
+        raise ReportError("verdict: text after the verdict block")
     lines = [ln for ln in block if ln.strip()]
     match = VERDICT_LINE_RE.match(lines[0])
     word = match.group(1) if match else ""
