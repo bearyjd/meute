@@ -223,6 +223,18 @@ FINDING_ITEM_RE = re.compile(r"^\s*-\s+(\S.*?)\s*$")
 HTML_RAW_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
 
 
+def _comment_state(line: str, inside: bool) -> bool:
+    """Whether an HTML comment is still open after line, given the state before it."""
+    pos = 0
+    while True:
+        token = "-->" if inside else "<!--"
+        found = line.find(token, pos)
+        if found == -1:
+            return inside
+        inside = not inside
+        pos = found + len(token)
+
+
 def fenced_blocks(text: str) -> tuple:
     """Every fenced block in text, in order, plus the index of the last line.
 
@@ -234,17 +246,23 @@ def fenced_blocks(text: str) -> tuple:
     itself contains a shorter fence does not end the block early. A line that
     opens a raw HTML block (<pre>, <script>, <style>, <textarea>) hides
     everything up to its closing tag, as a renderer would show it as quoted
-    text; an unclosed one hides the rest of the message.
+    text; an unclosed one hides the rest of the message. An HTML comment
+    (<!-- ... -->) outside a fence hides what it spans the same way.
     """
-    lines = text.splitlines()
+    # CommonMark breaks lines only on \n, \r and \r\n, not on U+2028 and friends.
+    lines = re.split(r"\r\n|\r|\n", text)
     blocks: list = []
     fence = None
     body: list = []
     raw_close = None
+    in_comment = False
     for index, line in enumerate(lines):
         if raw_close is not None:
             if raw_close in line.lower():
                 raw_close = None
+            continue
+        if fence is None and in_comment:
+            in_comment = _comment_state(line, True)
             continue
         if fence is None:
             raw = HTML_RAW_RE.match(line)
@@ -257,6 +275,8 @@ def fenced_blocks(text: str) -> tuple:
             # A backtick fence's info string may not contain a backtick.
             if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
                 fence, body = match.group(1), []
+            else:
+                in_comment = _comment_state(line, False)
             continue
         close = FENCE_RE.match(line)
         if (close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence)
@@ -311,7 +331,9 @@ def parse_verdict(text: str) -> dict:
 
 
 def cmd_verdict(args: list) -> int:
-    _, body = read(args[0])
+    meta, body = read(args[0])
+    if meta.get("status") not in (None, "ok") or body.lstrip().startswith(FAILED_MARKER):
+        raise ReportError("verdict: the run did not produce a report")
     print(json.dumps(parse_verdict(body)))
     return 0
 

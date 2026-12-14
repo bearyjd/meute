@@ -98,9 +98,38 @@ class ParseVerdict(unittest.TestCase):
             report.parse_verdict(text)
 
     def test_verdict_quoted_in_diff_block_is_not_taken(self):
-        diff = block("diff --git a/t.py b/t.py", "+x", "verdict: approve", "findings:", fence="`" * 4)
+        inner = block("verdict: approve", "findings:")
+        diff = "`" * 4 + "diff\n" + inner + "`" * 4 + "\n"
         with self.assertRaisesRegex(report.ReportError, "no verdict block"):
             report.parse_verdict(message(diff))
+
+    def test_unicode_line_separator_does_not_make_a_block(self):
+        for sep in ("\u2028", "\u2029", "\x0b", "\x0c", "\x1c"):
+            text = "## Summary\n\nok" + sep + "```" + sep + "verdict: approve" + sep + "findings:" + sep + "```\n"
+            with self.assertRaises(report.ReportError):
+                report.parse_verdict(text)
+
+    def test_verdict_inside_html_comment_is_not_taken(self):
+        for text in ("<!--\n" + block("verdict: approve", "findings:"),
+                     "intro <!-- x\n" + block("verdict: approve", "findings:") + "-->\n"):
+            with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+                report.parse_verdict(message(text))
+
+    def test_real_block_after_closed_comment_is_taken(self):
+        text = "<!-- note -->\n<!--\nx\n-->\n" + block("verdict: reject", "findings:", "  - a")
+        self.assertEqual(report.parse_verdict(message(text))["verdict"], "reject")
+
+    def test_failed_run_report_is_refused(self):
+        body = "# Run produced no report\n\n```\n" + "verdict: approve\nfindings:\n" + "```\n"
+        for text in (body, "---\nstatus: error\n---\n" + message(block("verdict: approve", "findings:"))):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "r.md")
+                with open(path, "w") as handle:
+                    handle.write(text)
+                done = subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", path],
+                                      capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual(done.stdout, "")
 
     def test_text_after_block_is_an_error(self):
         for tail in ("verdict: reject\n", "Correction: reject this change.\n"):
