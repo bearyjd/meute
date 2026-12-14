@@ -259,6 +259,9 @@ UNIT
     note "wrote ${unit_dir}/meute-${slot}.{service,timer}"
   done
   timers_write_health "$unit_dir" "$path_line"
+  # health's anchor for "never fired" where the unit files are out of reach (#92).
+  # Best effort: a state/ that cannot be written must not fail the install.
+  { date +%s > "${STATE_DIR}/timers-armed"; } 2>/dev/null || note "install-timers: could not write ${STATE_DIR}/timers-armed"
   local armed=(daily weekly health) timers=(meute-daily.timer meute-weekly.timer meute-health.timer)
   if [[ -n "$scan_calendar" ]]; then
     timers_write_scan "$unit_dir" "$path_line" "$scan_calendar"

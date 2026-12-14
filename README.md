@@ -1183,7 +1183,8 @@ runners, linters, scanners) may have output options of their own.
 - `reports/<repo>/<task>-<date>.md` — the report, with a metadata header
 - `state/log` — one line per invocation, including every skip
 - `state/cursor` — round-robin position and lens rotation counters
-- `state/scan.json` — what [`meute scan`](#scanning-open-issues-and-prs) has seen
+- `state/scan.json` — what [`meute scan`](#scanning-open-issues-and-prs) has seen; its `last_ok` is the last successful scan, which `meute health` reads wherever HOME points
+- `state/timers-armed` — when `install-timers` last ran: `meute health` counts "never fired" and "never succeeded" from it when the timer unit files are out of reach
 
 ```
 2026-08-28T15:22:54-04:00	week=2026-35	slot=weekly	status=ok	kind=personal
