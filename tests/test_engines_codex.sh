@@ -2,13 +2,13 @@
 # is/has/hasnt/ok/bad, $REPO and $FIXTURE. Fixtures are inline JSONL: the shapes
 # are from codex's documented `exec --json` event stream, not a live failure.
 
-# $1 name, $2 JSONL ('' = no stdout), $3 last message ('' = none), $4 stderr
+# $1 name, $2 JSONL ('' = no stdout), $3 last message ('' = none), $4 stderr, $5 exit status
 codex_case() {
   local d="$FIXTURE/codex-adapter/$1"
   mkdir -p "$d"
   printf '%s' "$2" > "$d/out"; printf '%s' "$3" > "$d/last"; printf '%s' "$4" > "$d/err"
   CODEX_LAST="$d/last"
-  extract_codex "$d/out" "$d/err" || true
+  extract_codex "$d/out" "$d/err" "${5:-0}" || true
 }
 
 test_engines_codex() {
@@ -47,6 +47,56 @@ test_engines_codex() {
 ' '' ''
   is "codex: a bare error event with the 429 retry wording flags the hold" "$RATE_LIMITED" "1"
 
+  codex_case limit-http '{"type":"error","message":"HTTP 429: quota exceeded"}
+' '' ''
+  is "codex: an explicit HTTP 429 error event flags the hold" "$RATE_LIMITED" "1"
+  codex_case limit-nested '{"type":"error","error":{"message":"You'\''ve hit your usage limit."}}
+' '' ''
+  is  "codex: a nested error.message is read" "$RATE_LIMITED" "1"
+  codex_case nested-401 '{"type":"error","error":{"message":"401 Unauthorized"}}
+' '' ''
+  has "codex: nested error.message is the detail" "$ENGINE_DETAIL" "401 Unauthorized"
+  is  "codex: ...and a 401 is no hold" "$RATE_LIMITED" "0"
+  codex_case failed-empty-msg '{"type":"turn.failed","error":{"message":""},"message":"top level boom"}
+' '' ''
+  has "codex: an empty .error.message does not mask a top-level .message" "$ENGINE_DETAIL" "top level boom"
+
+  # False-positive guards: the quota phrase must BEGIN the message.
+  codex_case quote-503 '{"type":"turn.failed","error":{"message":"503 Service Unavailable: upstream body says 429 Too Many Requests"}}
+' '' ''
+  is "codex: a 503 quoting 429 Too Many Requests is no hold" "$RATE_LIMITED" "0"
+  codex_case quote-401 '{"type":"turn.failed","error":{"message":"401 Unauthorized: usage_limit_reached"}}
+' '' ''
+  is "codex: a 401 quoting usage_limit_reached is no hold" "$RATE_LIMITED" "0"
+  codex_case quote-hit '{"type":"error","message":"503 upstream: You'\''ve hit your usage limit"}
+' '' ''
+  is "codex: a 5xx quoting the usage-limit wording is no hold" "$RATE_LIMITED" "0"
+
+  # An old retried 429 is never the hold's source.
+  codex_case early-429 '{"type":"error","message":"429 Too Many Requests"}
+{"type":"turn.completed","usage":{}}
+{"type":"turn.completed","usage":{}}
+' '' ''
+  is "codex: early recovered 429 then no final message (timeout): error" "$ENGINE_STATUS" "error"
+  is "codex: ...but no hold" "$RATE_LIMITED" "0"
+  codex_case early-429-failed '{"type":"error","message":"429 Too Many Requests"}
+{"type":"turn.started"}
+{"type":"turn.failed","error":{"message":""}}
+' '' ''
+  is  "codex: a turn.failed with no message does not borrow an older 429 for the hold" "$RATE_LIMITED" "0"
+  has "codex: ...though the older text can serve as detail" "$ENGINE_DETAIL" "429 Too Many Requests"
+
+  # Nonzero exit, partial final message, terminal error event, no turn.failed.
+  codex_case rc-terminal '{"type":"turn.completed","usage":{}}
+{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}
+' 'partial' '' 1
+  is  "codex: rc!=0 with a terminal 429 error is an error" "$ENGINE_STATUS" "error"
+  is  "codex: ...and holds" "$RATE_LIMITED" "1"
+  has "codex: ...with the CLI detail" "$ENGINE_DETAIL" "exceeded retry limit"
+  codex_case rc-terminal-0 '{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}
+' 'fine' '' 0
+  is "codex: the same terminal error with rc 0 and a final message stays ok" "$ENGINE_STATUS:$RATE_LIMITED" "ok:0"
+
   codex_case failed-with-message '{"type":"turn.failed","error":{"message":"boom"}}
 ' 'half done' ''
   is  "codex: turn.failed beats a written last message" "$ENGINE_STATUS" "error"
@@ -81,6 +131,9 @@ hit your usage limit (stderr is never trusted)'
 [1,2]
 " '' ''
   is    "codex: garbage lines are tolerated" "$ENGINE_STATUS" "error"
+  local probe
+  probe="$(bash -c 'set -Eeuo pipefail; source "$1"; CODEX_LAST="$2/last"; extract_codex "$2/out" "$2/err" 0 && echo no; echo "survived:$ENGINE_STATUS"' _ "$REPO/lib/engines.sh" "$root/garbage" 2>&1 || true)"
+  has   "codex: garbage under set -Eeuo pipefail survives to the end" "$probe" "survived:error"
   has   "codex: ...and the real error still surfaces" "$ENGINE_DETAIL" "bad thing"
   is    "codex: detail is bounded to 300 chars" "$(( ${#ENGINE_DETAIL} <= 300 ))" "1"
   hasnt "codex: detail has no tab" "$ENGINE_DETAIL" "$(printf '\t')"
@@ -129,14 +182,22 @@ PY
 
   printf '%s\n' '{"type":"turn.failed","error":{"message":"401 Unauthorized: token expired"}}' > "$root/stub/event"
   out="$(run)"
-  has "codex hold e2e: a 401 run logs an error" "$out" "status=error"
+  has "codex hold e2e: a 401 run logs an error from the stub" "$(tail -n 1 "$root/state/log")" "token expired"
   [[ ! -e "$root/state/hold" ]] && ok "codex hold e2e: a 401 leaves no hold" || bad "codex hold e2e: a 401 leaves no hold" "state/hold exists"
 
   : > "$root/state/cursor"
   printf '%s\n' '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit."}}' > "$root/stub/event"
+  local before; before="$(grep -c 'engine=codex' "$root/state/log")"
   out="$(run)"
-  is  "codex hold e2e: one log line for the run" "$(grep -c 'engine=codex' "$root/state/log")" "2"
+  is  "codex hold e2e: exactly one new log line for the run" "$(( $(grep -c 'engine=codex' "$root/state/log") - before ))" "1"
   has "codex hold e2e: the 429 run logs status=error" "$(tail -n 1 "$root/state/log")" "status=error"
   has "codex hold e2e: ...with the CLI detail" "$(tail -n 1 "$root/state/log")" "rate-limited: You"
   [[ -e "$root/state/hold" ]] && ok "codex hold e2e: a usage limit creates state/hold" || bad "codex hold e2e: a usage limit creates state/hold" "no hold file"
+
+  rm -f "$root/state/hold"; : > "$root/state/cursor"
+  printf '%s\n' '{"type":"error","message":"HTTP 429: quota exceeded"}' > "$root/stub/event"
+  before="$(grep -c 'engine=codex' "$root/state/log")"
+  out="$(run)"
+  is  "codex hold e2e: HTTP 429 run wrote exactly one log line" "$(( $(grep -c 'engine=codex' "$root/state/log") - before ))" "1"
+  [[ -e "$root/state/hold" ]] && ok "codex hold e2e: an explicit HTTP 429 creates state/hold" || bad "codex hold e2e: an explicit HTTP 429 creates state/hold" "no hold file"
 }
