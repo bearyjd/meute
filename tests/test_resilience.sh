@@ -2594,6 +2594,41 @@ p = sys.argv[1]; d = yaml.safe_load(open(p)); d["policy"].pop("daily_calendar", 
 yaml.safe_dump(d, open(p, "w"), sort_keys=False)
 PY
 
+  # #92: with no unit file (a private or replaced HOME), state/ carries the
+  # anchor, and state/'s own mtime (renewed by every write) is none.
+  _hreset; : > "$state/log"; touch -d "@$(( now - 3 * 86400 ))" "$state/log"; : > "$state/log"
+  touch -d "@$now" "$state"
+  _hcase "an empty log with no timer unit and no record" "no run has been logged yet"
+  printf '%s\n' "$(( now - 3600 ))" > "$state/timers-armed"
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health #92: an empty log an hour after install-timers (state/timers-armed) is fine" "$rc:$out" "0:"
+  printf '%s\n' "$(( now - 3 * 86400 ))" > "$state/timers-armed"
+  _hcase "an empty log three days after install-timers, no unit file" "no run has been logged yet"
+  # A configured scan that never succeeded shows up with no unit file and no scan.json.
+  rm -f "$state/scan.json"
+  python3 - "$root/repos.yaml" <<'PY'
+import sys, yaml
+p = sys.argv[1]; d = yaml.safe_load(open(p)); d["scan"] = {}
+yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+PY
+  rm -f "$state/timers-armed"; _hreset
+  _hcase "a configured scan with nothing recording it ran" "has never succeeded"
+  printf '%s\n' "$(( now - 3600 ))" > "$state/timers-armed"; _hreset
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"
+  hasnt "health #92: a scan armed an hour ago is not yet a problem" "$out" "scan has"
+  printf '%s\n' "$(( now - 5 * 86400 ))" > "$state/timers-armed"; _hreset
+  _hcase "a scan armed five days ago that never succeeded" "scan has not succeeded for 120h"
+  printf '{"version":1,"last_ok":"%s"}\n' "$(date -u -d "@$(( now - 3600 ))" +%FT%TZ)" > "$state/scan.json"
+  _hreset
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"
+  hasnt "health #92: a recent last_ok in state/ clears it" "$out" "scan has"
+  rm -f "$state/scan.json" "$state/timers-armed"
+  python3 - "$root/repos.yaml" <<'PY'
+import sys, yaml
+p = sys.argv[1]; d = yaml.safe_load(open(p)); d.pop("scan", None)
+yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+PY
+
   _hreset; : > "$state/log"; _health_log "$state/log" $(( now - 5 * 86400 )) ok
   _health_log "$state/log" $(( now - 600 )) skipped quota-unknown
   _hcase "a last status=ok older than the threshold" "no successful run"
@@ -2785,4 +2820,13 @@ PY
     is "install-timers: meute-${v}.service has OnFailure in [Unit]" \
        "$(awk '/^\[/{s=$0} /^OnFailure=/{print s "|" $0}' "$unit/meute-${v}.service" 2>/dev/null)" "[Unit]|OnFailure=meute-alert.service"
   done
+  # #92: a real install-timers records the arm time health anchors on.
+  local armed; armed="$(head -n 1 "$state/timers-armed" 2>/dev/null)"
+  [[ "$armed" =~ ^[0-9]+$ ]] && ok "install-timers: writes state/timers-armed (epoch)" || bad "install-timers: writes state/timers-armed (epoch)" "got '$armed'"
+  # An unwritable state/ must not fail the install.
+  rm -f "$state/timers-armed"; chmod 555 "$state"
+  out="$("${H[@]}" "$root/bin/meute" install-timers 2>&1)"; rc=$?
+  chmod 755 "$state"
+  is "install-timers: an unwritable state/ does not fail the install" "$rc" "0"
+  has "install-timers: an unwritable state/ is noted" "$out" "could not write"
 }

@@ -44,28 +44,80 @@ scan_unlock() { exec 8>&-; }
 
 scan_cleanup() {
   [[ -n "$SCAN_WORK" ]] || return 0
-  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json" "${SCAN_WORK}/manifest"
+  rm -f -- "${SCAN_WORK}/text" "${SCAN_WORK}/ack.json" "${SCAN_WORK}/manifest" \
+    "${SCAN_WORK}/manifest.again" "${SCAN_WORK}/owner"
   rmdir -- "$SCAN_WORK" 2>/dev/null || true
   SCAN_WORK=""
 }
 
 scan_py() { python3 "${MEUTE_ROOT}/lib/scan.py" "$@" --state-dir "$STATE_DIR"; }
 
-# scan_deliver: send the queued notification, under the lock. It is counts only
-# (lib/scan.py), so it goes to whatever policy.alert_cmd says when it is sent.
-# The manifest may have changed during the GitHub phase: the scan: settings
-# that choose what is sent and the command it goes to are read together, from
-# one copy of it taken now, so a pair no manifest held is never used. Items
-# leave the queue only after the command exits 0. The command is the owner's
-# transport and has no use for a GitHub token, so it gets none of gh's.
-scan_deliver() {
-  local text config copy="${SCAN_WORK}/manifest"
-  if ! cp -- "$MANIFEST" "$copy" 2>/dev/null \
-     || ! config="$(python3 "$MANIFEST_PY" scan "$copy" 2>/dev/null)"; then
-    note "scan: the manifest cannot be read now; the notification stays queued for the next run"
+# scan_copy <dest>: copy the manifest without blocking, and print how old it
+# is in seconds. Opened non-blocking and taken only if it is a regular file of
+# a sane size, so one replaced by a FIFO or a device cannot hang a scan that
+# holds the lock. Fails, taking nothing, otherwise.
+scan_copy() {
+  python3 -c '
+import os, stat, sys, time
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+except OSError:
+    sys.exit(1)
+with os.fdopen(fd, "rb") as source:
+    info = os.fstat(source.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 1 << 20:
+        sys.exit(1)
+    data = source.read(1 << 21)
+with open(sys.argv[2], "wb") as copy:
+    copy.write(data)
+print(int(time.time() - info.st_mtime))' "$MANIFEST" "$1" 2>/dev/null
+}
+
+# scan_read_copy <dest>: copy the manifest and print its scan: section as JSON.
+scan_read_copy() {
+  scan_copy "$1" > /dev/null && python3 "$MANIFEST_PY" scan "$1" 2>/dev/null
+}
+
+# scan_settle <notify> <started-with-notify> <pin>: after a scan has run, under
+# the lock. The manifest may have changed during the GitHub phase: the scan:
+# settings that choose what is sent and the command it goes to are read
+# together, from one copy of it taken now, so a pair no manifest held is never
+# used.
+#
+# With notify on in it and <notify> 1 (--notify), the queued notification is
+# sent. It is counts only (lib/scan.py), so it goes to whatever
+# policy.alert_cmd says when it is sent. Items leave the queue only after the
+# command exits 0. The command is the owner's transport and has no use for a
+# GitHub token, so it gets none of gh's.
+#
+# With a scan: section that has notify off, after a scan that started with it
+# on, the queue is dropped, as a scan starting with it off would drop it, so
+# turning it back on before the next scan sends no old counts. A manifest
+# being saved in place can be read as a prefix, which may look the same, so
+# nothing is dropped from one with no scan: section, from one changed in the
+# last two seconds, or unless a second copy taken after them is identical.
+# scan.py drop leaves the queue of an account the scan did not verify.
+scan_settle() {
+  local notify="$1" queued="$2" pin="$3" text config age copy="${SCAN_WORK}/manifest"
+  config="$(scan_read_copy "$copy")" || config=""
+  if [[ -z "$config" ]]; then
+    (( ! notify )) \
+      || note "scan: the manifest cannot be read now; the notification stays queued for the next run"
     return 0
   fi
-  [[ "$(jq -r '.configured' <<< "$config")" == true ]] || return 0
+  if [[ "$(jq -r '.configured and .notify == "counts"' <<< "$config")" != true ]]; then
+    [[ "$queued" == 1 && "$(jq -r '.configured' <<< "$config")" == true ]] || return 0
+    sleep 2
+    if age="$(scan_copy "${copy}.again")" && (( age >= 2 )) && cmp -s -- "$copy" "${copy}.again" \
+       && config="$(python3 "$MANIFEST_PY" scan "${copy}.again" 2>/dev/null)"; then
+      scan_py drop --config "$config" --owner "${SCAN_WORK}/owner" --started-with "$pin" \
+        || note "scan: could not drop the queued notifications"
+    else
+      note "scan: the manifest changed while it was read; the queue is left for the next scan"
+    fi
+    return 0
+  fi
+  (( notify )) || return 0
   text="$(scan_py pending --config "$config")" || { note "scan: could not read the queued notifications"; return 0; }
   [[ -n "$text" ]] || return 0
   if ( unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
@@ -80,7 +132,7 @@ scan_deliver() {
 scan_usage() { note "scan: $1 (usage: meute scan [--new] [--json] | meute scan --notify)"; exit 2; }
 
 cmd_scan() {
-  local new=0 json=0 notify=0 config rc=0 printed=1
+  local new=0 json=0 notify=0 config rc=0 printed=1 queued=0 pin
   local flags=()
   while (( $# )); do
     case "$1" in
@@ -103,18 +155,21 @@ cmd_scan() {
   scan_lock || { note "scan: another scan still holds the lock; nothing was done"; exit 11; }
   # Read again: the manifest may have changed while this scan waited. Its
   # warnings were printed by the first read.
-  config="$(scan_config 2>/dev/null)" \
+  config="$(scan_read_copy "${SCAN_WORK}/manifest")" \
     || die "scan: the manifest changed while waiting for the lock and cannot be read now; GitHub was not asked anything"
   if (( notify )) && [[ "$(jq -r '.configured' <<< "$config")" != true ]]; then
     note "scan: the manifest has no scan: section; nothing to do (see README)"
     scan_unlock
     return 0
   fi
+  # Items are queued only by a scan that starts with notify on.
+  [[ "$(jq -r '.notify' <<< "$config")" != counts ]] || queued=1
+  pin="$(jq -r '.account // empty' <<< "$config")"
   scan_py run --config "$config" --out "$SCAN_WORK" ${flags[@]+"${flags[@]}"} || rc=$?
   # Also after a failed scan, so a GitHub outage cannot hold a message back.
   # Not after 3: that state belongs to someone else or cannot be read, or the
   # token is not the pinned account's.
-  (( ! notify || rc == 3 )) || scan_deliver
+  (( rc == 3 )) || scan_settle "$notify" "$queued" "$pin"
   scan_unlock
   if [[ -f "${SCAN_WORK}/text" ]]; then cat -- "${SCAN_WORK}/text" || printed=0; fi
   (( rc == 0 )) || exit 1

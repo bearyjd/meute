@@ -26,6 +26,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Fixed
+- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#92).
 - Managed API: `start` while another managed run is `launching` or `running` is refused
   with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the
   runner lock. A replayed request key still returns its stored receipt, and a dead run that

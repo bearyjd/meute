@@ -259,11 +259,17 @@ Run `./bin/run.sh --validate` after editing. A manifest that fails validation
 stops every daily and weekly run, not only triage.
 
 **Which account.** Set `account:` to the login to triage; it is recommended.
-Without it the run triages whatever `gh` resolves when it fires, which changes
-after `gh auth switch` or with `GH_TOKEN`, `GITHUB_TOKEN` or `GH_HOST` in the
-runner's environment. With it, the collector reads that account's token with
-`gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
-calls, in place of those three variables. The token stays in the collector process
+Without it the collector asks `gh auth token --hostname github.com` once at the
+start for the token `gh` would use at that moment (an exported `GH_TOKEN` or
+`GITHUB_TOKEN`, else the active login's) and holds it for every later call of the
+run, so a `gh auth switch` while it runs changes nothing it reads. Which login that
+is still depends on the shell and on `gh`'s active account when the run fires, so
+`account:` stays the way to name one. Either way the collector's `gh` calls run on
+github.com only: an enterprise `GH_HOST` in the runner's environment is not
+honoured (the run triages github.com, or fails if the token is not valid there),
+and `GITHUB_TOKEN` is not passed on. With `account:` it reads that account's token
+with `gh auth token --hostname github.com --user <login>` and uses it for its own
+`gh` calls, in place of those three variables. The token stays in the collector process
 and those calls: meute does not put it in the runner's shell, the engine's
 environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
 `GITHUB_TOKEN` and their enterprise forms from the engine's environment. Only
@@ -303,8 +309,8 @@ Limits of the pin, worth knowing:
 **What the model can do.** Issue and PR text is written by other people, so the
 model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell,
 no network, no edits. Before the engine starts, the runner makes every GitHub
-call itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when
-`account:` is set, `gh api user` for your login, `org list`, `repo list`, `issue
+call itself with a fixed script (`lib/gh_triage.py`: `gh auth token`,
+`gh api user` for your login, `org list`, `repo list`, `issue
 list`, `pr list` and `search`, all reads) and writes the result into the run's
 worktree. The collector's GitHub calls are budgeted at half the task's timeout;
 the watchdog around it allows 60 seconds more and a 30-second grace before
@@ -500,7 +506,15 @@ token or authorise single sign-on. A repository that left the listing and return
 keeps the cutoff it had. What GitHub hides **without saying so** (an organisation
 that restricts the token and is missing from your organisations from the start, a
 repository not granted to a fine-grained token) cannot be told from new access:
-when it first appears, what was filed before the previous scan stays silent.
+when it first appears, what was filed before the previous scan stays silent. Except
+for a token with no `X-OAuth-Scopes` header (fine-grained or app), the one that
+lists only what it was granted: the ledger then keeps `limited`, where your listing
+counted from before the first such scan and the repository ids it has shown since.
+A repository the ledger has not held and no such listing showed counts from that
+time, so what was filed in it meanwhile is announced when it appears. The record ends
+with a whole listing by a token with scopes and no row the scan cannot use. A ledger
+written before this has no record: it starts at the first such scan, and what a
+hidden repository gained earlier stays silent.
 
 ### What a failed read does
 
@@ -557,7 +571,13 @@ A scan reads the `scan:` section again once it holds the scan lock. When it come
 to send, it reads the manifest once more, and both whether to send (the `scan:`
 section and its `notify:`) and where (`policy.alert_cmd`) come from that one
 reading: a manifest changed while GitHub was being read is followed whole, so with
-`notify:` removed meanwhile nothing is sent, whatever the new destination. A scan
+`notify:` removed meanwhile nothing is sent, whatever the new destination, and the
+queue is dropped, so turning it back on sends no old counts. That needs a `scan:`
+section with `notify:` left out, still the same two seconds later in a copy at least
+that old (a manifest being saved in place can read as a prefix): otherwise the queue
+waits for the next scan. It is also dropped only for the account the scan verified,
+which is the ledger's and the one `scan.account` pinned at the start and at the end.
+The manifest is copied without blocking and only if it is a regular file. A scan
 that cannot reach GitHub still sends what is queued, but nothing is sent while
 `scan.account` names another login than the state's, or after the pinned token
 authenticated as someone else. The command runs without `GH_TOKEN`,
@@ -1163,7 +1183,8 @@ runners, linters, scanners) may have output options of their own.
 - `reports/<repo>/<task>-<date>.md` — the report, with a metadata header
 - `state/log` — one line per invocation, including every skip
 - `state/cursor` — round-robin position and lens rotation counters
-- `state/scan.json` — what [`meute scan`](#scanning-open-issues-and-prs) has seen
+- `state/scan.json` — what [`meute scan`](#scanning-open-issues-and-prs) has seen; its `last_ok` is the last successful scan, which `meute health` reads wherever HOME points
+- `state/timers-armed` — when `install-timers` last ran: `meute health` counts "never fired" and "never succeeded" from it when the timer unit files are out of reach
 
 ```
 2026-08-28T15:22:54-04:00	week=2026-35	slot=weekly	status=ok	kind=personal
