@@ -107,12 +107,6 @@ described in this repository; the roadmap that numbers them is not here, so
 their scope is unknown. Readiness 4.1 and 4.2 are merged; any later 4.x is
 likewise not described here.
 
-### Web inbox spec
-
-`docs/superpowers/plans/2026-11-15-web-inbox.md` leaves one follow-up: remove
-`tui/serve.py` and the `textual-serve` dependency, which `meute web` no longer
-uses (the files are still in `tui/`).
-
 ### Housekeeping
 
 - Dependency Dashboard (issue #31): Renovate manages `actions/checkout` and the

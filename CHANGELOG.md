@@ -11,6 +11,9 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
+### Removed
+- `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
+
 ### Added
 - `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
 - Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the

@@ -4079,6 +4079,11 @@ PY2
   is  "invariant: run.sh never references tui/" "$(grep -c 'tui/' "$REPO/bin/run.sh" 2>&1; true)" "0"
   is  "invariant: lib/ never imports textual"   "$(grep -rlc 'textual' "$REPO/lib" | wc -l)" "0"
   is  "invariant: tui/model.py imports no textual" "$(grep -c 'textual' "$REPO/tui/model.py")" "0"
+  # textual-serve was removed: nothing in tui/ may bring it back.
+  is  "housekeeping: tui/serve.py is gone" "$([ -e "$REPO/tui/serve.py" ] && echo present || echo absent)" "absent"
+  is  "housekeeping: no textual-serve in pyproject" "$(grep -c 'textual-serve' "$REPO/tui/pyproject.toml")" "0"
+  is  "housekeeping: no textual-serve in uv.lock" "$(grep -c 'textual[-_]serve' "$REPO/tui/uv.lock")" "0"
+  is  "housekeeping: no textual_serve import in tui/" "$(grep -rl 'textual_serve' "$REPO/tui" --include='*.py' | wc -l)" "0"
 }
 
 # Pruning deletes branches. The property that matters is not "does it prune"

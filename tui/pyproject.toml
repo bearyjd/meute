@@ -1,9 +1,9 @@
 [project]
 name = "meute-tui"
 version = "0.1.0"
-description = "Triage inbox for the meute fleet: terminal and, via textual-serve, browser."
+description = "Triage inbox for the meute fleet (terminal)."
 requires-python = ">=3.11"
-dependencies = ["textual>=8.0", "textual-serve>=1.1"]
+dependencies = ["textual>=8.0"]
 
 [tool.uv]
 package = false
