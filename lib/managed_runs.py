@@ -47,6 +47,14 @@ class FleetHeld(Refused):
         self.run_id = run_id
 
 
+class RunActive(Refused):
+    """A manual start while a managed run is launching or running."""
+
+    def __init__(self, run_id):
+        super().__init__("run-active")
+        self.run_id = run_id
+
+
 def mark_store_initialized():
     marker = STATE / receipts.MANAGED_STORE_MARKER
     try:
@@ -185,6 +193,20 @@ def held_run(db, *, ignore=""):
         elif reconciliation(row) is None:
             return row["id"]
     return None
+
+
+def active_run(db):
+    """A managed run, of any origin, that is launching or running.
+
+    Not a fleet hold: scheduled starts and the runner's own gate ignore it
+    (bin/run.sh's lock still serializes them). Only a manual start is refused,
+    so it fails up front rather than ending `finished` with exit 11.
+    """
+    if db is None:
+        return None
+    row = db.execute("""SELECT id FROM runs WHERE phase IN ('launching', 'running')
+                        ORDER BY created, id""").fetchone()
+    return row["id"] if row else None
 
 
 def require_admission(db, *, ignore=""):
@@ -347,7 +369,20 @@ def rejoin_launch(db, row):
     return view(row)
 
 
-def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime_limit=2400):
+def launch(db, **kwargs):
+    try:
+        return _launch(db, **kwargs)
+    except RunActive:
+        if kwargs.get("selection") is None:
+            raise
+    # A run that died can still read `running` until recovery looks at it
+    # (the listener's loop runs every 30 s). Let recovery settle the ledger
+    # once, then decide again, so a dead run never blocks starts.
+    recover(db)
+    return _launch(db, **kwargs)
+
+
+def _launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime_limit=2400):
     manual = selection is not None
     origin = "manual" if manual else "scheduled"
     binding = request_id(operator, "run.start", key) if manual else None
@@ -360,6 +395,9 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
             if existing:
                 return rejoin_launch(db, run_row(db, existing))
             require_admission(db)
+            blocker = active_run(db)
+            if blocker is not None:
+                raise RunActive(blocker)
             if not receipts.writes_enabled(str(STATE)):
                 raise Refused("writes-disabled")
             inputs = check_selection(selection, operator, manifest, policy)
@@ -914,7 +952,7 @@ def main():
                 return 1
         print(json.dumps(result))
         return 0
-    except FleetHeld as exc:
+    except (FleetHeld, RunActive) as exc:
         print(json.dumps({"error": str(exc), "run_id": exc.run_id}), file=sys.stderr)
         return FLEET_HELD_EXIT if args.action == "_gate" else 1
     except (OSError, ValueError, sqlite3.Error, selections.Rejected) as exc:

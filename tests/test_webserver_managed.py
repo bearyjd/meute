@@ -203,7 +203,7 @@ class ManagedContractTests(ManagedFixture):
             401: {"unauthorized"},
             403: {"forbidden", "permission-denied", "writes-disabled"},
             404: {"not-found", "selection-not-found"},
-            409: {"key-conflict", "fleet-held", "run-not-unconfirmed",
+            409: {"key-conflict", "fleet-held", "run-active", "run-not-unconfirmed",
                   "reconciliation-evidence-unavailable", "selection-consumed",
                   "selection-changed", "selection-inactive", "container-run"},
             500: {"internal-error"},
@@ -219,7 +219,7 @@ class ManagedContractTests(ManagedFixture):
             "alice", frozenset({"read", "start", "stop", "reconcile"}))
         start = {"selection_id": RUN_ID, "request_key": "start-example"}
         for message, status, code in [
-                ("fleet-held", 409, "fleet-held"), ("writes-disabled", 403, "writes-disabled"),
+                ("fleet-held", 409, "fleet-held"), ("run-active", 409, "run-active"), ("writes-disabled", 403, "writes-disabled"),
                 ("selection already consumed", 409, "selection-consumed"),
                 ("unknown run", 404, "not-found"), ("something new", 503, "unavailable")]:
             self.controller.call.side_effect = webserver.managed_web.CommandError(

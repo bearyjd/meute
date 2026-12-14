@@ -232,7 +232,8 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 403 | `writes-disabled` | `start`: managed starts are disabled by the owner flag |
 | 404 | `not-found` | unknown route, listener disabled, or unknown run (`run`, `stop`, `reconcile`) |
 | 404 | `selection-not-found` | `start`: the selection is unavailable for this operator |
-| 409 | `fleet-held` | `start`: a run is holding the fleet |
+| 409 | `fleet-held` | `start`: a run is stopping, or is `unconfirmed` and not yet reconciled |
+| 409 | `run-active` | `start`: another managed run is `launching` or `running`; stop it or wait. A replay of an earlier key still returns its stored receipt |
 | 409 | `key-conflict` | `start`, `stop`, `reconcile`: the key was used for different input |
 | 409 | `selection-consumed` | `start`: the selection was already started |
 | 409 | `selection-changed` | `start`: the manifest or policy changed after staging |

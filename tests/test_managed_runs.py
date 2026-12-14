@@ -98,6 +98,65 @@ class ManagedRunsTests(unittest.TestCase):
         with self.assertRaisesRegex(managed.Refused, "invalid managed unit id"):
             managed.run_unit({"id": run_id, "unit_id": ""})
 
+    def manual_start(self, db, selection, key):
+        inputs = managed.SelectionInputs({"slot": "daily"}, {"timeout_seconds": 60}, b"", b"", b"")
+        with (patch.object(managed.receipts, "writes_enabled", return_value=True),
+              patch.object(managed, "check_selection", return_value=inputs)):
+            return managed.launch(db, selection=selection, operator="fixture", key=key)
+
+    def test_manual_start_is_refused_while_a_managed_run_is_active(self):
+        for origin_phase in ("launching", "running"):
+            with self.subTest(phase=origin_phase), managed.database() as db:
+                first = self.manual_start(db, "a" * 32, "start-first")
+                with managed.write(db):
+                    db.execute("UPDATE runs SET phase=? WHERE id=?", (origin_phase, first["id"]))
+                spawned = self.spawn.call_count
+                with patch.object(managed, "recover") as recover:
+                    with self.assertRaises(managed.RunActive) as caught:
+                        self.manual_start(db, "b" * 32, "start-second")
+                self.assertEqual(caught.exception.run_id, first["id"])
+                self.assertNotIsInstance(caught.exception, managed.FleetHeld)
+                recover.assert_called_once()  # One settling pass, then the refusal stands.
+                self.assertEqual(self.spawn.call_count, spawned)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+                self.assertIsNone(db.execute("SELECT 1 FROM requests WHERE target=?",
+                                             ("b" * 32,)).fetchone())
+                with managed.write(db):
+                    db.execute("DELETE FROM runs")
+                    db.execute("DELETE FROM requests")
+
+    def test_replay_of_a_start_key_still_returns_its_receipt_while_the_run_is_active(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='running' WHERE id=?", (first["id"],))
+            self.assertEqual(self.manual_start(db, "a" * 32, "start-first")["id"], first["id"])
+            with self.assertRaisesRegex(managed.Refused, "key-conflict"):
+                self.manual_start(db, "b" * 32, "start-first")
+
+    def test_dead_run_that_still_reads_running_does_not_block_a_start(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
+                              hierarchy=?, exit_code=11 WHERE id=?""",
+                           (managed.cgroup_hierarchy(), first["id"]))
+            gone = {"LoadState": "loaded", "InvocationID": "inv", "ActiveState": "failed",
+                    "MainPID": "0", "Job": ""}
+            with (patch.object(managed, "show_unit", return_value=gone),
+                  patch.object(managed, "empty", return_value=True),
+                  patch.object(managed, "retire_failed_units")):
+                second = self.manual_start(db, "b" * 32, "start-second")
+            self.assertEqual(managed.run_row(db, first["id"])["phase"], "finished")
+            self.assertNotEqual(second["id"], first["id"])
+
+    def test_active_run_blocks_neither_scheduled_starts_nor_the_runner_gate(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            self.assertEqual(managed.active_run(db), first["id"])
+            managed.require_admission(db)
+            self.assertNotEqual(managed.launch(db, slot="weekly")["id"], first["id"])
+
     def test_scheduled_coordinator_rejoins_a_pending_slot(self):
         with managed.database() as db:
             first = managed.launch(db, slot="daily")
