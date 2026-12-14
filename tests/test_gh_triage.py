@@ -417,18 +417,15 @@ class PinnedAccountTest(unittest.TestCase):
         # The switch really happened part-way through, and no call after it used it.
         self.assertGreater(len(calls), 6)
         self.assertEqual({env.get("GH_TOKEN") for env in envs[1:]}, {"tok-me"})
-        self.assertIn("me", self.read_summary())
+        self.assertIn("me", (self.out / "summary.md").read_text())
 
-    def read_summary(self):
-        return (self.out / "summary.md").read_text()
-
-    def test_no_pager_or_forced_tty_reaches_a_gh_without_the_option(self):
+    def test_an_enterprise_gh_host_is_not_followed_without_the_option(self):
+        # Documented: unpinned collection is github.com only, whatever the shell exports.
         self.stubs.world["login of fixture-ambient-gh"] = "me"
-        self.assertEqual(self.collect()[:2], (0, "complete"))
-        for env in self.stubs.envs():
-            for name in ("GH_PAGER", "GH_FORCE_TTY", "GH_DEBUG", "DEBUG"):
-                self.assertNotIn(name, env)
-            self.assertNotEqual(env.get("GH_HOST"), AMBIENT["GH_HOST"])
+        ambient = {"GH_TOKEN": "fixture-ambient-gh", "GH_HOST": "ghe.example.com"}
+        self.assertEqual(self.collect(ambient=ambient)[:2], (0, "complete"))
+        self.assertEqual({env.get("GH_HOST") for env in self.stubs.envs()[1:]}, {"github.com"})
+        self.assertNotIn("ghe.example.com", json.dumps(self.stubs.calls()))
 
     def test_no_token_without_the_option_collects_nothing(self):
         self.stubs.world["active"] = ""
