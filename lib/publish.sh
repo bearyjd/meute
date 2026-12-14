@@ -6,12 +6,14 @@
 # Sourced, never run. Nothing calls it yet; the publish stage wires it in later.
 # It is deterministic and runs no model.
 #
-#   publish_run <clone-dir> <owner/name> <branch> <base> <title> <body-file> <prs-file>
+#   publish_run <clone-dir> <owner/name> <branch> <base> <title> <body-text> <prs-file>
 #
-# On success it prints the PR URL and "checks: <snapshot>" and writes one
-# `<branch> <url> <snapshot>` row to <prs-file>. On ANY failure it returns
-# nonzero and writes no row: a PR that was opened but could not be snapshotted
-# has its URL on stderr so it is not lost, and is never recorded as healthy.
+# On success it prints the PR URL and "checks: <snapshot>" and writes one row
+#   <owner/name, lower case>:<branch> TAB <url> TAB <snapshot> TAB <head sha>
+# to <prs-file>. The key carries the repo because branch names are only unique
+# inside one repo while the ledger is shared. On ANY failure it returns nonzero
+# and writes no row: a PR that was opened but could not be snapshotted has its
+# URL on stderr so it is not lost, and is never recorded as healthy.
 #
 # Invariants (tests/test_publish.sh checks each against stub git and gh):
 #   - the only `git push` in bin/ and lib/ is the one below, to the explicit
@@ -25,10 +27,22 @@
 #     and global git config off, GIT_CONFIG_COUNT/PARAMETERS removed, and a
 #     fixed credential helper (PUBLISH_CREDENTIAL_HELPER, default
 #     `!gh auth git-credential`);
+#   - the push only ever CREATES the remote branch, or finds it already at the
+#     very commit being published (a rerun). A remote branch of that name at any
+#     other commit is refused, and --force-with-lease pins that expectation so
+#     the server enforces it atomically: the lease value is "must not exist" or
+#     our own commit, so it can never move or overwrite anybody's ref;
 #   - a draft PR of our own (same repo, not a fork's; same base) already open
 #     for the branch (a rerun after a failed snapshot) is reused, so its row
 #     can still be recorded; a failed lookup is a failure;
-#   - branch and base must differ, and the body file must not be a symlink;
+#   - after the snapshot the PR is read back once: it must be open, a draft, and
+#     its head must be the commit that was pushed, or nothing is recorded (the
+#     snapshot would belong to somebody else's commit);
+#   - branch and base must differ;
+#   - the PR body is text, not a path: this file never opens a caller-named
+#     file to publish it, so no symlink (in any path component) and no race can
+#     make it publish a file of the publisher's. Whoever builds the body from
+#     agent output owns reading it safely;
 #   - the PR is always a draft, and every gh call carries -R, because the clone's
 #     origin is a local path;
 #   - `gh pr checks` runs once, without --watch; the unit never waits on CI;
@@ -65,7 +79,8 @@ publish_classify_checks() {
   rows="$(cat)"
   case "$rc" in 0|1|8) ;; *) return 1 ;; esac
   if [[ -z "$rows" ]]; then
-    if [[ "$rc" == 1 && "$err" == *"no checks reported"* ]]; then
+    # the whole of stderr must be that one sentence: an API error next to it is an error
+    if [[ "$rc" == 1 && "$err" =~ ^no\ checks\ reported\ on\ the\ \'[^\'[:cntrl:]]+\'\ branch$ ]]; then
       echo none; return 0
     fi
     return 1
@@ -101,6 +116,7 @@ publish_classify_checks() {
 
 # Fetch refs/heads/<branch> of <clone> into a scratch bare repo and push it from
 # there. Nothing of the clone's own git config is ever read by the push.
+# Prints the pushed commit on stdout; everything git says goes to stderr.
 _publish_push() {
   local clone="$1" repo="$2" branch="$3" scratch rc=0 cred
   cred="credential.helper=${PUBLISH_CREDENTIAL_HELPER-!gh auth git-credential}"
@@ -110,20 +126,31 @@ _publish_push() {
   scratch="$(mktemp -d)" || return 1
   (
     cd "$scratch" || exit 1
+    url="https://github.com/${repo}.git" ref="refs/heads/${branch}"
     env "${genv[@]}" git init --bare -q . >&2 || exit 1
-    env "${genv[@]}" git fetch -q --no-tags --no-recurse-submodules -- "$clone" \
-        "refs/heads/${branch}:refs/heads/${branch}" >&2 || exit 1
+    env "${genv[@]}" git fetch -q --no-tags --no-recurse-submodules -- "$clone" "${ref}:${ref}" >&2 || exit 1
+    sha="$(env "${genv[@]}" git rev-parse --verify -q "${ref}^{commit}")" || exit 1
+    [[ "$sha" =~ ^[0-9a-f]{40,64}$ ]] || exit 1
+    # What is on the remote under that name now? A failed lookup is a failure.
+    remote="$(env "${genv[@]}" git -c credential.helper= -c "$cred" ls-remote "$url" "$ref")" || exit 1
+    remote="$(awk -F'\t' -v r="$ref" '$2 == r { print $1 }' <<<"$remote")"
+    case "$remote" in
+      "")     lease="${ref}:" ;;         # must not exist: the push creates it
+      "$sha") lease="${ref}:${sha}" ;;   # a rerun: already there, nothing moves
+      *) _publish_err "remote branch $branch already exists at another commit; not touched"; exit 1 ;;
+    esac
     env "${genv[@]}" git -c core.hooksPath=/dev/null -c push.followTags=false -c credential.helper= -c "$cred" push --no-verify \
-        "https://github.com/${repo}.git" "refs/heads/${branch}:refs/heads/${branch}" >&2
+        "--force-with-lease=${lease}" "$url" "${ref}:${ref}" >&2 || exit 1
+    printf '%s\n' "$sha"
   ) || rc=$?
   rm -rf "$scratch"
   return "$rc"
 }
 
 publish_run() {
-  [[ "$#" == 7 ]] || { _publish_err "usage: publish_run clone-dir repo branch base title body-file prs-file"; return 2; }
+  [[ "$#" == 7 ]] || { _publish_err "usage: publish_run clone-dir repo branch base title body-text prs-file"; return 2; }
   local clone="$1" repo="$2" branch="$3" base="$4" title="$5" body="$6" prs="$7"
-  local out url bodycopy lurl lrepo n checks_out checks_err checks_rc snap errf
+  local out url bodycopy lurl lrepo n checks_out checks_err checks_rc snap errf sha head
 
   [[ -d "$clone" ]] || { _publish_err "clone dir missing"; return 2; }
   clone="$(cd "$clone" && pwd -P)" || { _publish_err "clone dir missing"; return 2; }
@@ -134,16 +161,17 @@ publish_run() {
   [[ "$base" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] \
     || { _publish_err "unsafe base branch name"; return 2; }
   [[ "$branch" != "$base" ]] || { _publish_err "branch and base are the same"; return 2; }
-  # A symlink here could point gh at any file the publisher can read.
-  [[ -f "$body" && ! -L "$body" ]] || { _publish_err "body file missing or a symlink"; return 2; }
-  [[ -n "$title" && "$prs" != "" ]] || { _publish_err "title and prs-file required"; return 2; }
+  [[ -n "$body" && "${#body}" -le 60000 ]] || { _publish_err "body text empty or over 60000 characters"; return 2; }
+  [[ -n "$title" && "$title" != *$'\n'* && "$prs" != "" ]] || { _publish_err "one-line title and prs-file required"; return 2; }
   # An unreadable ledger must stop us before anything is published.
   if [[ -e "$prs" && ! ( -f "$prs" && -r "$prs" ) ]]; then
     _publish_err "prs file is not readable"; return 1
   fi
+  lrepo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
 
-  _publish_push "$clone" "$repo" "$branch" \
+  sha="$(_publish_push "$clone" "$repo" "$branch")" \
     || { _publish_err "push failed"; return 1; }
+  [[ "$sha" =~ ^[0-9a-f]{40,64}$ ]] || { _publish_err "push failed"; return 1; }
 
   # Reuse only our own PR: same-repo head (not a fork's), a draft, and the
   # same base. A failed lookup is a failure, never "no PR".
@@ -153,7 +181,7 @@ publish_run() {
     || { _publish_err "pr list failed"; return 1; }
   if [[ -z "$out" ]]; then
     bodycopy="$(mktemp)" || return 1
-    cat < "$body" > "$bodycopy" || { rm -f "$bodycopy"; return 1; }
+    printf '%s\n' "$body" > "$bodycopy" || { rm -f "$bodycopy"; return 1; }
     out="$(gh pr create -R "$repo" --draft --base "$base" --head "$branch" \
              --title "$title" --body-file "$bodycopy")" \
       || { rm -f "$bodycopy"; _publish_err "pr create failed"; return 1; }
@@ -161,7 +189,6 @@ publish_run() {
   fi
   url="${out##*$'\n'}"
   lurl="$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')"
-  lrepo="$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
   [[ "$lurl" =~ ^https://github\.com/${lrepo//./\\.}/pull/([0-9]+)$ ]] \
     || { _publish_err "no PR url for $repo (got: $url)"; return 1; }
   n="${BASH_REMATCH[1]}"
@@ -174,7 +201,15 @@ publish_run() {
     return 1
   fi
 
-  kv_set_row "$prs" "$branch" "$url" "$snap" \
+  # Read the PR back AFTER the snapshot. A head only moves forward, so a head
+  # that is still our commit now was our commit when the checks were read.
+  head="$(gh pr view -R "$repo" "$n" --json headRefOid,state,isDraft,isCrossRepository \
+            --jq '"\(.headRefOid) \(.state) draft=\(.isDraft) fork=\(.isCrossRepository)"')" \
+    || { _publish_err "could not read back $url; PR left open, not recorded"; return 1; }
+  [[ "$head" == "$sha OPEN draft=true fork=false" ]] \
+    || { _publish_err "$url is not an open draft of ours at $sha (got: $head); not recorded"; return 1; }
+
+  kv_set_row "$prs" "${lrepo}:${branch}" "$url" "$snap" "$sha" \
     || { _publish_err "could not write $prs; PR $url is open"; return 1; }
   printf '%s\n' "$url"
   if [[ "$snap" == none ]]; then
