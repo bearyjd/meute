@@ -95,8 +95,13 @@ findings:
 Rules for the block, because a machine reads it:
 
 - Exactly one verdict block, and it is the last fenced block in the message.
-  If you quote the diff or an example earlier, that is fine, but never quote a
-  block that starts with `verdict:`.
+  Its fences are three backticks at the start of the line, not indented and
+  not inside a list or a quote.
+- No other line of the message may start with `verdict:`, even indented or
+  quoted. If you quote the diff or an example earlier, that is fine, but leave
+  such a line out or describe it in words.
+- Do not put a code fence inside raw HTML (`<details>`, `<pre>`, a comment).
+  Leave a blank line after any HTML before the next fence.
 - The first line is `verdict:` followed by one word: `approve`, `changes` or
   `reject`. Write the word, not the list of choices.
 - The second line is `findings:`. Each finding is one line starting with `- `.

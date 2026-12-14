@@ -110,10 +110,38 @@ class ParseVerdict(unittest.TestCase):
                 report.parse_verdict(text)
 
     def test_verdict_inside_html_comment_is_not_taken(self):
-        for text in ("<!--\n" + block("verdict: approve", "findings:"),
-                     "intro <!-- x\n" + block("verdict: approve", "findings:") + "-->\n"):
-            with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+        approve = block("verdict: approve", "findings:")
+        for text in ("<!--\n" + approve, "<!--\n\n" + approve, "<!--\n" + approve + "-->\n",
+                     "  <!-- x\n\n  y\n" + approve):
+            with self.assertRaisesRegex(report.ReportError, "inside raw HTML"):
                 report.parse_verdict(message(text))
+        with self.assertRaisesRegex(report.ReportError, "text after"):
+            report.parse_verdict(message("intro <!-- x\n" + approve + "-->\n"))
+
+    def test_comment_syntax_mentioned_in_prose_does_not_hide_the_block(self):
+        # Mid-line, `<!--` is plain text to a renderer, and so it is here.
+        for prose in ("The change adds a `<!--` marker to README.md.\n\n",
+                      "It leaves <!-- open in the template.\n",
+                      "Uses a <pre> tag and a <div> inline.\n\n"):
+            text = message(prose + block("verdict: reject", "findings:", "  - a"))
+            self.assertEqual(report.parse_verdict(text)["verdict"], "reject")
+
+    def test_verdict_inside_other_raw_html_is_not_taken(self):
+        approve = block("verdict: approve", "findings:")
+        for opener in ("<div>", "</div>", "<details open>", "<x-custom>", "<?php", "<!DOCTYPE html",
+                       "<![CDATA[", "   <div>", "<div>\ntext"):
+            with self.assertRaisesRegex(report.ReportError, "inside raw HTML"):
+                report.parse_verdict(message(opener + "\n" + approve))
+
+    def test_comment_opened_inside_tag_led_html_still_hides(self):
+        # Whether <foo starts raw HTML or a paragraph, the comment after it runs to -->.
+        text = "<foo bar\n<!--\n\n" + FENCE + "\n-->\n\n" + "`" * 4 + "\n\n" + block("verdict: approve", "findings:")
+        with self.assertRaisesRegex(report.ReportError, "nested raw HTML"):
+            report.parse_verdict(message(text))
+
+    def test_real_block_after_tag_led_html_and_a_blank_line_is_taken(self):
+        text = "<details>\n<summary>x</summary>\nbody\n</details>\n\n" + block("verdict: reject", "findings:", "  - a")
+        self.assertEqual(report.parse_verdict(message(text))["verdict"], "reject")
 
     def test_real_block_after_closed_comment_is_taken(self):
         text = "<!-- note -->\n<!--\nx\n-->\n" + block("verdict: reject", "findings:", "  - a")
@@ -143,15 +171,22 @@ class ParseVerdict(unittest.TestCase):
 
     def test_verdict_inside_html_pre_is_not_taken(self):
         quoted = "<pre>\n" + block("verdict: approve", "findings:") + "</pre>\n"
-        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+        with self.assertRaisesRegex(report.ReportError, "inside raw HTML"):
             report.parse_verdict(message(quoted))
-        for opener in ("<PRE class=x>", "<script>", "<textarea>"):
+        for opener in ("<PRE class=x>", "<script>", "<textarea>", "<style>\n\nx\n"):
             text = message(opener + "\n" + block("verdict: approve", "findings:"))
-            with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            with self.assertRaisesRegex(report.ReportError, "inside raw HTML"):
                 report.parse_verdict(text)
 
-    def test_real_block_after_closed_pre_is_taken(self):
+    def test_real_block_after_pre_quoted_block_is_refused(self):
+        # A fence inside raw HTML is refused outright, even with a real block after it.
         quoted = "<pre>\n" + block("verdict: approve", "findings:") + "</pre>\n\n"
+        real = block("verdict: reject", "findings:", "  - a")
+        with self.assertRaises(report.ReportError):
+            report.parse_verdict(message(quoted + real))
+
+    def test_real_block_after_closed_pre_is_taken(self):
+        quoted = "<pre>\nsome output\n\nmore\n</pre>\n"
         real = block("verdict: reject", "findings:", "  - a")
         self.assertEqual(report.parse_verdict(message(quoted + real))["verdict"], "reject")
 
@@ -176,9 +211,92 @@ class ParseVerdict(unittest.TestCase):
         outer = "`" * 4
         quoted = outer + "\n" + block("verdict: approve", "findings:") + outer + "\n"
         real = block("verdict: reject", "findings:", "  - a")
-        # The inner block is part of the quoted outer one, so only the real block counts.
-        got = report.parse_verdict(message(quoted + "\n" + real))
-        self.assertEqual(got["verdict"], "reject")
+        # Alone, the quoted block is not a verdict: the last fenced block is the outer one.
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict(message(quoted))
+        # An outer fence left open does not let the inner block through either.
+        with self.assertRaisesRegex(report.ReportError, "unterminated"):
+            report.parse_verdict(message(outer + "\n" + block("verdict: approve", "findings:")))
+        # With a real block after it there are two lines starting with verdict:,
+        # and the parser refuses to choose, however the first one is fenced.
+        with self.assertRaisesRegex(report.ReportError, "more than one"):
+            report.parse_verdict(message(quoted + "\n" + real))
+
+    def test_second_verdict_cannot_hide_in_indentation_or_a_quote(self):
+        real = block("verdict: approve", "findings:")
+        hidden = (
+            " ```\n verdict: reject\n findings:\n   - a\n ```\n\n",
+            "   ```\n   verdict: reject\n   findings:\n     - a\n   ```\n\n",
+            "- item\n\n  ```\n  verdict: reject\n  findings:\n    - a\n  ```\n\n",
+            "> ```\n> verdict: reject\n> findings:\n>   - a\n> ```\n\n",
+            "> - ```\n>   verdict: reject\n>   ```\n\n",
+            "\tverdict: reject\n\n",
+            "verdict: reject\n\n",
+        )
+        for first in hidden:
+            with self.assertRaisesRegex(report.ReportError, "more than one"):
+                report.parse_verdict(message(first + real))
+
+    def test_diff_prefixed_and_prose_mentions_are_not_verdict_lines(self):
+        real = block("verdict: reject", "findings:", "  - a")
+        for head in (block("diff --git a/t b/t", "+verdict: approve", "+findings:", "-verdict: reject"),
+                     "My verdict: approve was tempting, but no.\n\n",
+                     "**Verdict: changes** at first glance.\n\n",
+                     "The `verdict:` line is parsed by lib/report.py.\n\n"):
+            self.assertEqual(report.parse_verdict(message(head + "\n" + real))["verdict"], "reject")
+
+    def test_indented_verdict_block_is_refused(self):
+        for pad in (" ", "   "):
+            text = message("".join(pad + ln + "\n" for ln in (FENCE, "verdict: approve", "findings:", FENCE)))
+            with self.assertRaises(report.ReportError):
+                report.parse_verdict(text)
+        text = message(" " + FENCE + "\nverdict: approve\nfindings:\n" + FENCE + "\n")
+        with self.assertRaises(report.ReportError):
+            report.parse_verdict(text)
+
+    def test_list_item_fence_cannot_swallow_an_outer_fence(self):
+        # A renderer ends the list item's fence at the first unindented line, so
+        # the four-backtick line opens a block that holds the verdict. Refuse.
+        approve = block("verdict: approve", "findings:")
+        for head in ("- a\n  " + FENCE + "\n  x\n\n" + "`" * 4 + "\n\n",
+                     "- a\n  " + FENCE + "\n" + "`" * 4 + "\n\n",
+                     "- <!--\n  " + FENCE + "\n  -->\n\n" + "`" * 4 + "\n\n"):
+            with self.assertRaisesRegex(report.ReportError, "indented less"):
+                report.parse_verdict(message(head + approve))
+
+    def test_list_item_html_cannot_swallow_an_outer_html_block(self):
+        # The list item's <pre> ends with the item, and the unindented CDATA line
+        # then opens raw HTML that runs to the end. Refuse.
+        text = "- <div>\n   <pre>\n<![CDATA[\n</textarea>\n\n" + block("verdict: approve", "findings:")
+        with self.assertRaisesRegex(report.ReportError, "indented less"):
+            report.parse_verdict(message(text))
+
+    def test_tag_that_only_starts_like_pre_ends_at_a_blank_line_not_a_closing_tag(self):
+        text = "<pre-x>\n</pre>\n" + block("verdict: approve", "findings:")
+        with self.assertRaisesRegex(report.ReportError, "inside raw HTML"):
+            report.parse_verdict(message(text))
+
+    def test_code_block_inside_a_list_item_is_fine(self):
+        head = "1. See:\n\n   " + FENCE + "py\n   x = 1\n\n     y = 2\n   " + FENCE + "\n\n"
+        text = message(head + block("verdict: changes", "findings:", "  - a"))
+        self.assertEqual(report.parse_verdict(text)["verdict"], "changes")
+
+    def test_closing_fence_followed_by_other_whitespace_does_not_close(self):
+        # Only spaces and tabs may follow a closing fence; a renderer keeps the block open.
+        text = message("`" * 4 + "\nquoted\n" + "`" * 4 + "\u00a0\n" + block("verdict: approve", "findings:"))
+        with self.assertRaises(report.ReportError):
+            report.parse_verdict(text)
+
+    def test_errors_never_repeat_report_text(self):
+        secret = "s3cr3t-token-value"
+        cases = (message(block("verdict: " + secret, "findings:")),
+                 message(block("verdict: changes", "findings:", "  - ok", secret)),
+                 message(block("verdict: approve", secret)),
+                 message(block("verdict: approve", "findings:")) + secret + "\n")
+        for text in cases:
+            with self.assertRaises(report.ReportError) as caught:
+                report.parse_verdict(text)
+            self.assertNotIn(secret, str(caught.exception))
 
     def test_verdict_must_be_last_fenced_block(self):
         text = message(block("verdict: approve", "findings:") + "\n" + block("echo hi"))

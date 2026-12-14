@@ -213,78 +213,106 @@ def cmd_findings(args: list) -> int:
     return 0
 
 
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 VERDICTS = ("approve", "changes", "reject")
 VERDICT_LINE_RE = re.compile(r"^verdict:[ \t]*(.*?)[ \t]*$")
+# Any line that could be a verdict line once a renderer strips indentation or
+# block-quote markers. Deliberately wider than VERDICT_LINE_RE.
+VERDICT_ANYWHERE_RE = re.compile(r"^[ \t>]*verdict:")
 FINDINGS_LINE_RE = re.compile(r"^findings:[ \t]*$")
-FINDING_ITEM_RE = re.compile(r"^\s*-\s+(\S.*?)\s*$")
+FINDING_ITEM_RE = re.compile(r"^[ \t]*-[ \t]+(\S.*?)[ \t]*$")
+
+# Raw HTML that runs to an end marker and may span blank lines (CommonMark HTML
+# block kinds 1 to 5), as (start, end markers). Any other line starting with a
+# tag is treated as raw HTML up to the next blank line (a superset of kinds 6, 7).
+HTML_SPANS = (
+    (re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE),
+     ("</pre>", "</script>", "</style>", "</textarea>")),
+    (re.compile(r"^ {0,3}<!--"), ("-->",)),
+    (re.compile(r"^ {0,3}<\?"), ("?>",)),
+    (re.compile(r"^ {0,3}<!\[CDATA\["), ("]]>",)),
+    (re.compile(r"^ {0,3}<![A-Za-z]"), (">",)),
+)
+HTML_TAG_RE = re.compile(r"^ {0,3}</?[A-Za-z]")
 
 
-HTML_RAW_RE = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", re.IGNORECASE)
+def _blank(line: str) -> bool:
+    """Blank as Markdown means it: spaces and tabs only, not other whitespace."""
+    return not line.strip(" \t")
 
 
-def _comment_state(line: str, inside: bool) -> bool:
-    """Whether an HTML comment is still open after line, given the state before it."""
-    pos = 0
-    while True:
-        token = "-->" if inside else "<!--"
-        found = line.find(token, pos)
-        if found == -1:
-            return inside
-        inside = not inside
-        pos = found + len(token)
+def _indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
 
 
 def fenced_blocks(text: str) -> tuple:
-    """Every fenced block in text, in order, plus the index of the last line.
+    """Every top-level fenced block in text, in order, plus the lines of text.
 
-    Returns (blocks, lines) where each block is (body lines, index of its
-    closing fence line) and lines is text split into lines.
+    Returns (blocks, lines); a block is (opening line index, closing line index).
 
-    CommonMark rules: a fence is three or more backticks or tildes, and it is
-    closed only by the same character at least as long, so a quoted diff that
-    itself contains a shorter fence does not end the block early. A line that
-    opens a raw HTML block (<pre>, <script>, <style>, <textarea>) hides
-    everything up to its closing tag, as a renderer would show it as quoted
-    text; an unclosed one hides the rest of the message. An HTML comment
-    (<!-- ... -->) outside a fence hides what it spans the same way.
+    This is a line scanner, not a Markdown renderer, and it does not try to be
+    one. Where the two could disagree about whether a fence is open, it raises
+    instead of guessing, so that what it accepts is what a renderer shows:
+
+    - A fence is three or more backticks or tildes, closed only by the same
+      character at least as long (so a quoted diff holding a shorter fence does
+      not end the block early). An unclosed fence is an error.
+    - A fence line inside raw HTML is an error. A renderer shows it as HTML
+      text or hides it in a comment, and where the HTML ends depends on the
+      container it sits in. So is a multi-line comment or <pre> opened right
+      under another tag, with no blank line between.
+    - A fence or HTML span opened with indentation may belong to a list item,
+      which ends at the first less-indented line whatever the fence says. Such
+      a line while the fence or span is open is an error.
+
+    Raw HTML starts only at the start of a line, as in CommonMark: `<!--`
+    mentioned in the middle of a sentence is plain text.
     """
     # CommonMark breaks lines only on \n, \r and \r\n, not on U+2028 and friends.
     lines = re.split(r"\r\n|\r|\n", text)
     blocks: list = []
-    fence = None
-    body: list = []
-    raw_close = None
-    in_comment = False
+    fence = None  # (marker, indent, opening index)
+    html_end = None  # end markers of an open HTML span
+    html_indent = 0  # indentation of the line that opened it
+    html_para = False  # inside tag-led HTML that ends at a blank line
     for index, line in enumerate(lines):
-        if raw_close is not None:
-            if raw_close in line.lower():
-                raw_close = None
+        match = FENCE_RE.match(line)
+        if fence is not None:
+            marker, indent, start = fence
+            if not _blank(line) and _indent(line) < indent:
+                raise ReportError("verdict: a line is indented less than the code fence around it")
+            if (match and match.group(2)[0] == marker[0] and len(match.group(2)) >= len(marker)
+                    and _blank(match.group(3))):
+                blocks.append((start, index))
+                fence = None
             continue
-        if fence is None and in_comment:
-            in_comment = _comment_state(line, True)
+        # A backtick fence's info string may not contain a backtick.
+        if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
+            if html_end is not None or html_para:
+                raise ReportError("verdict: code fence inside raw HTML")
+            fence = (match.group(2), len(match.group(1)), index)
             continue
-        if fence is None:
-            raw = HTML_RAW_RE.match(line)
-            if raw:
-                closer = f"</{raw.group(1).lower()}>"
-                if closer not in line.lower():
-                    raw_close = closer
-                continue
-            match = FENCE_RE.match(line)
-            # A backtick fence's info string may not contain a backtick.
-            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
-                fence, body = match.group(1), []
-            else:
-                in_comment = _comment_state(line, False)
-            continue
-        close = FENCE_RE.match(line)
-        if (close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence)
-                and not close.group(2).strip()):
-            blocks.append((body, index))
-            fence = None
+        if html_end is not None:
+            if not _blank(line) and _indent(line) < html_indent:
+                raise ReportError("verdict: a line is indented less than the raw HTML around it")
+            if any(end in line.lower() for end in html_end):
+                html_end = None
         else:
-            body.append(line)
+            for start_re, ends in HTML_SPANS:
+                if start_re.match(line):
+                    if not any(end in line.lower() for end in ends):
+                        if html_para:
+                            # Either this opens a span or it is text of the HTML
+                            # above it; the two readings end in different places.
+                            raise ReportError("verdict: nested raw HTML")
+                        html_end, html_indent = ends, _indent(line)
+                    break
+            else:
+                if HTML_TAG_RE.match(line):
+                    html_para = True
+        if _blank(line):
+            html_para = False
     if fence is not None:
         raise ReportError("verdict: unterminated code fence")
     return blocks, lines
@@ -293,37 +321,53 @@ def fenced_blocks(text: str) -> tuple:
 def parse_verdict(text: str) -> dict:
     """The review verdict from a final message, or ReportError saying why not.
 
-    The verdict block is a fenced block whose first non-blank line is
-    `verdict: <word>`. It must be the LAST fenced block, so a verdict quoted
-    inside a diff or an example earlier in the message is never taken, and
-    nothing but blank lines may follow its closing fence. Two such blocks is an
-    error, not a choice.
+    The message must END with the verdict block: a flush-left fenced block
+    whose first non-blank line is `verdict: <word>`, with only blank lines after
+    its closing fence. It is therefore the last fenced block, and a verdict
+    quoted in a diff or an example earlier in the message is never taken.
+
+    Exactly one line of the whole message may start with `verdict:`, counting
+    indented and block-quoted lines wherever they sit. That check does not
+    depend on how the message is fenced, so a second verdict cannot hide in a
+    nested or indented block: two is an error, not a choice.
+
+    No error message repeats text from the report.
     """
-    blocks, all_lines = fenced_blocks(text)
-    candidates = [b for b in blocks
-                  if next((ln for ln in b[0] if ln.strip()), "").startswith("verdict:")]
-    if not candidates:
+    blocks, lines = fenced_blocks(text)
+    verdict_lines = [i for i, ln in enumerate(lines) if VERDICT_ANYWHERE_RE.match(ln)]
+
+    def first_line(span: tuple) -> int:
+        return next((i for i in range(span[0] + 1, span[1]) if not _blank(lines[i])), -1)
+
+    if not verdict_lines:
         raise ReportError("verdict: no verdict block")
-    if len(candidates) > 1:
-        raise ReportError("verdict: more than one verdict block")
-    block, end = candidates[0]
-    if blocks[-1][0] is not block:
-        raise ReportError("verdict: the verdict block is not the last fenced block")
-    if any(ln.strip() for ln in all_lines[end + 1:]):
+    start, end = blocks[-1] if blocks else (-1, -1)
+    if not blocks or first_line(blocks[-1]) not in verdict_lines:
+        if len(verdict_lines) > 1:
+            raise ReportError("verdict: more than one verdict line")
+        if any(first_line(span) in verdict_lines for span in blocks):
+            raise ReportError("verdict: the verdict block is not the last fenced block")
+        raise ReportError("verdict: no verdict block")
+    # str.strip() on purpose: a stray non-breaking space after the block is text too.
+    if any(ln.strip() for ln in lines[end + 1:]):
         raise ReportError("verdict: text after the verdict block")
-    lines = [ln for ln in block if ln.strip()]
-    match = VERDICT_LINE_RE.match(lines[0])
+    if len(verdict_lines) > 1:
+        raise ReportError("verdict: more than one verdict line")
+    if _indent(lines[start]) or _indent(lines[end]):
+        raise ReportError("verdict: the verdict block is indented")
+    body = [ln for ln in lines[start + 1:end] if not _blank(ln)]
+    match = VERDICT_LINE_RE.match(body[0])
     word = match.group(1) if match else ""
     if word not in VERDICTS:
-        raise ReportError(f"verdict: unknown verdict {word[:40]!r}, want one of {'|'.join(VERDICTS)}")
-    rest = lines[1:]
+        raise ReportError(f"verdict: unknown verdict word, want one of {'|'.join(VERDICTS)}")
+    rest = body[1:]
     if not rest or not FINDINGS_LINE_RE.match(rest[0]):
         raise ReportError("verdict: findings: is missing")
     findings = []
-    for line in rest[1:]:
+    for number, line in enumerate(rest[1:], 1):
         item = FINDING_ITEM_RE.match(line)
         if not item:
-            raise ReportError(f"verdict: malformed findings line {line.strip()[:40]!r}")
+            raise ReportError(f"verdict: malformed findings line {number}")
         findings.append(item.group(1))
     if word != "approve" and not findings:
         raise ReportError(f"verdict: {word} with no findings")
