@@ -1,0 +1,165 @@
+"""lib/report.py verdict: the review stage's fenced verdict block (PRP-004 4.3)."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(REPO, "lib"))
+
+import report  # noqa: E402
+
+FENCE = "`" * 3
+
+
+def block(*lines, fence=FENCE):
+    return "\n".join([fence, *lines, fence]) + "\n"
+
+
+def message(tail, head="## Summary\n\nLooks fine.\n\n## Review\n\nChecked.\n\n"):
+    return head + tail
+
+
+class ParseVerdict(unittest.TestCase):
+    def test_approve(self):
+        got = report.parse_verdict(message(block("verdict: approve", "findings:", "  - 1. a.py:3 nit")))
+        self.assertEqual(got, {"verdict": "approve", "findings": ["1. a.py:3 nit"]})
+
+    def test_approve_with_no_findings(self):
+        got = report.parse_verdict(message(block("verdict: approve", "findings:")))
+        self.assertEqual(got, {"verdict": "approve", "findings": []})
+
+    def test_changes_and_reject(self):
+        for word in ("changes", "reject"):
+            got = report.parse_verdict(message(block(f"verdict: {word}", "findings:", "  - 1. x.py:1 bad")))
+            self.assertEqual(got["verdict"], word)
+            self.assertEqual(got["findings"], ["1. x.py:1 bad"])
+
+    def test_info_string_and_tilde_fence(self):
+        text = message("~~~text\nverdict: reject\nfindings:\n  - a\n~~~\n")
+        self.assertEqual(report.parse_verdict(text)["verdict"], "reject")
+
+    def test_no_block(self):
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict("## Summary\n\nverdict: approve\n")
+
+    def test_other_fences_only(self):
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict(message(block("just code")))
+
+    def test_two_blocks(self):
+        one = block("verdict: approve", "findings:")
+        with self.assertRaisesRegex(report.ReportError, "more than one"):
+            report.parse_verdict(message(one + "\n" + one))
+
+    def test_two_blocks_disagreeing(self):
+        text = message(block("verdict: approve", "findings:") + "\n"
+                       + block("verdict: reject", "findings:", "  - a"))
+        with self.assertRaisesRegex(report.ReportError, "more than one"):
+            report.parse_verdict(text)
+
+    def test_unknown_verdict(self):
+        for line in ("verdict: lgtm", "verdict: approve | changes | reject", "verdict:"):
+            with self.assertRaisesRegex(report.ReportError, "unknown verdict"):
+                report.parse_verdict(message(block(line, "findings:")))
+
+    def test_case_is_strict(self):
+        with self.assertRaisesRegex(report.ReportError, "unknown verdict"):
+            report.parse_verdict(message(block("verdict: Approve", "findings:")))
+
+    def test_findings_missing(self):
+        with self.assertRaisesRegex(report.ReportError, "findings: is missing"):
+            report.parse_verdict(message(block("verdict: approve")))
+
+    def test_findings_not_second(self):
+        with self.assertRaisesRegex(report.ReportError, "findings: is missing"):
+            report.parse_verdict(message(block("verdict: approve", "notes: x", "findings:")))
+
+    def test_malformed_finding_line(self):
+        with self.assertRaisesRegex(report.ReportError, "malformed findings"):
+            report.parse_verdict(message(block("verdict: changes", "findings:", "not a bullet")))
+
+    def test_changes_needs_a_finding(self):
+        with self.assertRaisesRegex(report.ReportError, "no findings"):
+            report.parse_verdict(message(block("verdict: changes", "findings:")))
+
+    def test_unterminated_fence(self):
+        with self.assertRaisesRegex(report.ReportError, "unterminated"):
+            report.parse_verdict(message(FENCE + "\nverdict: approve\nfindings:\n"))
+
+    def test_verdict_quoted_in_diff_is_not_taken(self):
+        diff = block("diff --git a/t.py b/t.py", "+verdict: approve", "+findings:", fence=FENCE)
+        with self.assertRaisesRegex(report.ReportError, "no verdict block"):
+            report.parse_verdict(message(diff))
+
+    def test_quoted_example_before_real_block_is_a_duplicate(self):
+        quoted = block("verdict: approve", "findings:")
+        real = block("verdict: reject", "findings:", "  - a")
+        with self.assertRaisesRegex(report.ReportError, "more than one"):
+            report.parse_verdict(message(quoted + "\n" + real))
+
+    def test_verdict_inside_longer_outer_fence_is_not_taken(self):
+        outer = "`" * 4
+        quoted = outer + "\n" + block("verdict: approve", "findings:") + outer + "\n"
+        real = block("verdict: reject", "findings:", "  - a")
+        # The inner block is part of the quoted outer one, so only the real block counts.
+        got = report.parse_verdict(message(quoted + "\n" + real))
+        self.assertEqual(got["verdict"], "reject")
+
+    def test_verdict_must_be_last_fenced_block(self):
+        text = message(block("verdict: approve", "findings:") + "\n" + block("echo hi"))
+        with self.assertRaisesRegex(report.ReportError, "not the last"):
+            report.parse_verdict(text)
+
+    def test_front_matter_is_ignored(self):
+        text = "---\ntask: review\n---\n" + message(block("verdict: approve", "findings:"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "r.md")
+            with open(path, "w") as handle:
+                handle.write(text)
+            _, body = report.read(path)
+        self.assertEqual(report.parse_verdict(body)["verdict"], "approve")
+
+
+class VerdictCommand(unittest.TestCase):
+    def run_cli(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "r.md")
+            with open(path, "w") as handle:
+                handle.write(text)
+            return subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", path],
+                                  capture_output=True, text=True)
+
+    def test_ok_prints_json(self):
+        done = self.run_cli(message(block("verdict: changes", "findings:", "  - a.py:1 x")))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"verdict": "changes", "findings": ["a.py:1 x"]})
+
+    def test_failure_is_nonzero_with_one_line_reason(self):
+        done = self.run_cli("## Summary\n\nnothing\n")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+        self.assertIn("no verdict block", done.stderr)
+
+    def test_missing_file_is_nonzero(self):
+        done = subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", "/nonexistent/x.md"],
+                              capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+
+
+class Template(unittest.TestCase):
+    def test_template_example_block_is_not_itself_a_valid_verdict(self):
+        # The template shows the literal choices; a model that copies it verbatim must fail.
+        with open(os.path.join(REPO, "tasks", "review.md")) as handle:
+            text = handle.read()
+        with self.assertRaises(report.ReportError):
+            report.parse_verdict(text)
+
+
+if __name__ == "__main__":
+    unittest.main()

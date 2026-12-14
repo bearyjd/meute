@@ -10,6 +10,8 @@ Subcommands
     meta     <path>   -- front-matter as a JSON object
     summary  <path>   -- one-line digest for a list view
     findings <path>   -- JSON list of findings, for `meute promote` to index into
+    verdict  <path>   -- the review stage's verdict block as JSON; nonzero if absent,
+                         malformed or duplicated (PRP-004 4.3)
 """
 
 from __future__ import annotations
@@ -209,7 +211,87 @@ def cmd_findings(args: list) -> int:
     return 0
 
 
-COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings}
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+VERDICTS = ("approve", "changes", "reject")
+VERDICT_LINE_RE = re.compile(r"^verdict:[ \t]*(.*?)[ \t]*$")
+FINDINGS_LINE_RE = re.compile(r"^findings:[ \t]*$")
+FINDING_ITEM_RE = re.compile(r"^\s*-\s+(\S.*?)\s*$")
+
+
+def fenced_blocks(text: str) -> list:
+    """Every fenced block in text, in order, as a list of body lines.
+
+    CommonMark rules: a fence is three or more backticks or tildes, and it is
+    closed only by the same character at least as long, so a quoted diff that
+    itself contains a shorter fence does not end the block early.
+    """
+    blocks: list = []
+    fence = None
+    body: list = []
+    for line in text.splitlines():
+        if fence is None:
+            match = FENCE_RE.match(line)
+            # A backtick fence's info string may not contain a backtick.
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence, body = match.group(1), []
+            continue
+        close = FENCE_RE.match(line)
+        if (close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence)
+                and not close.group(2).strip()):
+            blocks.append(body)
+            fence = None
+        else:
+            body.append(line)
+    if fence is not None:
+        raise ReportError("verdict: unterminated code fence")
+    return blocks
+
+
+def parse_verdict(text: str) -> dict:
+    """The review verdict from a final message, or ReportError saying why not.
+
+    The verdict block is a fenced block whose first non-blank line is
+    `verdict: <word>`. It must be the LAST fenced block, so a verdict quoted
+    inside a diff or an example earlier in the message is never taken. Two such
+    blocks is an error, not a choice.
+    """
+    blocks = fenced_blocks(text)
+    candidates = [b for b in blocks
+                  if next((ln for ln in b if ln.strip()), "").startswith("verdict:")]
+    if not candidates:
+        raise ReportError("verdict: no verdict block")
+    if len(candidates) > 1:
+        raise ReportError("verdict: more than one verdict block")
+    block = candidates[0]
+    if blocks[-1] is not block:
+        raise ReportError("verdict: the verdict block is not the last fenced block")
+    lines = [ln for ln in block if ln.strip()]
+    match = VERDICT_LINE_RE.match(lines[0])
+    word = match.group(1) if match else ""
+    if word not in VERDICTS:
+        raise ReportError(f"verdict: unknown verdict {word[:40]!r}, want one of {'|'.join(VERDICTS)}")
+    rest = lines[1:]
+    if not rest or not FINDINGS_LINE_RE.match(rest[0]):
+        raise ReportError("verdict: findings: is missing")
+    findings = []
+    for line in rest[1:]:
+        item = FINDING_ITEM_RE.match(line)
+        if not item:
+            raise ReportError(f"verdict: malformed findings line {line.strip()[:40]!r}")
+        findings.append(item.group(1))
+    if word != "approve" and not findings:
+        raise ReportError(f"verdict: {word} with no findings")
+    return {"verdict": word, "findings": findings}
+
+
+def cmd_verdict(args: list) -> int:
+    _, body = read(args[0])
+    print(json.dumps(parse_verdict(body)))
+    return 0
+
+
+COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings,
+            "verdict": cmd_verdict}
 
 
 def fail(message: str) -> int:
