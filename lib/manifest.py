@@ -312,7 +312,7 @@ def merged_defaults(data: dict) -> dict:
     # be read by nothing and look like it was honoured.
     if "network" in supplied:
         raise ManifestError("defaults.network: set per tier, not in defaults")
-    for key in ("image", "push", "auto_merge"):
+    for key in ("image", "push", "auto_merge", "review"):
         if key in supplied:
             raise ManifestError(f"defaults.{key}: set per repo, not in defaults")
     return defaults
@@ -651,6 +651,12 @@ def checked_container_fields(key: str, name: str, project: dict, defaults: dict)
         raise ManifestError(f"{where}.repo: {project['repo']!r} must be owner/name")
     if push and not project.get("repo"):
         raise ManifestError(f"{where}.repo: required (owner/name) when push is true")
+    # Opt-in to the review stage's state/stages row. Off unless a repo says so.
+    review = project.get("review", False)
+    if not isinstance(review, bool):
+        raise ManifestError(f"{where}.review: must be true or false")
+    if "review" in project and key != "repos":
+        raise ManifestError(f"{where}.review: only repos: entries may set review")
 
 
 def checked_image(where: str, name: str, image: dict, runtime: str) -> None:
@@ -797,6 +803,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
                  if image else None,
         "network": tier.get("network", ""),
         "push": bool(project.get("push", False)),
+        "review": bool(project.get("review", False)),
         "stage_entry": False,
     }
 

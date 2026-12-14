@@ -805,6 +805,14 @@ run_entry() {
       && note "ticket ${ticket_id} delivered on ${BRANCH}; retired from the queue"
   fi
 
+  # Opt-in (repos: `review: true`): a build that committed leaves the row the
+  # review stage will read. Nothing runs that stage yet; with review off this
+  # block does nothing and state/stages is never created.
+  if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
+        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+    kv_set_row "${STATE_DIR}/stages" "${repo}/${ticket_id}" review "$BRANCH" "$BASE_SHA" "$report_rel" "$engine"
+  fi
+
   # The cursor advances on failure too: a poisoned entry must not stall the
   # whole fleet under cron. The log line is where failures surface.
   advance_past "$key"
