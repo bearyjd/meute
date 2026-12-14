@@ -17,6 +17,7 @@ Usage:
     scan.py run --state-dir DIR --config JSON --out DIR [--new] [--json] [--notify]
     scan.py clear --state-dir DIR --acks FILE
     scan.py pending|delivered --state-dir DIR --config JSON
+    scan.py drop --state-dir DIR --config JSON --owner FILE [--started-with LOGIN]
     scan.py health --state-dir DIR
 
 `--config` is what `manifest.py scan` prints. `run` writes <out>/text (what
@@ -177,6 +178,8 @@ def well_formed(state) -> bool:
             isinstance(source, str) and epoch_of(when) is not None
             for source, when in state["sources"].items()):
         return False
+    if "limited" in state and not limited_well_formed(state["limited"], state["baseline_at"]):
+        return False
     for repo in state["repos"].values():
         if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
                 and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
@@ -196,12 +199,35 @@ def well_formed(state) -> bool:
                     and isinstance(item, dict) and ITEM_KEYS <= set(item)
                     and item_well_formed(item)):
                 return False
-            # Revisions come from seq: one above it would be handed out again,
-            # and clear would match a print of the other item's revision.
+            # Revisions come from seq: with seq below an item's revision, a later
+            # change to that same item could be given a revision a print of it
+            # already carries, and clearing that old print would clear the mark
+            # the later change set. (clear matches repository and number too, so
+            # another item's revision is no risk.)
             if item["rev"] > state["seq"]:
                 return False
     return all(isinstance(row, dict) and QUEUED_KEYS <= set(row) and row_well_formed(row)
                for row in state["queued"])
+
+
+MAX_REPO_ID = 2 ** 53
+
+
+def repo_key_well_formed(key) -> bool:
+    """A REST repository id as list_repositories keys it: canonical decimal text."""
+    return (isinstance(key, str) and key.isascii() and key.isdecimal() and key[0] != "0"
+            and int(key) < MAX_REPO_ID)
+
+
+def limited_well_formed(limited, baseline_at) -> bool:
+    """The record of a token that lists only what it was granted (note_limited):
+    counting from no earlier than the baseline, and a sorted set of canonical ids."""
+    if not (isinstance(limited, dict) and set(limited) == {"since", "listed"}):
+        return False
+    since, listed = epoch_of(limited["since"]), limited["listed"]
+    return (since is not None and since >= epoch_of(baseline_at)
+            and isinstance(listed, list) and all(repo_key_well_formed(key) for key in listed)
+            and listed == sorted(set(listed), key=int))
 
 
 def item_well_formed(item: dict) -> bool:
@@ -368,6 +394,7 @@ class Reply:
         self.failed = failed
         self.split = split          # worth asking again in smaller pieces
         self.remaining = None
+        self.sent = False           # gh was started for it, whatever it answered
 
     def outside(self, size: int) -> list:
         """Errors that no alias of a `size`-alias call owns."""
@@ -409,7 +436,12 @@ class Api:
         self.reset = ""             # when GitHub says the GraphQL points return
         self.cooldown = 0.0         # epoch before which a later scan must not ask
         self.withheld: set = set()  # organisations a single sign-on header named
-        self.dispatched = 0         # calls that reached gh, whatever they answered
+
+    @property
+    def dispatched(self) -> int:
+        """gh processes started, whatever they answered. Counted by Gh.call, the
+        last to check the deadline before it starts one."""
+        return self.gh.started
 
     def stop(self, why: str) -> None:
         self.stopped = self.stopped or why
@@ -442,9 +474,6 @@ class Api:
             self.stop(spent)
         if self.stopped:
             raise GhError(self.stopped)
-        # Gh.call refuses before starting gh once the deadline has passed.
-        if time.monotonic() < self.gh.deadline:
-            self.dispatched += 1
         try:
             return self.gh.call("api", *args)
         except GhError:
@@ -512,15 +541,19 @@ class Api:
         args = ["graphql", "-i", "--hostname", "github.com", "-f", f"query={query}"]
         for name, value in variables.items():
             args += ["-f", f"{name}={value}"]
+        before = self.dispatched
         try:
             code, out, err = self.call(*args)
         except GhError as exc:
-            return Reply(failed=str(exc), split=str(exc) == "timed out")
+            reply = Reply(failed=str(exc), split=str(exc) == "timed out")
+            reply.sent = self.dispatched > before
+            return reply
         status, headers, raw = parse_response(out)
         body = mapping(self.gh.scrub(decoded(raw if status else out)))
         listed = body.get("errors")
         errors = [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
         reply = Reply(mapping(body.get("data")), errors)
+        reply.sent = True
         # gh exits 1 on any GraphQL error and still prints the data it got.
         diagnostics = err if code else ""
         said = [str(text) for text in
@@ -578,6 +611,7 @@ class Listing:
         self.unusable: list = []
         self.token: list = []
         self.short = False              # the token itself hides repositories
+        self.limited = False            # it may, and GitHub does not say (no scopes)
         self.answered = False           # the first page of user/repos came back
         self.server_time = None
 
@@ -659,6 +693,7 @@ def list_repositories(api: Api) -> Listing:
     except (KeyError, TypeError, ValueError, IndexError):
         pass
     if "x-oauth-scopes" not in headers:
+        found.limited = True
         found.token.append("fine-grained or app token: only repositories granted to it are "
                            "listed, and organisations may not be")
         # GitHub answers user/orgs for such a token with 200 and an empty list:
@@ -786,7 +821,6 @@ def counts_query(batch: list) -> tuple[str, dict]:
 def items_query(batch: list) -> tuple[str, dict]:
     selections, cursors = [], {}
     for index, unit in enumerate(batch):
-        unit.target.attempted = True
         after = ""
         if unit.cursor:
             cursors[f"c{index}"], after = unit.cursor, f",after:$c{index}"
@@ -825,7 +859,9 @@ def accept_counts(api: Api, reply: Reply, size: int, index: int, target: Target,
     if not why and not all(is_count(count) for count in counts):
         why = "the counts did not answer"
     if why:
-        target.attempted = True
+        # Had its turn only if a call naming it went out: one refused at the
+        # deadline keeps its place at the front of the next line.
+        target.attempted = target.attempted or reply.sent
         target.problem = api.stopped or why
         return False
     target.counted = True
@@ -947,6 +983,9 @@ def in_a_node(error: dict, field: str) -> bool:
 def accept_page(api: Api, me: str, reply: Reply, size: int, index: int, unit: Unit,
                 retrying: bool) -> bool:
     """Take one page in. True when the unit has another page to ask for."""
+    if not retrying:
+        # Asked for once the call went out, not when it was built.
+        unit.target.attempted = unit.target.attempted or reply.sent
     alias = f"r{index}"
     repo, identity = repository_in(reply, alias, unit.target)
     connection = mapping(repo.get(unit.field))
@@ -993,13 +1032,26 @@ def ask(api: Api, batches: list, build, accept, shrink) -> None:
     """Send each batch, splitting a call that was too large until it fits or fails.
     Further pages queue behind every first page, so a big repository waits."""
     waiting = deque(batches)
+    # Entries a call went out for. One that timed out and is to be asked again
+    # in halves has had its turn if the deadline refuses the halves, or the
+    # same slow batch would stay first and starve the rest; but only then: a
+    # batch that recovers through its halves marks just those they read.
+    sent: set = set()
     while waiting and not api.stopped:
         batch = waiting.popleft()
         reply = api.graphql(*build(batch))
+        timed_out = {id(entry) for entry in batch if id(entry) in sent}
+        if reply.sent:
+            sent.update(id(entry) for entry in batch)
         large = reply.too_large(len(batch))
         again = []
         for index, entry in enumerate(batch):
             more = accept(reply, len(batch), index, entry, index in large)
+            if id(entry) in timed_out and entry.problem and index not in large:
+                # The call that named it went out and timed out; its halves
+                # failed, or were refused at the deadline.
+                owner = getattr(entry, "target", entry)
+                owner.attempted = True
             if index in large:
                 again.append(entry)
             elif more:
@@ -1014,10 +1066,14 @@ def ask(api: Api, batches: list, build, accept, shrink) -> None:
             else:
                 again[0].problem = (reply.failed or message_of(reply.errors)
                                     or "GitHub could not answer even a small query")
-                getattr(again[0], "target", again[0]).attempted = True
+                owner = getattr(again[0], "target", again[0])
+                owner.attempted = owner.attempted or reply.sent
         api.tally(reply, len(batch))
     for batch in waiting:
         for entry in batch:
+            if id(entry) in sent:
+                owner = getattr(entry, "target", entry)
+                owner.attempted = True
             begun = bool(getattr(entry, "seen", None))
             entry.problem = entry.problem or (
                 f"{'stopped partway' if begun else 'not reached'}: {api.stopped}")
@@ -1205,11 +1261,47 @@ def note_listing(state: dict, listing: Listing, server: str, now: str) -> None:
     # a repository, so no time moves until nothing is known to be hidden.
     if not listing.short:
         state["sources"].update(dict.fromkeys(listing.ended, server))
+    note_limited(state, listing, previous)
     if listing.whole:
         state.pop("short", None)
     else:
         since = mapping(state.get("short")).get("since") or now
         state["short"] = {"since": since, "latest": now}
+
+
+def note_limited(state: dict, listing: Listing, previous: dict) -> None:
+    """A token without scopes (fine-grained or app) lists only what it was
+    granted, and GitHub does not say what else exists. Its listing moves the
+    source times on as usual, so a repository the ledger already holds that comes
+    back brings no backlog, but one it never listed may have been there all
+    along. So `limited` keeps where your own listing counted from before the
+    first such scan, and the ids every listing since has shown: a repository
+    first seen later and not among them counts from that time (hidden_cutoff).
+    It ends only with a listing by a token with scopes that is whole and has no
+    row it cannot use, as any such row may be one that was hidden. A ledger
+    written before this existed starts the record at its next limited scan."""
+    limited = state.get("limited")
+    if listing.limited and limited is None:
+        since = max(counted_from(state, previous, "user"), state["baseline_at"], key=epoch_of)
+        limited = state["limited"] = {"since": since, "listed": []}
+    if limited is None:
+        return
+    if (not listing.limited and listing.whole and not listing.unusable
+            and all(row["usable"] for row in listing.repos.values())):
+        del state["limited"]
+        return
+    shown = {key for key, row in listing.repos.items()
+             if row["usable"] and repo_key_well_formed(key)}
+    limited["listed"] = sorted(set(limited["listed"]) | shown, key=int)
+
+
+def hidden_cutoff(state: dict, key: str, cutoff: str) -> str:
+    """The cutoff of a repository new to the ledger: no later than the start of a
+    limited stretch it was not listed in, nor earlier than the baseline."""
+    limited = state.get("limited")
+    if limited is None or key in limited["listed"]:
+        return cutoff
+    return min(cutoff, limited["since"], key=epoch_of)
 
 
 def lasting_shortfall(state: dict) -> bool:
@@ -1249,6 +1341,8 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
                                                  state["account"])
         cutoff = cutoff_of(state, previous, sources, server, first)
         if entry is None:
+            if not first:
+                cutoff = hidden_cutoff(state, key, cutoff)
             entry = state["repos"][key] = new_entry(listed, cutoff)
         elif entry["out_of_scope"] in BY_CHOICE:
             entry.update(cutoff=cutoff, baselined=False)
@@ -1614,6 +1708,9 @@ def run(args) -> int:
                           f"{one_line(state['account'])}, not {login}; it is left as it is: "
                           f"pin `scan.account`, or move state/{STATE_NAME} aside to start a "
                           "new baseline")
+        # Said once the token is known to be the ledger's account's (or there is no
+        # ledger): `drop` acts on no other scan.
+        Path(args.out, "owner").write_text(login)
         return scan_with(api, args, config, state_dir, state, login, started, now)
     finally:
         # Written when throttled, and dropped after a scan that was not.
@@ -1745,6 +1842,31 @@ def delivered(args) -> int:
     return 0
 
 
+def drop(args) -> int:
+    """Empty the queue after a scan that began with notify on and found it off
+    when it ended (lib/scan.sh read the manifest, and read it again to be sure).
+    Only for the account that scan verified as its own, and the ledger's: a scan
+    that did not get that far has not checked whose queue this is, and one
+    pinned to somebody else, at the start or now, is not this ledger's to drop."""
+    config = config_of(args)
+    if config.get("configured") is not True or config["notify"]:
+        return 0
+    try:
+        owner = Path(args.owner).read_text().strip()
+    except OSError:
+        return 0
+    state_dir = Path(args.state_dir)
+    state = load(state_dir)
+    if state is None or not state["queued"] or owner.casefold() != state["account"].casefold():
+        return 0
+    for pin in (config.get("account"), args.started_with or None):
+        if pin is not None and pin.casefold() != owner.casefold():
+            return 0
+    state["queued"] = []
+    save(state_dir, state)
+    return 0
+
+
 def health(args) -> int:
     """Tab-separated: the last good scan (epoch or -), the repositories unread
     for over a day, and 1 where the repository list has been short that long."""
@@ -1769,11 +1891,14 @@ def main(argv=None) -> int:
                                  ("clear", clear, ("--acks",)),
                                  ("pending", pending, ("--config",)),
                                  ("delivered", delivered, ("--config",)),
+                                 ("drop", drop, ("--config", "--owner")),
                                  ("health", health, ())):
         one = sub.add_parser(verb, allow_abbrev=False)
         one.set_defaults(handler=handler)
         for option in ("--state-dir", *needs):
             one.add_argument(option, required=True)
+        if verb == "drop":
+            one.add_argument("--started-with", default=None)
         if verb == "run":
             for flag in ("--new", "--json", "--notify"):
                 one.add_argument(flag, action="store_true")

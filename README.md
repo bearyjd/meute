@@ -500,7 +500,15 @@ token or authorise single sign-on. A repository that left the listing and return
 keeps the cutoff it had. What GitHub hides **without saying so** (an organisation
 that restricts the token and is missing from your organisations from the start, a
 repository not granted to a fine-grained token) cannot be told from new access:
-when it first appears, what was filed before the previous scan stays silent.
+when it first appears, what was filed before the previous scan stays silent. Except
+for a token with no `X-OAuth-Scopes` header (fine-grained or app), the one that
+lists only what it was granted: the ledger then keeps `limited`, where your listing
+counted from before the first such scan and the repository ids it has shown since.
+A repository the ledger has not held and no such listing showed counts from that
+time, so what was filed in it meanwhile is announced when it appears. The record ends
+with a whole listing by a token with scopes and no row the scan cannot use. A ledger
+written before this has no record: it starts at the first such scan, and what a
+hidden repository gained earlier stays silent.
 
 ### What a failed read does
 
@@ -557,7 +565,13 @@ A scan reads the `scan:` section again once it holds the scan lock. When it come
 to send, it reads the manifest once more, and both whether to send (the `scan:`
 section and its `notify:`) and where (`policy.alert_cmd`) come from that one
 reading: a manifest changed while GitHub was being read is followed whole, so with
-`notify:` removed meanwhile nothing is sent, whatever the new destination. A scan
+`notify:` removed meanwhile nothing is sent, whatever the new destination, and the
+queue is dropped, so turning it back on sends no old counts. That needs a `scan:`
+section with `notify:` left out, still the same two seconds later in a copy at least
+that old (a manifest being saved in place can read as a prefix): otherwise the queue
+waits for the next scan. It is also dropped only for the account the scan verified,
+which is the ledger's and the one `scan.account` pinned at the start and at the end.
+The manifest is copied without blocking and only if it is a regular file. A scan
 that cannot reach GitHub still sends what is queued, but nothing is sent while
 `scan.account` names another login than the state's, or after the pinned token
 authenticated as someone else. The command runs without `GH_TOKEN`,
