@@ -45,7 +45,10 @@ anything by itself.
 
 Managed runs and the Fleet controls have merged (Fleet plugin PR #42). The
 [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
-verified a stop request sent while the ledger still showed **Running**, and a
+showed that a stop request sent while the ledger still showed **Running** is
+accepted (HTTP 202) without proof of termination: the workload was already
+dead, and recovery later marked the run `unconfirmed`. It is not a verified
+stop. A
 [joint check on Paseo 0.19.1](MANAGED-RUN-OPERATIONS.md#tested-paseo-versions)
 exercised both start and stop. Before enrolling the live fleet, check the
 provider account available to the systemd service, choose the scopes shared by
