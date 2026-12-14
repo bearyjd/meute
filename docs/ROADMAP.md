@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `ba66c38`.
+Status of Meute as of `main` at `baf73a6`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -19,77 +19,81 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 - Early GitHub triage and `meute scan` (#80 to #86), and the managed read
   surface for a disposable Fleet listener (#72).
 - Managed host runs with a scoped API, verified stop receipts, reconciliation,
-  recovery and failed-unit retirement landed in [Meute PR #94](https://github.com/bearyjd/meute/pull/94).
+  recovery and failed-unit retirement landed in [Meute PR #94](https://github.com/bearyjd/meute/pull/94),
+  with the launch and recovery hardening in #96 and the concurrent-start,
+  systemd 254 and failed-unit fixes in #102.
+- Web project selector over the pinned GitHub account's repositories (#98);
+  `meute budget show|set` and the managed API `budget` scope (#99, #100); a
+  systemd user unit template for `meute web` (#101); `tui/serve.py` and the
+  `textual-serve` dependency removed (#103).
+- Scan and triage follow-ups of issue #90: A, B and E (#104), C (#106), D
+  (#91). `meute health` reads a scan that never succeeded under a private
+  `HOME` correctly (#108, closes issue #92).
+- `codex` gets its prompt on stdin, not in argv (#110, the code half of issue #51).
 
 ## In progress / in review
 
-- [Meute PR #96](https://github.com/bearyjd/meute/pull/96) brings the
-  approved-input snapshot, missing-store
-  guard, independent launch recovery and per-launch service names to the
-  merged API. See [Managed run operations](MANAGED-RUN-OPERATIONS.md) for
-  its backup, upgrade and rollback procedure.
-- The [Meute Fleet controls](https://github.com/bearyjd/meute-fleet-plugin/pull/42)
-  have merged. The [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
-  verified a stop request sent while the ledger still showed **Running**. A separate
-  [joint check on Paseo 0.19.1](MANAGED-RUN-OPERATIONS.md#tested-paseo-versions)
-  exercised both start and stop on the daemon version planned for the pilot.
-  Before enrolling the live fleet, check the provider account available to the
-  systemd service, choose the scopes shared by clients on the existing daemon,
-  and start with a single daily slot.
+Open draft pull requests, none merged. For PRP-004 (container review and
+publish), everything stays off by default, fails closed and never merges
+anything by itself.
+
+- #105: codex adapter sets the 429 hold narrowly. Review found the match too
+  broad, so it is not ready.
+- #107: PRP-004 review verdict parser (`report.py verdict`). Draft.
+- #109: PRP-004 publish script (`lib/publish.sh`). Inert: nothing calls it yet.
+- #111: PRP-004 opt-in `review:` manifest key and the `state/stages` row. Draft.
+
+Managed runs and the Fleet controls have merged (Fleet plugin PR #42). The
+[listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
+verified a stop request sent while the ledger still showed **Running**, and a
+[joint check on Paseo 0.19.1](MANAGED-RUN-OPERATIONS.md#tested-paseo-versions)
+exercised both start and stop. Before enrolling the live fleet, check the
+provider account available to the systemd service, choose the scopes shared by
+clients on the existing daemon, and start with a single daily slot. See
+[Managed run operations](MANAGED-RUN-OPERATIONS.md) for the backup, upgrade and
+rollback procedure.
 
 ## Planned / open
 
 ### Scan and triage follow-ups, issue #90
 
-Deferred when #88 was narrowed. Earlier attempts failed adversarial review and
-are reference only (branch `fix/scan-followups-87`).
+Issue #90 is still open. Items A, B, C, D and E are done: A, B and E in #104
+(queue left in place when `notify` is turned off, tokens that cannot list
+organisations, attempts at the deadline), C in #106 (unpinned triage holds the
+token gh used at start; `gh_community.py` and enterprise `GH_HOST` are not
+covered, so unpinned triage collects from github.com only), D in #91 (cookie
+removed). Earlier attempts failed adversarial review and are reference only
+(branch `fix/scan-followups-87`).
 
-- A. Queue left in place when `notify` is turned off during a scan (Medium).
-- B. Tokens that cannot list organisations still advance the listing cutoff
-  (Medium).
-- C. Unpinned triage held the token gh used at start, so a mid-run
-  `gh auth switch` no longer changes it (done). `gh_community.py` and enterprise
-  `GH_HOST` are not covered: unpinned triage now collects from github.com only.
-- D. Session cookie scope: done in #91 (cookie removed). The issue checkbox is
-  still open as of this writing.
-- E. A deadline expiring just before dispatch marks a lookup or page as
-  attempted (Low).
-- A per-item "detail" notification mode (removed from #86), only if counts prove
-  insufficient.
-
-### Issue #92: `meute health` and a scan that never succeeded
-
-`meute health` times a scan only from the timer unit file. With a private or
-replaced `HOME` a configured scan that never succeeded reads healthy. Proposed
-fix in the issue: record the last successful scan time in `state/`.
+What remains is a per-item "detail" notification mode (removed from #86), only
+if counts prove insufficient.
 
 ### Issue #51: claude prompt on stdin
 
-The change merged in #85 ("Refs #51"); the issue is still open. #85 states what
-it did not verify: no run in the pinned image with a real token, the
-`distrobox-host-exec podman` route, and `codex`, which still takes its prompt as
-an argument (documented in the README). Whether #51 can be closed is the
-owner's call.
+Issue #51 is open. The claude half merged in #85 and the codex half in #110
+(both engines now get the prompt on stdin, on the host and in a container). Not
+verified: a run in the pinned image with a real token, and the
+`distrobox-host-exec podman` route; neither has been run. Whether #51 can be
+closed is the owner's call.
 
 ### PRP-004, phases not built
 
 Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 (open items). Phases 1, 2a and 2b are merged; the rest is not.
 
-- Phase 3: Codex observed (an observation week), needs a Codex quota probe and
-  the credentials fixed first.
-- Phase 4: review stage (and demotion).
+- Phase 3: Codex observed (an observation week). The week has not happened; it
+  needs a Codex quota probe and the credentials fixed first.
+- Phase 4: review stage (and demotion). Pieces are in draft (#107 verdict
+  parser, #111 opt-in key); none is merged.
 - Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`
-  keys, but nothing acts on them).
-- Phase 6: GitHub MCP in the review stage.
-- Phase 7: spec and critique on Fable.
+  keys, but nothing acts on them). The publish script is in draft (#109) and
+  inert; none is merged.
+- Phase 6: GitHub MCP in the review stage. Not started.
+- Phase 7: spec and critique on Fable. Not started.
 - Open items in section 8, among them: the preflight cannot detect a revoked
   credential; which directory codex's `-s workspace-write` sandbox derives its
   writable root from; the OAuth refresh-token rotation test; `gh pr checks`
   exit status on a PR with zero checks.
-- The PRP's own status lines (header, Claude token secret rows) still describe
-  the token-secret work as "built on `feat/claude-token-secret`, pending
-  review"; it merged as #29.
 
 ### PRP-002 and PRP-003
 
@@ -100,12 +104,16 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 
 ### Milestone 3 run control
 
-#75 states that "run control (3.2 to 3.4)" was out of scope there. Of those,
-3.2 (run selections) is merged (#79) and starts nothing: the README says
-"Starting one is a later roadmap step". The later steps (3.3, 3.4) are not
-described in this repository; the roadmap that numbers them is not here, so
-their scope is unknown. Readiness 4.1 and 4.2 are merged; any later 4.x is
-likewise not described here.
+3.2 (run selections) is merged (#79). The later run-control steps (3.3, 3.4)
+have two local branches, both kept, neither deleted:
+
+- The prototype host-stop branch is obsolete: it was ported to main through #94
+  and #96 (managed runs).
+- The 3.4 run-stop branch is superseded for host runs but not for container
+  runs. Main's managed runs refuse a selection whose runtime is not `host`, so
+  stopping a container run has no equivalent on main yet.
+
+Readiness 4.1 and 4.2 are merged; any later 4.x is not described here.
 
 ### Housekeeping
 

@@ -11,22 +11,34 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
+### Changed
+- `codex` receives its prompt on stdin instead of as an argument, on the host and in a container (#110, refs #51).
+
 ### Removed
-- `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
+- `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed (#103).
 
 ### Added
+- `meute web --gh-account LOGIN`: a project selector in the Run tab that lists that
+  account's repositories (own and organisation, no forks or archived) and stages the
+  local checkout of a ticked one. A repository with no checkout in the last plan scan
+  is listed but cannot be staged; the server re-checks the checkout's origin on enqueue (#98).
 - `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
-- Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
+- Managed API: a separate `budget` scope (#100). `GET /api/v1/managed/budget` (`read`) shows the
   ceiling, any override and the week's spend; `POST` (`budget`) sets it through
   `meute budget set`, as `paseo:<operator>`, with optional compare-and-set.
-- `meute budget show|set`: read and change the permanent weekly ceiling
+- `meute budget show|set` (#99): read and change the permanent weekly ceiling
   (`--weekly-cost USD` or `--weekly-runs N`) in `repos.local.yaml` with a
   one-line, comment-preserving edit, a `.bak`, an optional `--expect`
   compare-and-set, and a row in `state/budget-changes.log`. It refuses the
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Fixed
-- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#92).
+- `meute scan`: a scan that ends with `notify` off no longer leaves the queue in place;
+  a token that cannot list organisations no longer advances the listing cutoff; a
+  repository counts as attempted only when a call naming it was started (#90 items A, B, E, #104).
+- Unpinned triage holds the token `gh` used at start, so a later `gh auth switch` does not
+  change it mid-run; unpinned triage collects from github.com only (#90 item C, #106).
+- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#108, issue #92).
 - Managed API: `start` while another managed run is `launching` or `running` is refused
   with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the
   runner lock. A replayed request key still returns its stored receipt, and a dead run that
