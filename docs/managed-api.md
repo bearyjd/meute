@@ -135,6 +135,14 @@ backup, upgrade and rollback.
   unit that is gone or belongs to a different invocation is final: it is
   logged and never reset. None of this changes the stopped result. Recovery's
   messages go to the listener's stderr prefixed `managed-recover:`.
+- The same retirement applies to the other terminal runs that can leave a
+  `failed` unit: a run that ended `finished` with a non-zero `exit_code` (for
+  example 11, the runner lock), and an `unconfirmed` run, such as one killed
+  out of band, once it is reconciled. The unit must be the invocation the run
+  recorded. A run that is still `launching`, `running` or `stopping`, or
+  `unconfirmed` and not yet reconciled, is never touched. A clean exit leaves no
+  failed unit and creates no obligation. Runs that ended before this change are
+  not retired retroactively.
 - A stop of a **launching** run that was never admitted (no invocation or
   cgroup, same boot and machine) is closed directly as `stopped` with
   `proof.evidence = "admission-closed"` and no fleet hold: leaving `launching`
@@ -203,7 +211,7 @@ A run object has: `id`, `origin`, `slot`, `phase` (`launching`, `running`,
 `exit_code`, `reason`, `proof`, `reconciliation`, `fleet_hold`,
 `scratch_cleanup_pending`, `retire_pending` and `can_stop`. `retire_pending`
 is true while Meute still owes a reset of the run's `failed` systemd unit
-after a stop (see Stopping); a client can show it as an unretired unit.
+after a stop, a failed finish or a reconcile (see Stopping); a client can show it as an unretired unit.
 
 ### Budget
 
@@ -232,7 +240,8 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 403 | `writes-disabled` | `start`: managed starts are disabled by the owner flag |
 | 404 | `not-found` | unknown route, listener disabled, or unknown run (`run`, `stop`, `reconcile`) |
 | 404 | `selection-not-found` | `start`: the selection is unavailable for this operator |
-| 409 | `fleet-held` | `start`: a run is holding the fleet |
+| 409 | `fleet-held` | `start`: a run is stopping, or is `unconfirmed` and not yet reconciled |
+| 409 | `run-active` | `start`: another managed run is `launching` or `running`; stop it or wait. A replay of an earlier key still returns its stored receipt |
 | 409 | `key-conflict` | `start`, `stop`, `reconcile`: the key was used for different input |
 | 409 | `selection-consumed` | `start`: the selection was already started |
 | 409 | `selection-changed` | `start`: the manifest or policy changed after staging |
@@ -244,6 +253,7 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 409 | `run-not-unconfirmed` | `reconcile`: the run is not `unconfirmed` |
 | 409 | `reconciliation-evidence-unavailable` | `reconcile`: drain could not be verified |
 | 500 | `internal-error` | unexpected server error (all routes) |
+| 503 | `systemd-too-old` | `start`: the host's systemd is older than 254 (see the operations runbook) |
 | 503 | `unavailable` | the managed run service failed or refused for another reason |
 
 `admission-closed` is a reconciliation evidence value in a run's

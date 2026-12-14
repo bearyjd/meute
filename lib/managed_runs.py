@@ -47,6 +47,50 @@ class FleetHeld(Refused):
         self.run_id = run_id
 
 
+# systemd-run --expand-environment= is "Added in version 254" (systemd-run(1)).
+SYSTEMD_MINIMUM = 254
+
+
+class SystemdTooOld(Refused):
+    def __init__(self, version):
+        super().__init__("systemd too old for managed runs")
+        self.version = version
+
+
+def parse_systemd_version(text):
+    """The major version from `systemctl --version` output, or None."""
+    match = re.match(r"systemd (\d+)", text.lstrip())
+    return int(match.group(1)) if match else None
+
+
+def systemd_version():
+    try:
+        result = subprocess.run(["systemctl", "--version"], capture_output=True, text=True,
+                                timeout=4)
+        return parse_systemd_version(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, TypeError, AttributeError):
+        return None
+
+
+def require_systemd():
+    """Refuse up front on a systemd that lacks what managed launches pass.
+
+    An unreadable version is not a refusal: the launch itself still reports a
+    systemd-run that rejects an option.
+    """
+    version = systemd_version()
+    if version is not None and version < SYSTEMD_MINIMUM:
+        raise SystemdTooOld(version)
+
+
+class RunActive(Refused):
+    """A manual start while a managed run is launching or running."""
+
+    def __init__(self, run_id):
+        super().__init__("run-active")
+        self.run_id = run_id
+
+
 def mark_store_initialized():
     marker = STATE / receipts.MANAGED_STORE_MARKER
     try:
@@ -185,6 +229,20 @@ def held_run(db, *, ignore=""):
         elif reconciliation(row) is None:
             return row["id"]
     return None
+
+
+def active_run(db):
+    """A managed run, of any origin, that is launching or running.
+
+    Not a fleet hold: scheduled starts and the runner's own gate ignore it
+    (bin/run.sh's lock still serializes them). Only a manual start is refused,
+    so it fails up front rather than ending `finished` with exit 11.
+    """
+    if db is None:
+        return None
+    row = db.execute("""SELECT id FROM runs WHERE phase IN ('launching', 'running')
+                        ORDER BY created, id""").fetchone()
+    return row["id"] if row else None
 
 
 def require_admission(db, *, ignore=""):
@@ -347,7 +405,20 @@ def rejoin_launch(db, row):
     return view(row)
 
 
-def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime_limit=2400):
+def launch(db, **kwargs):
+    try:
+        return _launch(db, **kwargs)
+    except RunActive:
+        if kwargs.get("selection") is None:
+            raise
+    # A run that died can still read `running` until recovery looks at it
+    # (the listener's loop runs every 30 s). Let recovery settle the ledger
+    # once, then decide again, so a dead run never blocks starts.
+    recover(db)
+    return _launch(db, **kwargs)
+
+
+def _launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime_limit=2400):
     manual = selection is not None
     origin = "manual" if manual else "scheduled"
     binding = request_id(operator, "run.start", key) if manual else None
@@ -360,6 +431,9 @@ def launch(db, *, slot=None, selection=None, operator="timer", key=None, runtime
             if existing:
                 return rejoin_launch(db, run_row(db, existing))
             require_admission(db)
+            blocker = active_run(db)
+            if blocker is not None:
+                raise RunActive(blocker)
             if not receipts.writes_enabled(str(STATE)):
                 raise Refused("writes-disabled")
             inputs = check_selection(selection, operator, manifest, policy)
@@ -649,8 +723,9 @@ def reconcile(db, run_id, operator, key):
         if reconciliation(row) is None:
             proof = drained_evidence(row)
             record = {"operator": operator, "evidence": proof, "observed_at": int(time.time())}
-            db.execute("""UPDATE runs SET reconciliation=?, launch_hash=NULL, scratch_pending=1
-                          WHERE id=?""", (json.dumps(record), run_id))
+            db.execute("""UPDATE runs SET reconciliation=?, launch_hash=NULL, scratch_pending=1,
+                          retire_pending=? WHERE id=?""",
+                       (json.dumps(record), int(bool(row["invocation"])), run_id))
         db.execute("INSERT INTO requests VALUES (?, ?, ?)", (binding, run_id, run_id))
     return view(run_row(db, run_id))
 
@@ -697,18 +772,25 @@ def reset_failed(name):
 
 
 def retire_unit(row):
-    """Reset the exact unit of one stopped run; returns a short outcome word.
+    """Reset the exact unit of one terminal run; returns a short outcome word.
 
-    Only called once the stop proof is durable. The name comes from a validated
-    run id and nothing is reset unless the unit is the same invocation that the
-    proof recorded and is not running.
+    Only called once the run's outcome is durable: a stop proof, a finished
+    non-zero exit, or a reconciled unconfirmed run. The name comes from a
+    validated run id and nothing is reset unless the unit is the same
+    invocation the run recorded and is not running.
     """
     name = run_unit(row)
-    proof = json.loads(row["proof"]) if row["proof"] else {}
-    invocation = proof.get("invocation") if isinstance(proof, dict) else None
+    if row["phase"] == "stopped":
+        proof = json.loads(row["proof"]) if row["proof"] else {}
+        invocation = proof.get("invocation") if isinstance(proof, dict) else None
+    elif row["phase"] == "finished" or (row["phase"] == "unconfirmed"
+                                        and reconciliation(row) is not None):
+        invocation = row["invocation"]
+    else:
+        return "unit-active"  # Not terminal: never ours to reset yet.
     if not invocation or invocation != row["invocation"]:
         return "no-invocation-proof"
-    info = show_unit(run_unit(row))
+    info = show_unit(name)
     if info.get("LoadState") == "not-found":
         return "gone"
     if info.get("InvocationID") != invocation:
@@ -726,9 +808,13 @@ FINAL_RETIRE_OUTCOMES = {"retired", "gone", "invocation-changed", "no-invocation
 
 def retire_failed_units(db, *, only=None):
     for row in db.execute("""SELECT * FROM runs WHERE retire_pending=1
-                             AND phase='stopped' AND proof IS NOT NULL AND (id=? OR ? IS NULL)""",
-                          (only, only)).fetchall():
+                             AND phase IN ('stopped', 'finished', 'unconfirmed')
+                             AND (id=? OR ? IS NULL)""", (only, only)).fetchall():
         run_id = row["id"]
+        if row["phase"] == "stopped" and row["proof"] is None:
+            continue  # A stop obligation exists only with its proof.
+        if row["phase"] == "unconfirmed" and reconciliation(row) is None:
+            continue  # Still holding the fleet; reconcile first.
         try:
             outcome = retire_unit(row)
         except Exception as exc:  # The stop outcome is final; try again next pass.
@@ -829,7 +915,9 @@ def recover_locked(db, *, only=None):
                               WHERE id=? AND phase=? AND exit_code IS ?""",
                            (phase, reason, json.dumps(proof) if proof else None,
                             int(phase in {"finished", "stopped"}),
-                            int(phase == "stopped" and proof is not None), row["id"],
+                            int((phase == "stopped" and proof is not None)
+                                or (phase == "finished" and bool(row["invocation"])
+                                    and row["exit_code"] not in (None, 0))), row["id"],
                             row["phase"], row["exit_code"]))
 
 
@@ -851,6 +939,7 @@ def main():
     status = actions.add_parser("status")
     status.add_argument("run_id")
     actions.add_parser("recover")
+    actions.add_parser("systemd-check")
     gate = actions.add_parser("_gate")
     gate.add_argument("--current", default="")
     gate.add_argument("--required", action="store_true")
@@ -864,7 +953,13 @@ def main():
     watch.add_argument("recovery_id")
     args = cli.parse_args()
     try:
+        if args.action == "systemd-check":
+            version = systemd_version()
+            ok = version is None or version >= SYSTEMD_MINIMUM
+            print(json.dumps({"ok": ok, "version": version, "minimum": SYSTEMD_MINIMUM}))
+            return 0 if ok else 1
         if args.action in {"start", "scheduled"}:
+            require_systemd()
             try:
                 import dbus  # noqa: F401
                 from gi.repository import GLib  # noqa: F401
@@ -914,7 +1009,11 @@ def main():
                 return 1
         print(json.dumps(result))
         return 0
-    except FleetHeld as exc:
+    except SystemdTooOld as exc:
+        print(json.dumps({"error": str(exc), "found": exc.version,
+                          "minimum": SYSTEMD_MINIMUM}), file=sys.stderr)
+        return 1
+    except (FleetHeld, RunActive) as exc:
         print(json.dumps({"error": str(exc), "run_id": exc.run_id}), file=sys.stderr)
         return FLEET_HELD_EXIT if args.action == "_gate" else 1
     except (OSError, ValueError, sqlite3.Error, selections.Rejected) as exc:

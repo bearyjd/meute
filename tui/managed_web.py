@@ -91,6 +91,9 @@ MESSAGES = {
     "key-conflict": (409, "key-conflict", "Request key was used for different input"),
     "writes-disabled": (403, "writes-disabled", "Managed starts are disabled"),
     "fleet-held": (409, "fleet-held", "A managed run is holding the fleet"),
+    "run-active": (409, "run-active", "Another managed run is launching or running"),
+    "systemd too old for managed runs": (
+        503, "systemd-too-old", "systemd is too old for managed runs; Meute needs systemd 254 or newer"),
     "run-not-unconfirmed": (409, "run-not-unconfirmed", "The run does not need reconciliation"),
     "reconciliation-evidence-unavailable": (
         409, "reconciliation-evidence-unavailable", "Meute could not verify the run has drained"),

@@ -1,6 +1,7 @@
 """Regression checks for the host-run state machine without a user manager."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -97,6 +98,65 @@ class ManagedRunsTests(unittest.TestCase):
             self.assertEqual(managed.run_unit(row), managed.unit(run_id))
         with self.assertRaisesRegex(managed.Refused, "invalid managed unit id"):
             managed.run_unit({"id": run_id, "unit_id": ""})
+
+    def manual_start(self, db, selection, key):
+        inputs = managed.SelectionInputs({"slot": "daily"}, {"timeout_seconds": 60}, b"", b"", b"")
+        with (patch.object(managed.receipts, "writes_enabled", return_value=True),
+              patch.object(managed, "check_selection", return_value=inputs)):
+            return managed.launch(db, selection=selection, operator="fixture", key=key)
+
+    def test_manual_start_is_refused_while_a_managed_run_is_active(self):
+        for origin_phase in ("launching", "running"):
+            with self.subTest(phase=origin_phase), managed.database() as db:
+                first = self.manual_start(db, "a" * 32, "start-first")
+                with managed.write(db):
+                    db.execute("UPDATE runs SET phase=? WHERE id=?", (origin_phase, first["id"]))
+                spawned = self.spawn.call_count
+                with patch.object(managed, "recover") as recover:
+                    with self.assertRaises(managed.RunActive) as caught:
+                        self.manual_start(db, "b" * 32, "start-second")
+                self.assertEqual(caught.exception.run_id, first["id"])
+                self.assertNotIsInstance(caught.exception, managed.FleetHeld)
+                recover.assert_called_once()  # One settling pass, then the refusal stands.
+                self.assertEqual(self.spawn.call_count, spawned)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+                self.assertIsNone(db.execute("SELECT 1 FROM requests WHERE target=?",
+                                             ("b" * 32,)).fetchone())
+                with managed.write(db):
+                    db.execute("DELETE FROM runs")
+                    db.execute("DELETE FROM requests")
+
+    def test_replay_of_a_start_key_still_returns_its_receipt_while_the_run_is_active(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            with managed.write(db):
+                db.execute("UPDATE runs SET phase='running' WHERE id=?", (first["id"],))
+            self.assertEqual(self.manual_start(db, "a" * 32, "start-first")["id"], first["id"])
+            with self.assertRaisesRegex(managed.Refused, "key-conflict"):
+                self.manual_start(db, "b" * 32, "start-first")
+
+    def test_dead_run_that_still_reads_running_does_not_block_a_start(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
+                              hierarchy=?, exit_code=11 WHERE id=?""",
+                           (managed.cgroup_hierarchy(), first["id"]))
+            gone = {"LoadState": "loaded", "InvocationID": "inv", "ActiveState": "failed",
+                    "MainPID": "0", "Job": ""}
+            with (patch.object(managed, "show_unit", return_value=gone),
+                  patch.object(managed, "empty", return_value=True),
+                  patch.object(managed, "retire_failed_units")):
+                second = self.manual_start(db, "b" * 32, "start-second")
+            self.assertEqual(managed.run_row(db, first["id"])["phase"], "finished")
+            self.assertNotEqual(second["id"], first["id"])
+
+    def test_active_run_blocks_neither_scheduled_starts_nor_the_runner_gate(self):
+        with managed.database() as db:
+            first = self.manual_start(db, "a" * 32, "start-first")
+            self.assertEqual(managed.active_run(db), first["id"])
+            managed.require_admission(db)
+            self.assertNotEqual(managed.launch(db, slot="weekly")["id"], first["id"])
 
     def test_scheduled_coordinator_rejoins_a_pending_slot(self):
         with managed.database() as db:
@@ -520,6 +580,54 @@ class QuickStopTests(unittest.TestCase):
                              "stopping")
 
 
+class SystemdFloorTests(unittest.TestCase):
+    def test_version_parsing(self):
+        for text, version in (("systemd 252 (252.31-1~deb12u1)\n+PAM", 252),
+                              ("systemd 254\n", 254), ("systemd 259 (259.9-0ubuntu0.1)", 259),
+                              ("", None), ("not systemd 255", None), ("systemd x", None)):
+            self.assertEqual(managed.parse_systemd_version(text), version, text)
+
+    def run_cli(self, version, *argv):
+        with (patch.object(managed, "systemd_version", return_value=version),
+              patch.object(sys, "argv", ["managed_runs.py", *argv]),
+              patch.object(sys, "stderr", new=io.StringIO()) as err,
+              patch.object(sys, "stdout", new=io.StringIO()) as out):
+            code = managed.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_old_systemd_is_refused_before_any_launch(self):
+        with patch.object(managed, "launch") as launch, patch.object(managed, "database") as database:
+            for argv in (("start", "a" * 32, "--key", "start-example"), ("scheduled", "daily")):
+                code, _, err = self.run_cli(252, *argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(err), {"error": "systemd too old for managed runs",
+                                                   "found": 252, "minimum": 254})
+            launch.assert_not_called()
+            database.assert_not_called()
+
+    def test_floor_is_inclusive_and_unknown_version_does_not_refuse(self):
+        for version in (254, 255, None):
+            with patch.object(managed, "systemd_version", return_value=version):
+                managed.require_systemd()
+        with patch.object(managed, "systemd_version", return_value=253):
+            with self.assertRaises(managed.SystemdTooOld) as caught:
+                managed.require_systemd()
+        self.assertEqual(caught.exception.version, 253)
+
+    def test_check_action_reports_version_and_exit_status(self):
+        self.assertEqual(self.run_cli(252, "systemd-check")[0], 1)
+        code, out, _ = self.run_cli(255, "systemd-check")
+        self.assertEqual((code, json.loads(out)), (0, {"ok": True, "version": 255, "minimum": 254}))
+        self.assertEqual(self.run_cli(None, "systemd-check")[0], 0)
+
+    def test_systemd_version_reads_systemctl_and_survives_failure(self):
+        done = subprocess.CompletedProcess([], 0, stdout="systemd 252 (252.1)\n")
+        with patch.object(managed.subprocess, "run", return_value=done):
+            self.assertEqual(managed.systemd_version(), 252)
+        with patch.object(managed.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(managed.systemd_version())
+
+
 class RetireFailedUnitTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -639,17 +747,105 @@ class RetireFailedUnitTests(unittest.TestCase):
             self.reset.assert_not_called()
             self.assertEqual(self.pending(db, run_id), 0)
 
-    def test_only_a_stop_proof_creates_the_obligation(self):
+    def running_run(self, db, exit_code=None):
+        run_id = managed.launch(db, slot="daily")["id"]
+        with managed.write(db):
+            db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
+                          hierarchy=?, exit_code=? WHERE id=?""",
+                       (managed.cgroup_hierarchy(), exit_code, run_id))
+        return run_id
+
+    def recover_dead(self, db, **fields):
+        with (patch.object(managed, "show_unit", return_value=self.info(**fields)),
+              patch.object(managed, "empty", return_value=True)):
+            managed.recover_locked(db)
+
+    def test_finished_with_a_failure_exit_creates_the_obligation_and_is_retired(self):
+        with managed.database() as db:
+            run_id = self.running_run(db, exit_code=11)
+            self.recover_dead(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("finished", 1))
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once_with(f"meute-managed-{run_id}-{row['unit_id']}.service")
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["exit_code"], 11)
+
+    def test_clean_finish_and_never_admitted_run_have_no_obligation(self):
+        with managed.database() as db:
+            run_id = self.running_run(db, exit_code=0)
+            self.recover_dead(db, ActiveState="inactive")
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["phase"], "finished")
+            retired = managed.launch(db, slot="weekly")["id"]
+            with managed.write(db):
+                db.execute("""UPDATE runs SET phase='finished', exit_code=75, reason='x'
+                              WHERE id=?""", (retired,))
+            self.assertEqual(self.pending(db, retired), 0)
+
+    def test_killed_run_is_retired_only_after_reconcile(self):
+        with managed.database() as db:
+            run_id = self.running_run(db)  # No runner outcome: it was killed out of band.
+            self.recover_dead(db)
+            row = managed.run_row(db, run_id)
+            self.assertEqual((row["phase"], row["retire_pending"]), ("unconfirmed", 0))
+            with patch.object(managed, "show_unit", return_value=self.info()):
+                managed.retire_failed_units(db)
+            self.reset.assert_not_called()
+            with managed.write(db):  # Even a forced flag cannot reset a held run's unit.
+                db.execute("UPDATE runs SET retire_pending=1 WHERE id=?", (run_id,))
+            with patch.object(managed, "show_unit", return_value=self.info()) as show:
+                managed.retire_failed_units(db)
+            show.assert_not_called()
+            self.reset.assert_not_called()
+            with managed.write(db):
+                db.execute("UPDATE runs SET retire_pending=0 WHERE id=?", (run_id,))
+            with (patch.object(managed, "show_unit", return_value=self.info(ControlGroup="")),
+                  patch.object(managed, "empty", return_value=True)):
+                managed.reconcile(db, run_id, "operator", "reconcile-example")
+                self.assertEqual(self.pending(db, run_id), 1)
+                managed.retire_failed_units(db)
+            self.reset.assert_called_once()
+            self.assertEqual(self.pending(db, run_id), 0)
+            self.assertEqual(managed.run_row(db, run_id)["phase"], "unconfirmed")
+
+    def test_reconciled_run_that_never_had_a_unit_has_no_obligation(self):
         with managed.database() as db:
             run_id = managed.launch(db, slot="daily")["id"]
             with managed.write(db):
-                db.execute("""UPDATE runs SET phase='running', invocation='inv', cgroup='/c',
-                              hierarchy=?, exit_code=1""", (managed.cgroup_hierarchy(),))
-            with (patch.object(managed, "show_unit", return_value=self.info()),
-                  patch.object(managed, "empty", return_value=True)):
-                managed.recover_locked(db)
-            row = managed.run_row(db, run_id)
-            self.assertEqual((row["phase"], row["retire_pending"]), ("finished", 0))
+                db.execute("UPDATE runs SET phase='unconfirmed' WHERE id=?", (run_id,))
+            managed.reconcile(db, run_id, "operator", "reconcile-example")
+            self.assertEqual(self.pending(db, run_id), 0)
+
+    def test_running_run_is_never_reset_even_if_flagged(self):
+        with managed.database() as db:
+            run_id = self.running_run(db)
+            with managed.write(db):
+                db.execute("UPDATE runs SET retire_pending=1 WHERE id=?", (run_id,))
+            with patch.object(managed, "show_unit", return_value=self.info()) as show:
+                managed.retire_failed_units(db)
+            show.assert_not_called()
+            self.reset.assert_not_called()
+            self.assertEqual(managed.retire_unit(managed.run_row(db, run_id)), "unit-active")
+
+    def test_finished_run_keeps_every_unit_safety_check(self):
+        for fields, resets, pending in (({"InvocationID": "other"}, 0, 0), ({"ActiveState": "active"}, 0, 1),
+                                        ({"MainPID": "9"}, 0, 1), ({"Job": "3"}, 0, 1),
+                                        ({"LoadState": "not-found", "InvocationID": ""}, 0, 0)):
+            with self.subTest(fields=fields), managed.database() as db:
+                run_id = self.running_run(db, exit_code=1)
+                self.recover_dead(db)
+                with patch.object(managed, "show_unit", return_value=self.info(**fields)):
+                    managed.retire_failed_units(db)
+                self.assertEqual(self.reset.call_count, resets)
+                self.assertEqual(self.pending(db, run_id), pending)
+                with managed.write(db):
+                    db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
+    def test_stopped_run_without_proof_is_never_retired(self):
+        with managed.database() as db:
+            run_id = managed.launch(db, slot="daily")["id"]
             with managed.write(db):
                 db.execute("UPDATE runs SET phase='stopped', retire_pending=1, proof=NULL")
             managed.retire_failed_units(db)

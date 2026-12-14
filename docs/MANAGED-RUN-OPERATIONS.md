@@ -2,6 +2,18 @@
 
 This runbook applies to managed Linux host runs with per-launch systemd service identities. Use the same Meute checkout path and Unix user throughout an upgrade. The systemd user manager, cgroup identity and stored selection paths are part of the run's evidence. The rollout status is in the [roadmap](ROADMAP.md).
 
+## Requirements
+
+Managed launches need **systemd 254 or newer** as the user manager. Meute
+starts each run and its recovery worker with `systemd-run --expand-environment=no`,
+and the systemd-run manual page marks that option "Added in version 254". An older
+systemd (Debian 12 ships 252) rejects it. Meute checks the version before it
+launches: `meute managed-run start` and `scheduled` refuse with
+`systemd too old for managed runs` and the version found, the browser and Paseo API
+answer `503 systemd-too-old`, and `meute doctor` reports it (a failure once a managed
+store exists, otherwise a warning). The check runs `systemctl --version`, which reports the installed systemd, not necessarily the running user manager: after a package upgrade the manager can stay older until it re-executes or the host reboots, so restart the user manager (or reboot) after upgrading systemd. An unreadable version is not a refusal; the launch then reports whatever `systemd-run` says.
+The legacy, unmanaged slots do not use these options.
+
 ## Prepare a maintenance window
 
 1. Record the exact Meute and Paseo plugin revisions, the effective manifest and policy files, and the current user units and their enablement. Use `systemctl --user cat UNIT` to capture overrides as well as the generated unit files. Keep that record private.
