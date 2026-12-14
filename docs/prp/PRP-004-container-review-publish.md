@@ -1127,7 +1127,7 @@ override ignored.
   - Inside the container, `CLAUDE_CODE_OAUTH_TOKEN` is present (tested with
     `[ -n ]` only).
   - A real `claude -p --model haiku` returned `is_error: false`, `result:
-    ok`, $0.016. The volume's token is revoked, so the secret is what
+    ok`. The volume's token is revoked, so the secret is what
     authenticated.
   - The volume's `.credentials.json` still has its 2026-09-23 mtime after
     the run (only `stat` was used, never the contents), so the env var won
@@ -1136,7 +1136,7 @@ override ignored.
     (`rc=125`, `no such secret`), a second fail-closed layer under the
     preflight.
   - After review, rerun with `--unsetenv` on all 13 billing variables:
-    still green (`result: ok`, $0.003). The volume file's mtime is still
+    still green (`result: ok`). The volume file's mtime is still
     2026-09-23, and a `network: none` claude entry is refused at the
     preflight. Measured separately: `--unsetenv=CLAUDE_CONFIG_DIR` clears
     that image ENV variable inside `g691e067`, so `--unsetenv` does reach

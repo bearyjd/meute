@@ -60,16 +60,24 @@ rollback procedure.
 
 ### Scan and triage follow-ups, issue #90
 
-Issue #90 is still open. Items A, B, C, D and E are done: A, B and E in #104
-(queue left in place when `notify` is turned off, tokens that cannot list
-organisations, attempts at the deadline), C in #106 (unpinned triage holds the
-token gh used at start; `gh_community.py` and enterprise `GH_HOST` are not
-covered, so unpinned triage collects from github.com only), D in #91 (cookie
-removed). Earlier attempts failed adversarial review and are reference only
-(branch `fix/scan-followups-87`).
+Issue #90 is still open. A fix has merged for each of items A, B, C, D and E:
+A, B and E in #104 (queue left in place when `notify` is turned off, tokens
+that cannot list organisations, attempts at the deadline), C in #106 (unpinned
+triage holds the token gh used at start), D in #91 (cookie removed). Earlier
+attempts failed adversarial review and are reference only (branch
+`fix/scan-followups-87`).
 
-What remains is a per-item "detail" notification mode (removed from #86), only
-if counts prove insufficient.
+Not done, or not confirmed:
+
+- Item C is partial. Unpinned triage collects from github.com only. The issue
+  asks that a `gh` whose default host is an Enterprise one is not forced to
+  github.com, and #106 does not meet that; `gh_community.py` is not covered
+  either. Pin `account:` on the `triage:` entry where that matters.
+- The issue's per-item checklists (the requirements each new fix had to meet,
+  and the list from the failed second attempt) have not been checked off line
+  by line against #104 and #106. Do that before closing the issue.
+- A per-item "detail" notification mode (removed from #86), only if counts
+  prove insufficient.
 
 ### Issue #51: claude prompt on stdin
 

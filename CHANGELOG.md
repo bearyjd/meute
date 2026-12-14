@@ -33,12 +33,16 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Fixed
-- `meute scan`: a scan that ends with `notify` off no longer leaves the queue in place;
+- `meute scan`: a scan that began with `notify` on and finds it off when it ends now drops
+  the queued counts, but only after it has verified that the queue belongs to the account
+  it scanned with (a scan that fails before that check, or reads a manifest that is still
+  changing, leaves the queue for the next scan);
   a token that cannot list organisations no longer advances the listing cutoff; a
   repository counts as attempted only when a call naming it was started (#90 items A, B, E, #104).
 - Unpinned triage holds the token `gh` used at start, so a later `gh auth switch` does not
-  change it mid-run; unpinned triage collects from github.com only (#90 item C, #106).
-- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#108, issue #92).
+  change it mid-run; unpinned triage collects from github.com only, so it does not follow
+  a `gh` whose default host is an Enterprise one (#90 item C, #106).
+- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and when the timer unit files are out of reach health counts from that time, reporting "the repository scan has not succeeded for Nh" once the threshold has passed. With no recorded arm time it reports "the repository scan has never succeeded" at once (#108, issue #92).
 - Managed API: `start` while another managed run is `launching` or `running` is refused
   with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the
   runner lock. A replayed request key still returns its stored receipt, and a dead run that

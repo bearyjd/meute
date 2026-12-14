@@ -717,10 +717,17 @@ A run selection records that operator `O` wants manifest task `R/T` run in a
 slot. **Staging starts nothing**: it does not run, queue or schedule the task,
 it never touches `state/plan-queue.json`, the cursor, the log, the hold or any
 lock, and `bin/run.sh` never reads selections. Starting a staged
-selection is done by a managed run (see the web Run tab below; **Start managed
-run** needs `meute web --managed-credentials FILE` and an operator token with
-the read and start scopes, otherwise the ordinary Go button runs the existing
-plan queue and leaves the selection unconsumed), not by this command.
+selection is done by a managed run (see the web Run tab below), not by this
+command. **Start managed run** needs `meute web --managed-credentials FILE` and
+an operator token with the read and start scopes; without them the ordinary Go
+button runs the existing plan queue and leaves the selection unconsumed. A
+managed start also refuses a selection that:
+
+- was staged by a different operator than the token's;
+- was staged with `--product-task`;
+- is for a task whose runtime is not `host` (container tasks);
+- has expired or been cancelled, or whose manifest, policy or task template
+  changed since it was staged.
 
 `stage` is refused with `writes-disabled` unless `state/fleet-writes.enabled`
 is a passing owner record (the same default-off gate as the other receipt
@@ -1001,8 +1008,10 @@ Declare a ceiling in the manifest and it applies with no environment at all:
 
 ```yaml
 policy:
-  weekly_cost_usd: <amount>  # or weekly_runs: <count> — one or the other
+  weekly_cost_usd: AMOUNT  # or weekly_runs: COUNT — one or the other
 ```
+
+`AMOUNT` and `COUNT` are placeholders: put your own number there.
 
 Cost per run scales with repo size far more than with task type, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
@@ -1015,7 +1024,7 @@ To lower the floor or cap for a night without editing the manifest (and
 remembering to put it back):
 
 ```sh
-./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=<amount> --for 8h -r "night run"
+./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=AMOUNT --for 8h -r "night run"
 ./bin/meute policy show
 ./bin/meute policy clear          # lift it early
 MEUTE_QUOTA_FLOOR=1 ./bin/run.sh daily   # one invocation, nothing written
