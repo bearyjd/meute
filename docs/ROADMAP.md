@@ -43,7 +43,7 @@ anything by itself.
 - #109: PRP-004 publish script (`lib/publish.sh`). Inert: nothing calls it yet.
 - #111: PRP-004 opt-in `review:` manifest key and the `state/stages` row. Draft.
 
-Managed runs and the Fleet controls have merged (Fleet plugin PR #42). The
+Managed runs have merged. The
 [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
 showed that a stop request sent while the ledger still showed **Running** is
 accepted (HTTP 202) without proof of termination: the workload was already
@@ -85,7 +85,8 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 (open items). Phases 1, 2a and 2b are merged; the rest is not.
 
 - Phase 3: Codex observed (an observation week). The week has not happened; it
-  needs a Codex quota probe and the credentials fixed first.
+  needs the credentials fixed and either a Codex quota probe or an explicitly
+  stubbed reading under a self-budget cap (PRP-004 section 8).
 - Phase 4: review stage (and demotion). Pieces are in draft (#107 verdict
   parser, #111 opt-in key); none is merged.
 - Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`
