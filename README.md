@@ -1604,8 +1604,10 @@ on them yet: publishing is PRP-004 phase 5, not built.
 `review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
 default. When true, a tier-3 build that committed also writes one `state/stages`
 row (`stage=review`, branch, base, build report, engine); a build that
-committed nothing writes none. Nothing reads these rows yet: the review stage
-is not built, and a stage entry is still aborted by the runner.
+committed nothing writes none. `review: true` requires a `tier3-review` tier, and
+a ticket with a row is left queued rather than retired. Nothing reads these rows
+yet: the review stage is not built, and a stage entry is still aborted by the
+runner.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

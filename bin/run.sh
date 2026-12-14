@@ -797,20 +797,29 @@ run_entry() {
     fi
   fi
 
-  # A tier-3 ticket that produced a branch is delivered; retire it so the next
-  # weekly slot does not redo work already awaiting review.
+  # Opt-in (repos: `review: true`, set on the entry only for a tier-3 ticket
+  # task): a build that committed leaves the row the review stage will read,
+  # and the ticket stays queued so that row is consumed. Nothing runs the stage
+  # yet. In container mode the row names the ref the commit really reached.
   local ticket_id; ticket_id="$(jq -r '.ticket_id' <<< "$entry")"
-  if [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
-    python3 "$MANIFEST_PY" mark-delivered "$MANIFEST" "$repo" "$ticket_id" "$BRANCH" >/dev/null \
-      && note "ticket ${ticket_id} delivered on ${BRANCH}; retired from the queue"
+  local row_written=0 row_branch="$BRANCH"
+  if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
+        && "$committed" != "-" && "$committed" != "none" ]]; then
+    if (( CONTAINER_MODE )); then
+      [[ "$imported" == "aside" ]] && row_branch="$SCRATCH_IMPORT_REF"
+      [[ -n "$imported" ]] || row_branch=""
+    fi
+    if [[ -n "$row_branch" ]]; then
+      kv_set_row "${STATE_DIR}/stages" "${repo}/${ticket_id}" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine"
+      row_written=1
+    fi
   fi
 
-  # Opt-in (repos: `review: true`): a build that committed leaves the row the
-  # review stage will read. Nothing runs that stage yet; with review off this
-  # block does nothing and state/stages is never created.
-  if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
-        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
-    kv_set_row "${STATE_DIR}/stages" "${repo}/${ticket_id}" review "$BRANCH" "$BASE_SHA" "$report_rel" "$engine"
+  # A tier-3 ticket that produced a branch is delivered; retire it so the next
+  # weekly slot does not redo work already awaiting review.
+  if (( ! row_written )) && [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+    python3 "$MANIFEST_PY" mark-delivered "$MANIFEST" "$repo" "$ticket_id" "$BRANCH" >/dev/null \
+      && note "ticket ${ticket_id} delivered on ${BRANCH}; retired from the queue"
   fi
 
   # The cursor advances on failure too: a poisoned entry must not stall the

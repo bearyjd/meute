@@ -5,9 +5,11 @@
 
 # One repo, one tier-3 task over a hand-written ticket, a stub claude that
 # edits f.txt (or nothing). $2 is the repo's `review:` setting: true, false or
-# absent.
+# absent. $3 is the ticket source: hand (repos.yaml, the default), machine
+# (state/tickets.yaml, as `meute promote` writes it) or candidate (a
+# requires_candidate_ticket task on a write-enabled tier).
 stages_write_fixture() {
-  local root="$1" review="$2"
+  local root="$1" review="$2" source="${3:-hand}"
   mkdir -p "$root"/{state,tasks,stub,git-r}
   ln -sfn "$REPO/lib" "$root/lib"; ln -sfn "$REPO/bin" "$root/bin"; ln -sfn "$REPO/contrib" "$root/contrib"
   printf 'Task {{REPO_NAME}} {{REPO_PATH}} {{FILE_BUDGET}} {{LENS}} {{REPORT_PATH}} {{DATE}} {{BRANCH}} {{TASK}} {{TIER}} {{REPO_SPEC}} {{ALLOWED_COMMANDS}} {{DEFAULT_BRANCH}} {{UPSTREAM}} {{ETIQUETTE}} {{ETIQUETTE_CONTENT}} {{TICKET_ID}} {{TICKET_TITLE}} {{TICKET_NOTES}}\n' > "$root/tasks/t.md"
@@ -23,13 +25,23 @@ edit="$(cat "$here/edit")"
 jq -n '{is_error:false,result:"## Summary\nstub ran",total_cost_usd:0.01,num_turns:1}'
 STUB
   chmod +x "$root/stub/claude"
-  python3 - "$root" "$review" <<'PY'
+  python3 - "$root" "$review" "$source" <<'PY'
 import sys, pathlib, yaml
-root, review = pathlib.Path(sys.argv[1]), sys.argv[2]
+root, review, source = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 repo = {"name": "r", "path": str(root / "git-r"), "spec": "fixture", "tasks": ["t"],
         "tickets": [{"id": "T-1", "title": "a ticket", "specced": True}]}
 if review != "absent":
     repo["review"] = (review == "true")
+task = {"tier": "tier3", "template": "tasks/t.md", "slots": ["weekly"],
+        "requires_specced_ticket": True}
+if source == "candidate":
+    repo["tickets"][0]["specced"] = False
+    task = {"tier": "tier3", "template": "tasks/t.md", "slots": ["weekly"],
+            "requires_candidate_ticket": True}
+if source == "machine":
+    repo["tickets"] = []
+    yaml.safe_dump({"tickets": {"r": [{"id": "T-1", "title": "a ticket", "specced": True}]}},
+                   open(root / "state" / "tickets.yaml", "w"))
 yaml.safe_dump({
     "version": 1,
     "defaults": {"engine": "claude", "model": "sonnet", "file_budget": 5, "timeout_seconds": 60},
@@ -39,8 +51,7 @@ yaml.safe_dump({
                         "writes_code": True, "network": "proxied"},
               "tier3-review": {"tools": "Read", "permission_mode": "dontAsk",
                                "writes_code": False, "network": "proxied"}},
-    "tasks": {"t": {"tier": "tier3", "template": "tasks/t.md", "slots": ["weekly"],
-                    "requires_specced_ticket": True}},
+    "tasks": {"t": task},
     "repos": [repo],
     "community": [],
 }, open(root / "repos.yaml", "w"), sort_keys=False)
@@ -75,8 +86,20 @@ test_stages_write() {
   is  "review key: true validates on a repo" "$(validate "$root/ok.yaml" "$root")" "ok: $root/ok.yaml"
   is  "review key: resolves onto the entry" \
       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/ok.yaml" weekly | jq -sr 'map(select(.repo=="netlens" and .ticket_id=="NL-14"))[0].review')" "true"
-  is  "review key: resolves false when absent" \
-      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -sr 'map(select(.repo=="netlens" and .ticket_id=="NL-14"))[0].review')" "false"
+  is  "review key: the queue entry carries no review field when absent (as on main)" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -sr 'map(select(.repo=="netlens" and .ticket_id=="NL-14"))[0] | has("review")')" "false"
+  yaml_edit "$root/repos.yaml" "$root/off.yaml" 'd["repos"][0]["review"] = False'
+  is  "review key: ...nor when false" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/off.yaml" weekly | jq -sr 'map(select(.repo=="netlens" and .ticket_id=="NL-14"))[0] | has("review")')" "false"
+  p4_reject "review key: not a task key" "$root" 'd["tasks"][list(d["tasks"])[0]]["review"] = True' \
+    ".review: set per repo, in a repos: entry"
+  p4_reject "review key: not a tier key" "$root" 'd["tiers"]["tier3"]["review"] = True' \
+    "tiers.tier3.review: set per repo, in a repos: entry"
+  p4_reject "review key: true needs the review tier" "$root" \
+    'd["repos"][0]["review"] = True; del d["tiers"]["tier3-review"]' \
+    "tiers.tier3-review: required when a repos: entry sets review: true"
+  yaml_edit "$root/repos.yaml" "$root/ok2.yaml" 'del d["tiers"]["tier3-review"]'
+  is  "review key: absent needs no review tier" "$(validate "$root/ok2.yaml" "$root")" "ok: $root/ok2.yaml"
 
   # review: true + a commit -> exactly one row, five filled columns.
   root="$base/on"; stages_write_fixture "$root" true
@@ -117,4 +140,36 @@ test_stages_write() {
   is  "stages write: review false and absent log the same line" \
       "$(stages_write_normal_log "$off")" "$(stages_write_normal_log "$absent")"
   hasnt "stages write: the log line never mentions review" "$(tail -1 "$off/state/log")" "review"
+  # Main's field set, pinned: a new field on this line is a behaviour change.
+  local fields
+  for fields in "$off" "$absent"; do
+    is  "stages write: review-off log line carries main's exact fields" \
+        "$(tail -1 "$fields/state/log" | tr '\t ' '\n\n' | sed -n 's/^\([a-z_]*\)=.*/\1/p' | paste -sd,)" \
+        "week,slot,status,kind,repo,task,tier,lens,engine,auth,branch,quota,quota_age,budget,commit,report,cost,turns,code,dur,runtime,image,stage,pr"
+  done
+  is  "stages write: review off leaves only the files main creates in state/" \
+      "$(ls "$off/state" | grep -v '^\(log\|cursor\|.*\.lock\)$' | sort | paste -sd,)" \
+      "$(ls "$absent/state" | grep -v '^\(log\|cursor\|.*\.lock\)$' | sort | paste -sd,)"
+
+  # A machine-written ticket (meute promote): mark-delivered would clear
+  # `specced` and strand the row, so the ticket is left queued instead.
+  root="$base/machine"; stages_write_fixture "$root" true machine
+  stages_write_run "$root" f.txt >/dev/null
+  is  "stages write: machine ticket: one row" "$(wc -l < "$root/state/stages")" "1"
+  is  "stages write: machine ticket: stays specced so the row is consumed" \
+      "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['tickets']['r'][0]['specced'])" "$root/state/tickets.yaml")" "True"
+  hasnt "stages write: machine ticket: validation does not call the row stranded" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" validate "$root/repos.yaml" 2>&1)" "no task consumes"
+  # ...and with review off a machine ticket is retired exactly as on main.
+  root="$base/machine-off"; stages_write_fixture "$root" false machine
+  stages_write_run "$root" f.txt >/dev/null
+  is  "stages write: machine ticket, review off: retired as before" \
+      "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['tickets']['r'][0]['specced'])" "$root/state/tickets.yaml")" "False"
+
+  # Only a tier-3 ticket task writes the row.
+  root="$base/candidate"; stages_write_fixture "$root" true candidate
+  stages_write_run "$root" f.txt >/dev/null
+  has "stages write: candidate task committed" "$(tail -1 "$root/state/log")" "commit="
+  [[ -e "$root/state/stages" ]] && bad "stages write: a non-tier-3 ticket task writes no row" "$(cat "$root/state/stages")" \
+    || ok "stages write: a non-tier-3 ticket task writes no row"
 }

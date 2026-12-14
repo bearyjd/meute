@@ -334,6 +334,8 @@ def checked_tiers(data: dict) -> dict:
         # web tools" and wave a web tier through a plan that never allowed one.
         if not isinstance(tier["tools"], str):
             raise ManifestError(f"tiers.{name}.tools: must be a comma-separated string")
+        if "review" in tier:
+            raise ManifestError(f"tiers.{name}.review: set per repo, in a repos: entry")
         checked_tier_network(name, tier)
         checked_tier_collect(name, tier)
         checked_rules(f"tiers.{name}", tier)
@@ -419,6 +421,8 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
             raise ManifestError(f"tasks.{name}.portfolio: must be true or false")
         if "network" in task:
             raise ManifestError(f"tasks.{name}.network: network is a tier key only")
+        if "review" in task:
+            raise ManifestError(f"tasks.{name}.review: set per repo, in a repos: entry")
         # build_entry's setting() would honour this silently; the runtime is
         # a property of the repository being worked on, not of the chore.
         if "runtime" in task:
@@ -803,7 +807,10 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
                  if image else None,
         "network": tier.get("network", ""),
         "push": bool(project.get("push", False)),
-        "review": bool(project.get("review", False)),
+        # Only for a tier-3 ticket task whose repo opted in, so every other
+        # entry reads exactly as before.
+        **({"review": True} if project.get("review") and task.get("requires_specced_ticket")
+           else {}),
         "stage_entry": False,
     }
 
@@ -823,6 +830,11 @@ def build_queue(data: dict, slot: str, root: str) -> list:
     entries = []
     machine = load_machine_tickets(root)
     stages = load_stages(root)
+    # A repo that opts in will leave review rows, and a row cannot be expanded
+    # without the review tier: refuse before one can exist, not after.
+    if any(isinstance(p, dict) and p.get("review") is True for p in data.get("repos") or []) \
+            and REVIEW_TIER not in tiers:
+        raise ManifestError(f"tiers.{REVIEW_TIER}: required when a repos: entry sets review: true")
     sections = {key: checked_projects(data, key, tasks, root)
                 for key in ("triage", "repos", "community")}
     checked_triage_names(sections)
@@ -1018,6 +1030,7 @@ def cmd_list_images(args: list) -> int:
 # plain names.
 from plan_queue import cmd_plan_queue, plan_task_class  # noqa: E402
 from stages import (  # noqa: E402
+    REVIEW_TIER,
     cmd_list_stages,
     consumed_keys,
     expand_tickets,
