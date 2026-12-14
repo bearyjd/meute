@@ -860,6 +860,13 @@ its authentication, so anything that can reach the loopback port past the
 gateway can read that one finding and the status. Continue to use
 `meute web` for interactive triage and run controls.
 
+To keep the page up without a terminal, install the user unit in
+`contrib/systemd/meute-web.service` (its header has the three commands). It
+listens on 127.0.0.1 only, and the access token it prints to the journal changes
+on every start: `journalctl --user -u meute-web -n 3 -o cat`. It is separate from
+the managed API listener (`meute web --paseo-managed-credentials`), which has
+its own unit and no browser page.
+
 Known limitation: if a scheduled timer finishes the same staged item between
 the page's pending check (a `lib/manifest.py` subprocess) and `run.sh` taking
 its lock -- a window of tens to hundreds of milliseconds -- one duplicate
