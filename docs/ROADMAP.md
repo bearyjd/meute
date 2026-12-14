@@ -47,9 +47,9 @@ are reference only (branch `fix/scan-followups-87`).
 - A. Queue left in place when `notify` is turned off during a scan (Medium).
 - B. Tokens that cannot list organisations still advance the listing cutoff
   (Medium).
-- C. Unpinned triage can be affected by an active `gh auth switch` mid-run
-  (Medium). Workaround today: set `account:` on the `triage:` entry (#84).
-  `gh_community.py` and enterprise `GH_HOST` have the same exposure.
+- C. Unpinned triage held the token gh used at start, so a mid-run
+  `gh auth switch` no longer changes it (done). `gh_community.py` and enterprise
+  `GH_HOST` are not covered: unpinned triage now collects from github.com only.
 - D. Session cookie scope: done in #91 (cookie removed). The issue checkbox is
   still open as of this writing.
 - E. A deadline expiring just before dispatch marks a lookup or page as

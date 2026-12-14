@@ -12,7 +12,9 @@ Usage: gh_triage.py collect <outdir> [--account LOGIN] [--budget SECONDS]
 
 With --account, every GitHub call runs as that login on github.com: its token is
 read with `gh auth token`, held by this process and its gh children only, and the
-login it authenticates as must match. gh's active account is left as it is.
+login it authenticates as must match. Without it, the token gh would use at start
+(an exported GH_TOKEN or GITHUB_TOKEN, else the active login) is held the same way,
+so a later `gh auth switch` changes nothing. gh's active account is left as it is.
 
 Writes into <outdir>:
     summary.md   the Coverage lines, exact totals and one line per repository
@@ -449,8 +451,9 @@ def write(path: str, text: str) -> None:
 
 def collect(outdir: str, budget: float, account: str | None = None) -> str:
     gh, cov = Gh(budget), Coverage()
-    if account is not None:
-        gh.pin(account)
+    # Always held: unpinned, the token gh would use right now is read once, so a
+    # `gh auth switch` while this runs cannot change who it collects as.
+    gh.pin(account)
     now = datetime.now(timezone.utc)
     login, owners, repos, org_status = enumerate_repos(gh, cov, account)
     raw = {(repo, kind): list_items(gh, cov, repo, kind)

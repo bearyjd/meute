@@ -259,11 +259,17 @@ Run `./bin/run.sh --validate` after editing. A manifest that fails validation
 stops every daily and weekly run, not only triage.
 
 **Which account.** Set `account:` to the login to triage; it is recommended.
-Without it the run triages whatever `gh` resolves when it fires, which changes
-after `gh auth switch` or with `GH_TOKEN`, `GITHUB_TOKEN` or `GH_HOST` in the
-runner's environment. With it, the collector reads that account's token with
-`gh auth token --hostname github.com --user <login>` and uses it for its own `gh`
-calls, in place of those three variables. The token stays in the collector process
+Without it the collector asks `gh auth token --hostname github.com` once at the
+start for the token `gh` would use at that moment (an exported `GH_TOKEN` or
+`GITHUB_TOKEN`, else the active login's) and holds it for every later call of the
+run, so a `gh auth switch` while it runs changes nothing it reads. Which login that
+is still depends on the shell and on `gh`'s active account when the run fires, so
+`account:` stays the way to name one. Either way the collector's `gh` calls run on
+github.com only: an enterprise `GH_HOST` in the runner's environment is not
+honoured (the run triages github.com, or fails if the token is not valid there),
+and `GITHUB_TOKEN` is not passed on. With `account:` it reads that account's token
+with `gh auth token --hostname github.com --user <login>` and uses it for its own
+`gh` calls, in place of those three variables. The token stays in the collector process
 and those calls: meute does not put it in the runner's shell, the engine's
 environment, a log, a report or an error. A pinned run also drops `GH_TOKEN`,
 `GITHUB_TOKEN` and their enterprise forms from the engine's environment. Only
@@ -303,8 +309,8 @@ Limits of the pin, worth knowing:
 **What the model can do.** Issue and PR text is written by other people, so the
 model that reads it gets `Read`, `Grep` and `Glob` and nothing else: no shell,
 no network, no edits. Before the engine starts, the runner makes every GitHub
-call itself with a fixed script (`lib/gh_triage.py`: `gh auth token` when
-`account:` is set, `gh api user` for your login, `org list`, `repo list`, `issue
+call itself with a fixed script (`lib/gh_triage.py`: `gh auth token`,
+`gh api user` for your login, `org list`, `repo list`, `issue
 list`, `pr list` and `search`, all reads) and writes the result into the run's
 worktree. The collector's GitHub calls are budgeted at half the task's timeout;
 the watchdog around it allows 60 seconds more and a 30-second grace before
