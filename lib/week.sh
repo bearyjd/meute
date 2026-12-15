@@ -45,10 +45,11 @@ week_rows() {
     # of the day their window started, which can differ from their ISO week. For a
     # default-only log the two agree, so nothing changes. Builtins only (no spawn);
     # skipped if the clock disagrees with THIS_WEEK (a pinned `date`).
-    local now noon i days=""
-    printf -v now '%(%s)T' -1
-    printf -v noon '%(%H*3600+%M*60+%S)T' -1
-    noon=$(( now - ( $noon ) + 43200 ))
+    # Clock fields are zero-padded: force base 10 (08 and 09 are invalid octal).
+    local now noon i days="" hh mm ss
+    now="${MEUTE_NOW:-}"; [[ "$now" =~ ^[0-9]+$ ]] || printf -v now '%(%s)T' -1
+    read -r hh mm ss < <(printf '%(%H %M %S)T' "$now")
+    noon=$(( now - (10#$hh * 3600 + 10#$mm * 60 + 10#$ss) + 43200 ))
     local dow; printf -v dow '%(%u)T' "$noon"
     local mon=$(( noon - (dow - 1) * 86400 )) lbl
     printf -v lbl '%(%G-%V)T' "$mon"

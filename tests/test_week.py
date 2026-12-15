@@ -421,5 +421,86 @@ class PressureTests(unittest.TestCase):
         self.assertIn("policy.week_reset", done.stderr)
 
 
+def clock_shim(now):
+    """A dir holding a `date` that reads MEUTE_NOW, so bash and python share one clock."""
+    shim = tempfile.mkdtemp()
+    path = os.path.join(shim, "date")
+    with open(path, "w") as fh:
+        fh.write('#!/bin/sh\nexec /bin/date -d "@${MEUTE_NOW}" "$@"\n')
+    os.chmod(path, 0o755)
+    return shim
+
+
+class DefaultWeekAgreementTests(unittest.TestCase):
+    """No week_reset rule: show, status and the gate all use one window, at any clock."""
+    def setUp(self):
+        self.root = checkout()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.shim = clock_shim(0)
+        self.addCleanup(shutil.rmtree, self.shim, True)
+
+    def run_meute(self, now, *args):
+        env = {"PATH": self.shim + os.pathsep + os.environ["PATH"], "HOME": self.root, "USER": "tester",
+               "MEUTE_NOW": str(int(now)), "TZ": "UTC"}
+        return subprocess.run([os.path.join(self.root, "bin", "meute"), *args], capture_output=True, text=True, env=env)
+
+    def log(self, *rows):
+        with open(os.path.join(self.root, "state", "log"), "w") as fh:
+            for stamp, label, cost in rows:
+                fh.write(f"{stamp}\tweek={label}\tstatus=ok\tcost={cost}\n")
+
+    def both(self, now):
+        shown = json.loads(self.run_meute(now, "budget", "show", "--json").stdout)["spent_usd"]
+        status = self.run_meute(now, "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        line = [l for l in status.stdout.splitlines() if l.startswith("  week ")][0]
+        return shown, float(line.rsplit("$", 1)[1].split()[0]) if " of $" not in line else float(line.split("· $")[1].split()[0])
+
+    def test_status_works_at_octal_looking_clock_times(self):
+        for hh, mm, ss in ((8, 9, 9), (9, 8, 8), (0, 8, 9), (10, 9, 8), (23, 59, 59), (8, 0, 0), (12, 8, 9)):
+            with self.subTest(clock=f"{hh:02d}:{mm:02d}:{ss:02d}"):
+                now = epoch(2026, 12, 16, hh, mm, ss, tz=datetime.timezone.utc)
+                stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat(timespec="seconds")
+                self.log((stamp, "2026-51", "1.50"), ("2026-12-01T10:00:00+00:00", "2026-49", "7"))
+                done = self.run_meute(now, "status")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertNotIn("too great", done.stderr)
+                self.assertIn("1 runs", done.stdout)
+                self.assertEqual(self.both(now), (1.5, 1.5))
+
+    def test_rule_removed_mid_week_show_and_status_agree(self):
+        now = epoch(2026, 12, 16, 8, 9, 9, tz=datetime.timezone.utc)
+        stamp = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat(timespec="seconds")
+        self.log((stamp, "2026-48", "3"))  # label from a window the rule started, 9 days back
+        self.assertEqual(self.both(now), (3.0, 3.0))
+        gate = self.run_meute(now, "status").stdout
+        self.assertIn("1 runs", gate)
+
+    def test_rule_added_mid_week_show_and_status_agree(self):
+        path = os.path.join(self.root, "repos.local.yaml")
+        with open(path) as fh:
+            text = fh.read()
+        with open(path, "w") as fh:
+            fh.write(text.replace("  branch_prefix: meute", '  branch_prefix: meute\n  week_reset: "mon 15:00 UTC"'))
+        now = epoch(2026, 12, 16, 8, 9, 9, tz=datetime.timezone.utc)
+        # Written Monday 09:00 under the ISO default (label 2026-51) -- before the
+        # window started at 15:00 -- and one after it, stamped with a stale label.
+        self.log(("2026-12-14T09:00:00+00:00", "2026-51", "4"), ("2026-12-15T10:00:00+00:00", "2026-40", "2"))
+        shown, status = self.both(now)
+        self.assertEqual((shown, status), (2.0, 2.0))
+
+    def test_week_rows_octal_clock_direct(self):
+        for stamp in ("08:09:08", "09:08:09", "00:08:09"):
+            log = os.path.join(self.root, "state", "log")
+            with open(log, "w") as fh:
+                fh.write("2026-12-16T01:00:00+00:00\tweek=2026-51\tstatus=ok\n")
+            hh, mm, ss = (int(x) for x in stamp.split(":"))
+            now = int(epoch(2026, 12, 16, hh, mm, ss, tz=datetime.timezone.utc))
+            out = subprocess.run(["bash", "-c", f'source "{self.root}/lib/week.sh"; week_rows "{self.root}/repos.local.yaml" "{log}"'],
+                                 capture_output=True, text=True, env={"PATH": self.shim + os.pathsep + os.environ["PATH"],
+                                 "HOME": self.root, "USER": "tester", "MEUTE_NOW": str(now), "TZ": "UTC"})
+            self.assertEqual((out.returncode, len(out.stdout.splitlines())), (0, 1), (stamp, out.stderr))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -177,12 +177,15 @@ def label_of(text: str, rule: Rule | None) -> str:
 
 def row_in_window(line: str, win: Window, rule: Rule | None) -> bool:
     stamp = f"week={win.label}"
-    if rule is None:
-        return stamp in line
     moment = timestamp_epoch(line.split("\t", 1)[0])
+    in_window = moment is not None and win.start.timestamp() <= moment < win.end.timestamp()
+    if rule is None:
+        # Default: the stamp, or a timestamp inside this host-local ISO week (rows
+        # stamped under a since-removed week_reset rule). Same rule as week.sh.
+        return stamp in line or in_window
     if moment is None:
         return stamp in line
-    return win.start.timestamp() <= moment < win.end.timestamp()
+    return in_window
 
 
 def main(argv: list) -> int:
@@ -193,7 +196,7 @@ def main(argv: list) -> int:
     try:
         policy = manifest.merged_policy(manifest.load(argv[1]))
         rule = rule_from_policy(policy)
-        win = current(policy) if rule else window(__import__("time").time())
+        win = current(policy)
     except manifest.ManifestError as err:
         print(f"meute: {err}", file=sys.stderr)
         return 1
