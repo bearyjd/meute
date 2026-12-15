@@ -41,6 +41,7 @@ sys.path.insert(0, HERE)
 WEEK = re.compile(r"^(\d{4})-(\d{2})$")
 SKIP_BUCKETS = ("quota_floor", "quota_unknown", "budget", "host", "other")
 HOST_CODES = ("load", "disk")
+MIN_YEAR = 2020  # a week before this is a typo, not history
 THRESHOLDS = ("undecided_max", "decline_share", "min_steady_weeks", "partial_min_runs")
 
 
@@ -69,23 +70,35 @@ def week_of_timestamp(text: str) -> str:
     text = (text or "").strip()
     try:
         return iso_week(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).date())
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     try:
         return iso_week(dt.date.fromisoformat(text.split("T")[0]))
-    except ValueError:
+    except (ValueError, OverflowError):
         return ""
 
 
+def plausible(week: str, now_week: str) -> bool:
+    """A real ISO week from MIN_YEAR up to the current week: later is a typo or clock skew."""
+    parsed = parse_week(week)
+    return bool(parsed) and parsed[0] >= MIN_YEAR and week <= now_week
+
+
 def span(first: str, last: str) -> list[str]:
-    """Every ISO week from first to last, inclusive: a week with no rows is a week."""
-    (fy, fw), (ly, lw) = parse_week(first), parse_week(last)
-    day = dt.date.fromisocalendar(fy, fw, 1)
-    end = dt.date.fromisocalendar(ly, lw, 1)
-    out = []
-    while day <= end:
-        out.append(iso_week(day))
-        day += dt.timedelta(days=7)
+    """Every ISO week from first to last, inclusive: a week with no rows is a week.
+    Unparseable or overflowing input gives no weeks rather than an exception."""
+    a, b = parse_week(first), parse_week(last)
+    if not a or not b:
+        return []
+    try:
+        day = dt.date.fromisocalendar(*a, 1)
+        end = dt.date.fromisocalendar(*b, 1)
+        out = []
+        while day <= end:
+            out.append(iso_week(day))
+            day += dt.timedelta(days=7)
+    except (OverflowError, ValueError):
+        return []
     return out
 
 
@@ -116,9 +129,10 @@ def classify_skip(code: str, reason: str) -> str:
     return "other"
 
 
-def read_log(path: str) -> tuple[dict, int]:
+def read_log(path: str, now_week: str) -> tuple[dict, int]:
     """({week: counts}, malformed rows). A row is a tab-separated timestamp then
-    key=value fields; one that has no readable week or no status is malformed."""
+    key=value fields; one with no readable week, no status, or a week in the
+    future or before MIN_YEAR is malformed."""
     weeks: dict[str, dict] = {}
     malformed = 0
     if not os.path.isfile(path):
@@ -141,7 +155,7 @@ def read_log(path: str) -> tuple[dict, int]:
         if not parse_week(week):
             week = week_of_timestamp(parts[0])
         status = fields.get("status", "")
-        if not week or not status:
+        if not status or not plausible(week, now_week):
             malformed += 1
             continue
         row = weeks.setdefault(week, {"fires": 0, "ran": 0, "skipped": 0, **{b: 0 for b in SKIP_BUCKETS}})
@@ -169,34 +183,40 @@ def count_findings(findings: list[dict], now_week: str) -> tuple[dict, dict]:
 
     Undecided is what `meute findings` lists by default: not hidden, so not
     decided, claimed, gone, superseded or inherited. A decision is dated by its
-    state/reports timestamp. A finding hidden with no such date (gone,
-    superseded, claimed) is closed as of this reading, so it counts as open in
-    every earlier week; closed_undated says how many, as that makes older
-    weeks' backlog read high."""
+    state/reports timestamp. A finding hidden with no usable date (gone,
+    superseded, claimed, or a date out of range) cannot be placed in time. The
+    per-week backlog is therefore a pair of bounds: backlog_end counts it as
+    never open (a floor), backlog_max as open until the current week (a
+    ceiling). The verdict only acts on what holds under both. closed_undated
+    says how many. A finding dated in the future or before MIN_YEAR is counted
+    in findings_undated, not per week."""
     raised: dict[str, int] = {}
     undecided: dict[str, int] = {}
-    spans: list[tuple[str, str]] = []  # (raised week, week it closed or "")
+    spans: list[tuple[str, str, bool]] = []  # (raised week, week it closed or "", closed with no usable date)
     undated = closed_undated = 0
     for f in findings:
         week = week_of_timestamp(f.get("date", ""))
-        if not week:
+        if not plausible(week, now_week):
             undated += 1
             continue
         raised[week] = raised.get(week, 0) + 1
-        closed = ""
+        closed, guess = "", False
         if f.get("hidden"):
             closed = week_of_timestamp(f.get("decided_at", ""))
-            if not closed:
-                closed, closed_undated = now_week, closed_undated + 1
+            if not plausible(closed, now_week) or closed < week:
+                closed, guess, closed_undated = now_week, True, closed_undated + 1
         else:
             undecided[week] = undecided.get(week, 0) + 1
-        spans.append((week, closed))
+        spans.append((week, closed, guess))
     return ({"raised": raised, "undecided": undecided, "spans": spans},
             {"findings_undated": undated, "closed_undated": closed_undated, "total": len(findings)})
 
 
-def backlog_end(spans: list[tuple[str, str]], week: str) -> int:
-    return sum(1 for raised, closed in spans if raised <= week and (not closed or closed > week))
+def backlog_end(spans: list[tuple[str, str, bool]], week: str, ceiling: bool = False) -> int:
+    """Findings raised by `week` and still open at its end. A finding closed with
+    no usable date counts only in the ceiling (open until the current week)."""
+    return sum(1 for raised, closed, undated in spans
+               if raised <= week and (ceiling or not undated) and (not closed or closed > week))
 
 
 # ------------------------------------------------------------- thresholds ---
@@ -250,17 +270,18 @@ def resolve_thresholds(args, config: dict) -> dict:
 
 # ---------------------------------------------------------------- verdict ---
 
-def verdict(rows: list[dict], thresholds: dict) -> dict:
+def verdict(rows: list[dict], thresholds: dict, now: dt.date) -> dict:
     missing = [k for k in THRESHOLDS if k not in thresholds]
     if missing:
         return {"status": "unset", "result": None,
                 "rule": "thresholds unset (" + ", ".join(missing) + "): counts only, no verdict. "
                         "Set them with flags or in pressure.conf"}
     k, cap, share_min = thresholds["min_steady_weeks"], thresholds["undecided_max"], thresholds["decline_share"]
+    prev_week = iso_week(now - dt.timedelta(days=7))
     rule = (f"over the last {k} consecutive steady weeks: backlog strictly rising every week and above "
             f"{cap} -> kill-or-defer; backlog at most {cap} and quota-gate declines at least "
             f"{share_min:.0%} of fires -> build; backlog at most {cap} otherwise -> wait; "
-            f"else no verdict. A week is partial if it is the current week or has under "
+            f"else no verdict. The window must end at the last complete week. A week is partial if it is the current week or has under "
             f"{thresholds['partial_min_runs']} fires")
     window: list[dict] = []
     for row in reversed(rows):
@@ -271,18 +292,27 @@ def verdict(rows: list[dict], thresholds: dict) -> dict:
         window.insert(0, row)
         if len(window) == k:
             break
+    if window and window[-1]["week"] != prev_week:
+        return {"status": "insufficient", "result": None, "rule": rule,
+                "detail": f"stale: the latest steady week is {window[-1]['week']} but the last complete week is "
+                          f"{prev_week}; runs stopped or the log is out of date, so no reading of the recent weeks"}
     if len(window) < k:
         return {"status": "insufficient", "result": None,
                 "rule": rule, "detail": f"only {len(window)} consecutive steady week(s) up to the latest, need {k}"}
     backlog = [r["backlog_end"] for r in window]
+    ceiling = [r["backlog_max"] for r in window]
     fires = sum(r["fires"] for r in window)
     declines = sum(r["quota_floor"] + r["quota_unknown"] for r in window)
     share = declines / fires if fires else 0.0
     detail = f"weeks {window[0]['week']}..{window[-1]['week']}, backlog {backlog}, quota-gate declines {declines}/{fires}"
-    rising = all(b > a for a, b in zip(backlog, backlog[1:]))
+    if ceiling != backlog:
+        detail += f", backlog ceiling {ceiling} (findings closed with no date)"
+    # undated closures move a week's backlog between floor and ceiling, so only
+    # a rise that holds even then, or a level that is low even at the ceiling, counts
+    rising = all(lo > hi for lo, hi in zip(backlog[1:], ceiling))
     if rising and backlog[-1] > cap:
         result = "kill-or-defer"
-    elif backlog[-1] <= cap:
+    elif ceiling[-1] <= cap:
         result = "build" if share >= share_min else "wait"
     else:
         result = "no-verdict"
@@ -294,18 +324,17 @@ def verdict(rows: list[dict], thresholds: dict) -> dict:
 
 def build(root: str, now: dt.date, thresholds: dict) -> dict:
     now_week = iso_week(now)
-    log_weeks, malformed = read_log(os.path.join(root, "state", "log"))
+    log_weeks, malformed = read_log(os.path.join(root, "state", "log"), now_week)
     try:
         findings, unreadable = read_findings(root)
     except Exception as e:  # a broken store is stated, never a crash or a silent zero
         sys.stderr.write(f"meute: pressure: could not read the findings: {e}\n")
         findings, unreadable = [], 0
     counted, extra = count_findings(findings, now_week)
-    seen = sorted(set(log_weeks) | set(counted["raised"])
-                  | {c for _, c in counted["spans"] if c and c < now_week})
+    seen = sorted(set(log_weeks) | set(counted["raised"]))
     rows = []
     min_runs = thresholds.get("partial_min_runs")
-    for week in (span(seen[0], seen[-1]) if seen else []):
+    for week in (span(seen[0], now_week) if seen else []):
         log = log_weeks.get(week, {"fires": 0, "ran": 0, "skipped": 0, **{b: 0 for b in SKIP_BUCKETS}})
         rows.append({
             "week": week,
@@ -314,10 +343,11 @@ def build(root: str, now: dt.date, thresholds: dict) -> dict:
             "raised": counted["raised"].get(week, 0),
             "undecided": counted["undecided"].get(week, 0),
             "backlog_end": backlog_end(counted["spans"], week),
+            "backlog_max": backlog_end(counted["spans"], week, ceiling=True),
         })
     return {"weeks": rows, "thresholds": thresholds, "now_week": now_week,
             "malformed_log_rows": malformed, "unreadable_reports": unreadable,
-            "findings": extra, "verdict": verdict(rows, thresholds)}
+            "findings": extra, "verdict": verdict(rows, thresholds, now)}
 
 
 def render(result: dict) -> str:
@@ -335,12 +365,12 @@ def render(result: dict) -> str:
             "skips: q-floor/q-unkn = quota gate, ceil = meute's own weekly ceiling, host = load/disk, other = the rest"]
     f = result["findings"]
     if f["closed_undated"]:
-        out.append(f"{f['closed_undated']} finding(s) were closed with no date (gone, superseded, claimed): "
-                   "counted open in earlier weeks, so older backlog reads high")
+        out.append(f"{f['closed_undated']} finding(s) were closed with no usable date (gone, superseded, claimed): "
+                   "counted as never open in the weekly backlog, so older weeks may read low")
     if f["findings_undated"]:
-        out.append(f"{f['findings_undated']} finding(s) have no readable report date and are not counted per week")
+        out.append(f"{f['findings_undated']} finding(s) have no plausible report date and are not counted per week")
     if result["malformed_log_rows"]:
-        out.append(f"{result['malformed_log_rows']} malformed state/log row(s) ignored")
+        out.append(f"{result['malformed_log_rows']} malformed state/log row(s) ignored (unreadable, or a week in the future or before 2020)")
     if result["unreadable_reports"]:
         out.append(f"{result['unreadable_reports']} unreadable report(s) not counted")
     v = result["verdict"]

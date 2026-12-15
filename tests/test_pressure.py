@@ -156,7 +156,7 @@ class Verdicts(Fixture):
         self.steady(["2026-48", "2026-49", "2026-50"])
         for date in ("2026-11-24", "2026-12-01", "2026-12-08"):
             n = {"2026-11-24": 3, "2026-12-01": 5, "2026-12-08": 7}[date]
-            self.report("alpha", "audit-security", date, [f"t{date}{i}" for i in range(n)])
+            self.report("alpha", "audit-security", date, [f"t{i}" for i in range(n)])  # cumulative: none superseded
         self.assertEqual(self.build(ALL)["verdict"]["result"], "kill-or-defer")
 
     def test_high_flat_backlog_is_no_verdict(self):
@@ -184,7 +184,7 @@ class Cli(Fixture):
         self.assertEqual(data["weeks"][0]["quota_floor"], 1)
 
     def test_flags_and_config_set_thresholds_and_print_rule(self):
-        for wk, day in (("2026-48", "2026-11-24"), ("2026-49", "2026-12-01")):
+        for wk, day in (("2026-49", "2026-12-01"), ("2026-50", "2026-12-08")):
             self.log(log_row(day, wk, "skipped", "quota-unknown", "stale"), log_row(day, wk, "skipped", "quota-floor", "x"))
         (self.root / "pressure.conf").write_text("undecided_max=0\ndecline_share=0.5\n# c\nmin_steady_weeks=\n")
         out = self.cli("--min-steady-weeks", "2", "--partial-min-runs", "2")
@@ -208,6 +208,83 @@ class Cli(Fixture):
         out = self.cli()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("no weeks", out.stdout)
+
+    def flags(self):
+        return ["--json", "--undecided-max", "2", "--decline-share", "0.5",
+                "--min-steady-weeks", "2", "--partial-min-runs", "2"]
+
+    def steady(self, weeks, skip=None):
+        for wk in weeks:
+            day = dt.date.fromisocalendar(2026, int(wk.split("-")[1]), 2).isoformat()
+            for _ in range(2):
+                self.log(log_row(day, wk, "skipped", skip, "x") if skip else log_row(day, wk))
+
+    def test_cli_skip_split_and_partial_marking(self):
+        self.log(log_row("2026-12-01", "2026-49"),
+                 log_row("2026-12-02", "2026-49", "skipped", "quota-floor", "x"),
+                 log_row("2026-12-03", "2026-49", "skipped", "quota-unknown", "x"),
+                 log_row("2026-12-04", "2026-49", "skipped", "budget", "x"),
+                 log_row("2026-12-05", "2026-49", "skipped", "disk", "x"),
+                 log_row("2026-12-05", "2026-49", "skipped", "hold", "x"),
+                 log_row("2026-12-09", "2026-50"),
+                 log_row("2026-12-15", "2026-51"), log_row("2026-12-15", "2026-51"))
+        data = json.loads(self.cli("--json", "--partial-min-runs", "2").stdout)
+        w = {r["week"]: r for r in data["weeks"]}
+        self.assertEqual([w["2026-49"][k] for k in ("fires", "ran", "quota_floor", "quota_unknown", "budget", "host", "other")],
+                         [6, 1, 1, 1, 1, 1, 1])
+        self.assertEqual({k: v["partial"] for k, v in w.items()},
+                         {"2026-49": False, "2026-50": True, "2026-51": True})
+        self.assertIn("partial", self.cli("--partial-min-runs", "2").stdout)
+
+    def test_cli_wait_verdict(self):
+        self.steady(["2026-49", "2026-50"])
+        self.assertEqual(json.loads(self.cli(*self.flags()).stdout)["verdict"]["result"], "wait")
+
+    def test_cli_kill_verdict(self):
+        self.steady(["2026-48", "2026-49", "2026-50"])
+        for date, n in (("2026-11-24", 3), ("2026-12-01", 5), ("2026-12-08", 7)):
+            self.report("alpha", "audit-security", date, [f"t{i}" for i in range(n)])  # cumulative: none superseded
+        v = json.loads(self.cli(*self.flags()).stdout)["verdict"]
+        self.assertEqual(v["result"], "kill-or-defer")
+
+    def test_cli_superseded_findings_never_read_as_kill(self):
+        # each week's audit raises three different findings, so the older
+        # ones are superseded by the newest audit: nothing waits on review
+        # beyond the latest three, so backlog must not rise
+        self.steady(["2026-48", "2026-49", "2026-50"])
+        for date in ("2026-11-23", "2026-11-30", "2026-12-07"):
+            self.report("alpha", "audit-security", date, [f"{date}-{c}" for c in "abc"])
+        data = json.loads(self.cli(*self.flags()).stdout)
+        self.assertNotEqual(data["verdict"]["result"], "kill-or-defer")
+        self.assertEqual(data["verdict"]["result"], "no-verdict")  # undated closures: backlog is a range
+        self.assertEqual(max(r["backlog_end"] for r in data["weeks"]), 3)
+        self.assertGreater(max(r["backlog_max"] for r in data["weeks"]), 3)
+        self.assertGreater(data["findings"]["closed_undated"], 0)
+        self.assertIn("ceiling", data["verdict"]["detail"])
+
+    def test_cli_out_of_range_dates_are_malformed_not_fatal(self):
+        self.steady(["2026-49", "2026-50"])
+        self.log(log_row("9999-12-31", "9999-52"), log_row("0001-01-02", "0001-01"),
+                 log_row("2062-03-03", "2062-10"))
+        d = self.root / "reports" / "alpha"
+        d.mkdir()
+        (d / "audit-security-9999-12-31.md").write_text(REPORT.format(
+            repo="alpha", task="audit-security", date="9999-12-31", items=ITEM.format(sev="LOW", title="z", loc="z.py:1")))
+        out = self.cli(*self.flags())
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = json.loads(out.stdout)
+        self.assertEqual(data["malformed_log_rows"], 3)
+        self.assertEqual(data["findings"]["findings_undated"], 1)
+        self.assertEqual(data["weeks"][0]["week"], "2026-49")
+        self.assertLess(len(data["weeks"]), 10)
+        self.assertEqual(data["verdict"]["result"], "wait")
+
+    def test_cli_stale_log_gives_no_verdict(self):
+        self.steady(["2026-46", "2026-47", "2026-48"])
+        data = json.loads(self.cli(*self.flags()).stdout)
+        self.assertEqual(data["weeks"][-1]["week"], "2026-51")
+        self.assertEqual(data["verdict"]["status"], "insufficient")
+        self.assertIn("stale", data["verdict"]["detail"])
 
 
 if __name__ == "__main__":

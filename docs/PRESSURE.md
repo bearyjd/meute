@@ -18,8 +18,12 @@ nothing.
     claimed, gone, superseded or inherited).
   - `backlog`: findings raised up to that week and not yet closed at the end of
     it. A decision is dated by its `state/reports` timestamp. A finding hidden
-    with no date (gone, superseded, claimed) counts as closed at read time, so
-    older weeks' backlog reads high; the output says how many.
+    with no usable date (gone, superseded, claimed) is counted as never
+    open in `backlog` (a floor) and as open until the current week in
+    `backlog_max` (a ceiling, JSON only). The verdict calls a rise only if it
+    holds between those bounds, and calls "at most the cap" only if the ceiling
+    is at or under it, so routine supersession cannot fake a kill-or-defer;
+    the output says how many.
 - **Fires**, from `state/log` (`week=`, `status=`, `code=`): `fires`, `ran`,
   and skipped ones split into `q-floor` / `q-unkn` (the quota gate:
   `quota-floor`, `quota-unknown`), `ceil` (`budget`, meute's own weekly
@@ -52,6 +56,13 @@ rule it applied with the verdict:
   `decline_share` of fires: **build**;
 - backlog at most `undecided_max` and fewer declines: **wait**;
 - anything else: no verdict. Fewer steady weeks than asked: no verdict.
+  The window must end at the last complete week before the current one; if
+  runs stopped and the latest steady week is older, it says the data is stale
+  and gives no verdict.
+
+Rows and findings dated in the future or before 2020 are treated as malformed
+and counted, not tabled. The table runs from the earliest week seen to the
+current week.
 
 ## Cost
 
