@@ -143,7 +143,7 @@ health_check_timers() {
     esac
   done
   [[ "$(linger_state)" != no ]] \
-    || printf 'lingering is off: timers fire only while you are logged in; run: loginctl enable-linger %s\n' "$USER"
+    || printf 'lingering is off: timers fire only while you are logged in; run: loginctl enable-linger %s\n' "${USER:-$(id -un 2>/dev/null || echo unknown)}"
 }
 
 health_check_disk() {

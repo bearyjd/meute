@@ -31,6 +31,20 @@ trap 'rm -rf "$FIXTURE"' EXIT
 printf '0.10 0.10 0.10 1/100 1\n' > "$FIXTURE/loadavg"
 export MEUTE_LOADAVG="$FIXTURE/loadavg" MEUTE_NCPU=4
 
+# Hermetic against the host's real engine CLIs. A `claude` on PATH (say in
+# ~/.local/bin) would make the doctor/preflight auth check hit the real
+# binary and a fresh HOME has no login. Shadow it with a logged-in stub first
+# on PATH; tests that build their own stub dir still prepend theirs. The
+# production preflight is untouched. Pass MEUTE_TEST_REAL_ENGINES=1 to opt out.
+if [[ -z "${MEUTE_TEST_REAL_ENGINES:-}" ]]; then
+  mkdir -p "$FIXTURE/hermetic-bin"
+  printf '%s\n' '#!/bin/sh' \
+    "echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}'" \
+    > "$FIXTURE/hermetic-bin/claude"
+  chmod +x "$FIXTURE/hermetic-bin/claude"
+  export PATH="$FIXTURE/hermetic-bin:$PATH"
+fi
+
 ok()   { printf '  ok    %s\n' "$1"; PASS=$(( PASS + 1 )); }
 bad()  { printf '  FAIL  %s\n        %s\n' "$1" "$2"; FAILED=$(( FAILED + 1 )); }
 is()   { [[ "$2" == "$3" ]] && ok "$1" || bad "$1" "expected [$3], got [$2]"; }
@@ -2546,6 +2560,10 @@ NextElapseUSecRealtime=' probe timer_state meute-daily.timer)"
      "$(STUB_LOGINCTL_FAIL=1 probe linger_state)" "unknown"
   is "linger: an unparseable answer is unknown" \
      "$(STUB_LINGER='Host is down' probe linger_state)" "unknown"
+  # USER is unset under systemd/cron and env -i; the lookup must fall back to
+  # id -un instead of dying "USER: unbound variable" (the suite runs set -u).
+  out="$(env -u USER STUB_LINGER=yes PATH="$stub:$PATH" bash -uc 'source "$1"; linger_state' _ "$FIXTURE/bin/meute" 2>&1)"
+  is "linger: an unset USER falls back instead of dying" "$out" "yes"
 
   # Whatever the doctor says about a timer, it must be a claim about firing.
   local d; d="$(meute doctor 2>&1)"
