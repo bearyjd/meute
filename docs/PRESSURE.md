@@ -10,6 +10,8 @@ nothing.
 
 ## What it counts, per ISO week
 
+With `policy.week_reset` set, "week" is the budget window of `lib/week.py` (the label the runner stamps on log rows) instead of the calendar ISO week; findings and unlabelled rows are bucketed by the window holding their timestamp, a bare date by noon in the rule's zone.
+
 - **Findings**, across all tasks (not only `audit-security`), from `reports/`
   and `state/reports`, read by the same code as `meute findings`. One population
   feeds every column.

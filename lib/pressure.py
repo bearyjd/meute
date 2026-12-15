@@ -33,10 +33,12 @@ import json
 import os
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("MEUTE_ROOT") or os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import week as budget_week  # noqa: E402  the one definition of the budget week
 
 WEEK = re.compile(r"^(\d{4})-(\d{2})$")
 SKIP_BUCKETS = ("quota_floor", "quota_unknown", "budget", "host", "other")
@@ -65,9 +67,13 @@ def parse_week(text: str):
     return year, week
 
 
-def week_of_timestamp(text: str) -> str:
-    """ISO week of an ISO-8601 timestamp or date, or "" if it is neither."""
+def week_of_timestamp(text: str, rule=None) -> str:
+    """Budget-week label of an ISO-8601 timestamp or date, or "" if it is neither.
+    With a policy.week_reset rule it is lib/week.py's window label, the one the
+    runner stamps on log rows; without one it is the ISO week."""
     text = (text or "").strip()
+    if rule is not None:
+        return budget_week.label_of(text, rule)
     try:
         return iso_week(dt.datetime.fromisoformat(text.replace("Z", "+00:00")).date())
     except (ValueError, OverflowError):
@@ -129,7 +135,7 @@ def classify_skip(code: str, reason: str) -> str:
     return "other"
 
 
-def read_log(path: str, now_week: str) -> tuple[dict, int]:
+def read_log(path: str, now_week: str, rule=None) -> tuple[dict, int]:
     """({week: counts}, malformed rows). A row is a tab-separated timestamp then
     key=value fields; one with no readable week, no status, or a week in the
     future or before MIN_YEAR is malformed."""
@@ -153,7 +159,7 @@ def read_log(path: str, now_week: str) -> tuple[dict, int]:
                 fields.setdefault(key, value)
         week = fields.get("week", "")
         if not parse_week(week):
-            week = week_of_timestamp(parts[0])
+            week = week_of_timestamp(parts[0], rule)
         status = fields.get("status", "")
         if not status or not plausible(week, now_week):
             malformed += 1
@@ -178,7 +184,7 @@ def read_findings(root: str) -> tuple[list[dict], int]:
     return findings, sum(1 for r in reports if r.get("state") == "unreadable")
 
 
-def count_findings(findings: list[dict], now_week: str) -> tuple[dict, dict]:
+def count_findings(findings: list[dict], now_week: str, rule=None) -> tuple[dict, dict]:
     """({week: raised, undecided, backlog_end inputs}, extra counters).
 
     Undecided is what `meute findings` lists by default: not hidden, so not
@@ -195,14 +201,14 @@ def count_findings(findings: list[dict], now_week: str) -> tuple[dict, dict]:
     spans: list[tuple[str, str, bool]] = []  # (raised week, week it closed or "", closed with no usable date)
     undated = closed_undated = 0
     for f in findings:
-        week = week_of_timestamp(f.get("date", ""))
+        week = week_of_timestamp(f.get("date", ""), rule)
         if not plausible(week, now_week):
             undated += 1
             continue
         raised[week] = raised.get(week, 0) + 1
         closed, guess = "", False
         if f.get("hidden"):
-            closed = week_of_timestamp(f.get("decided_at", ""))
+            closed = week_of_timestamp(f.get("decided_at", ""), rule)
             if not plausible(closed, now_week) or closed < week:
                 closed, guess, closed_undated = now_week, True, closed_undated + 1
         else:
@@ -270,14 +276,14 @@ def resolve_thresholds(args, config: dict) -> dict:
 
 # ---------------------------------------------------------------- verdict ---
 
-def verdict(rows: list[dict], thresholds: dict, now: dt.date, store_read: bool = True) -> dict:
+def verdict(rows: list[dict], thresholds: dict, now: dt.date, store_read: bool = True, prev_week: str = "") -> dict:
     missing = [k for k in THRESHOLDS if k not in thresholds]
     if missing:
         return {"status": "unset", "result": None,
                 "rule": "thresholds unset (" + ", ".join(missing) + "): counts only, no verdict. "
                         "Set them with flags or in pressure.conf"}
     k, cap, share_min = thresholds["min_steady_weeks"], thresholds["undecided_max"], thresholds["decline_share"]
-    prev_week = iso_week(now - dt.timedelta(days=7))
+    prev_week = prev_week or iso_week(now - dt.timedelta(days=7))
     rule = (f"over the last {k} consecutive steady weeks: backlog strictly rising every week and above "
             f"{cap} -> kill-or-defer; backlog at most {cap} and quota-gate declines at least "
             f"{share_min:.0%} of fires -> build; backlog at most {cap} otherwise -> wait; "
@@ -326,16 +332,25 @@ def verdict(rows: list[dict], thresholds: dict, now: dt.date, store_read: bool =
 
 # ------------------------------------------------------------------- main ---
 
-def build(root: str, now: dt.date, thresholds: dict) -> dict:
-    now_week = iso_week(now)
-    log_weeks, malformed = read_log(os.path.join(root, "state", "log"), now_week)
+def build(root: str, now: dt.date, thresholds: dict, rule=None, now_ts: float | None = None) -> dict:
+    """`rule` is policy.week_reset parsed by week.parse_rule (None: the ISO week).
+    Under a rule the current week and the one before it are the budget windows
+    holding `now_ts` (epoch seconds; default: noon UTC of `now`)."""
+    if rule is None:
+        now_week, prev_week = iso_week(now), iso_week(now - dt.timedelta(days=7))
+    else:
+        if now_ts is None:
+            now_ts = dt.datetime(now.year, now.month, now.day, 12, tzinfo=dt.timezone.utc).timestamp()
+        win = budget_week.window(now_ts, rule)
+        now_week, prev_week = win.label, budget_week.window(win.start.timestamp() - 1, rule).label
+    log_weeks, malformed = read_log(os.path.join(root, "state", "log"), now_week, rule)
     store_read = os.path.isdir(os.path.join(root, "reports"))
     try:
         findings, unreadable = read_findings(root)
     except Exception as e:  # a broken store is stated, never a crash or a silent zero
         sys.stderr.write(f"meute: pressure: could not read the findings: {e}\n")
         findings, unreadable, store_read = [], 0, False
-    counted, extra = count_findings(findings, now_week)
+    counted, extra = count_findings(findings, now_week, rule)
     seen = sorted(set(log_weeks) | set(counted["raised"]))
     rows = []
     min_runs = thresholds.get("partial_min_runs")
@@ -352,7 +367,7 @@ def build(root: str, now: dt.date, thresholds: dict) -> dict:
         })
     return {"weeks": rows, "thresholds": thresholds, "now_week": now_week,
             "malformed_log_rows": malformed, "unreadable_reports": unreadable,
-            "findings": extra, "verdict": verdict(rows, thresholds, now, store_read)}
+            "findings": extra, "verdict": verdict(rows, thresholds, now, store_read, prev_week)}
 
 
 def render(result: dict) -> str:
@@ -389,6 +404,17 @@ def render(result: dict) -> str:
     return "\n".join(out)
 
 
+def manifest_rule():
+    """policy.week_reset of the manifest meute itself would read, parsed, or None."""
+    import manifest
+    path = os.environ.get("MEUTE_MANIFEST") or os.path.join(ROOT, "repos.local.yaml")
+    if not os.path.isfile(path):
+        path = os.path.join(ROOT, "repos.yaml")
+    if not os.path.isfile(path):
+        return None
+    return budget_week.rule_from_policy(manifest.merged_policy(manifest.load(path)))
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="meute pressure", add_help=True)
     p.add_argument("--json", action="store_true")
@@ -405,7 +431,13 @@ def main(argv: list[str]) -> int:
     except (ValueError, OSError) as e:
         sys.stderr.write(f"meute: pressure: {e}\n")
         return 2
-    result = build(ROOT, now, thresholds)
+    try:
+        rule = manifest_rule()
+    except Exception as e:  # a bad week_reset is stated, never read as the ISO week
+        sys.stderr.write(f"meute: pressure: {e}\n")
+        return 2
+    now_ts = None if args.now else (int(os.environ["MEUTE_NOW"]) if os.environ.get("MEUTE_NOW", "").isdigit() else time.time())
+    result = build(ROOT, now, thresholds, rule, now_ts)
     print(json.dumps(result) if args.json else render(result))
     return 0
 
