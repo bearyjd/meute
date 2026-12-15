@@ -249,9 +249,9 @@ cmd_doctor() {
     case "$(linger_state)" in
       yes) d_ok "lingering enabled - timers fire while you are logged out" ;;
       no)  d_warn "lingering is OFF: user timers will NOT fire unless you are logged in"
-           d_warn "enable with:  loginctl enable-linger $USER" ;;
+           d_warn "enable with:  loginctl enable-linger ${USER:-$(id -un 2>/dev/null || echo unknown)}" ;;
       *)   d_warn "lingering: cannot tell - no system bus reachable from here (a container?)"
-           d_warn "check on the host with:  loginctl show-user $USER --property=Linger" ;;
+           d_warn "check on the host with:  loginctl show-user ${USER:-$(id -un 2>/dev/null || echo unknown)} --property=Linger" ;;
     esac
     local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     if [[ -f "${unit_dir}/meute-daily.timer" ]]; then
