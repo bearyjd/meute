@@ -1013,6 +1013,40 @@ calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
 
+#### When the budget week resets
+
+By default the "week" is the ISO week (`%G-%V`) of the host's local date: it
+turns over Monday 00:00. To reset at another moment, name it in the manifest:
+
+```yaml
+policy:
+  week_reset: "mon 15:00 America/New_York"   # <weekday> <24h HH:MM> <IANA zone>
+```
+
+The window starts at that wall-clock moment in that zone and lasts to the same
+moment a week later, so a DST change makes one window an hour shorter or longer
+and never moves the reset. A reset time that a spring-forward skips happens at
+the first instant after the gap. Anything that is not a weekday, a 24-hour time
+and a known zone is refused with a `policy.week_reset` error. With the key absent
+nothing changes: ISO week, host-local, byte-for-byte.
+
+Every reader (`meute status`, `meute budget show`, the weekly runs count, the
+self-budget gate, `contrib/quota-self-budget.sh`) takes the label from
+`lib/week.py`. The label keeps the `%G-%V` shape; under a rule it is the ISO week
+of the local date the window *started* on, so one window has one label.
+
+Rows are bucketed by the label stamped when they were written and are never
+re-bucketed. Changing the rule mid-week therefore never zeroes or doubles spend:
+if the new window's label equals the old week's (the usual case, e.g. switching
+on a Wednesday), the window just continues; if it differs (switching on the
+Monday before the new reset moment), rows stamped under the other rule sit in
+the neighbouring label, so at most one partial window of spend is not seen until
+the labels meet again. A run takes its label when it starts, so a run that
+crosses the reset belongs to the window it began in. `meute budget show [--json]`
+prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
+in JSON). The reset is a manifest-only setting; `meute budget set` changes
+the ceiling alone.
+
 ### `meute policy` — an override that cannot be forgotten
 
 To lower the floor or cap for a night without editing the manifest (and

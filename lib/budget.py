@@ -202,7 +202,7 @@ def cmd_set_budget(args: list) -> int:
 
 
 def week_spend(log_path: str, week: str) -> float:
-    """Summed cost= of this ISO week's rows in state/log, as `meute status` adds it."""
+    """Summed cost= of the rows labelled `week` (lib/week.py) in state/log, as `meute status` adds it."""
     total = 0.0
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
@@ -234,11 +234,16 @@ def cmd_show_budget(args: list) -> int:
                  if policy.get("weekly_cost_usd") is not None else
                  {"kind": "runs", "value": str(int(policy["weekly_runs"]))}
                  if policy.get("weekly_runs") is not None else {"kind": None, "value": None})
-    week = datetime.date.today().strftime("%G-%V")
+    import week as weeks
+    win = weeks.current(policy)
+    week = win.label
     spent = round(week_spend(os.path.join(root, "state", "log"), week), 2)
     out = {"manifest": current(data), "effective": effective,
            "override": [key for key in applied if key in KINDS.values()],
-           "week": week, "spent_usd": spent, "spent": f"{spent:.2f}"}
+           "week": week, "week_reset": policy.get("week_reset"),
+           "window_start": win.start.isoformat(timespec="minutes"),
+           "resets_at": win.end.isoformat(timespec="minutes"),
+           "spent_usd": spent, "spent": f"{spent:.2f}"}
     if effective["kind"] == "cost":
         out["remaining_usd"] = round(max(float(effective["value"]) - spent, 0.0), 2)
         out["remaining"] = f"{out['remaining_usd']:.2f}"

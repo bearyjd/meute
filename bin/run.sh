@@ -101,7 +101,8 @@ readonly RATE_LIMIT_HOLD="24h"
 readonly WORKTREE_DIR="${MEUTE_ROOT}/.worktrees"
 readonly DATE="$(date +%F)"
 readonly STARTED_AT="$(date --iso-8601=seconds)"
-readonly THIS_WEEK="$(date +%G-%V)"
+source "${MEUTE_ROOT}/lib/week.sh"
+readonly THIS_WEEK="$(week_label "$MANIFEST")"
 # $SECONDS is 0 at script start, so elapsed time is just $SECONDS.
 readonly START_EPOCH=0
 

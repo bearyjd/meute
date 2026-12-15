@@ -15,6 +15,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
 
 ### Added
+- `policy.week_reset` (e.g. `"mon 15:00 America/New_York"`): the budget week resets at that wall-clock moment in that zone instead of the ISO week's Monday 00:00. One definition (`lib/week.py`, `lib/week.sh`) feeds the log stamp, `meute status`, `meute budget show` (now prints `window started` / `resets`, and `window_start` / `resets_at` / `week_reset` in `--json`), the runs count and the gates. Absent, nothing changes. Rows keep the label they were written with; see the README.
 - `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
 - Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
   ceiling, any override and the week's spend; `POST` (`budget`) sets it through

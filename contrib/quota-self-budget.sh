@@ -17,8 +17,8 @@
 # not.
 #
 # Budget, in precedence order (set exactly one):
-#   MEUTE_WEEKLY_RUNS      max successful runs per ISO week
-#   MEUTE_WEEKLY_COST_USD  max summed list-price-equivalent cost per ISO week
+#   MEUTE_WEEKLY_RUNS      max successful runs per budget week (ISO week unless policy.week_reset)
+#   MEUTE_WEEKLY_COST_USD  max summed list-price-equivalent cost per budget week (ISO week unless policy.week_reset)
 #
 # The cost figures in state/log are the list-price equivalent of work already
 # paid for by the subscription. They are a proxy for effort, not money owed.
@@ -30,7 +30,13 @@ set -Eeuo pipefail
 # silently budget against the wrong log.
 readonly MEUTE_ROOT="${MEUTE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 readonly LOG="${MEUTE_ROOT}/state/log"
-readonly WEEK="$(date +%G-%V)"
+# The window label comes from lib/week.sh, so a manifest's policy.week_reset
+# applies here exactly as it does to the runner that stamped the log rows.
+_manifest="${MEUTE_MANIFEST:-}"
+[[ -n "$_manifest" ]] || { _manifest="${MEUTE_ROOT}/repos.local.yaml"; [[ -f "$_manifest" ]] || _manifest="${MEUTE_ROOT}/repos.yaml"; }
+# Found next to this file (not under MEUTE_ROOT, which may be a relocated state dir).
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/week.sh"
+readonly WEEK="$(week_label "$_manifest")"
 
 if [[ -n "${MEUTE_WEEKLY_RUNS:-}" && -n "${MEUTE_WEEKLY_COST_USD:-}" ]]; then
   echo "quota-self: set MEUTE_WEEKLY_RUNS or MEUTE_WEEKLY_COST_USD, not both" >&2

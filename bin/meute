@@ -146,7 +146,8 @@ readonly LOCK_FILE="${STATE_DIR}/.lock"
 readonly HOLD_FILE="${STATE_DIR}/hold"
 readonly PLAN_QUEUE_FILE="${STATE_DIR}/plan-queue.json"
 readonly PLAN_DONE_FILE="${STATE_DIR}/plan-complete"
-readonly THIS_WEEK="$(date +%G-%V)"
+source "${MEUTE_ROOT}/lib/week.sh"
+readonly THIS_WEEK="$(week_label "$MANIFEST")"
 
 source "${MEUTE_ROOT}/lib/state.sh"
 source "${MEUTE_ROOT}/lib/fleet.sh"
@@ -748,7 +749,9 @@ cmd_budget() {
           elif .kind == "runs" then .value + " runs a week" else "none set" end;
         "weekly ceiling   \(.effective | ceiling)" + (if (.override | length) > 0 then "   (an override is in force; the manifest says \(.manifest | ceiling))" else "" end),
         "this week        " + .week + "   $" + .spent + " spent"
-          + (if .remaining != null then ", $" + .remaining + " left" else "" end)' <<< "$out"
+          + (if .remaining != null then ", $" + .remaining + " left" else "" end),
+        "window started   " + .window_start,
+        "resets           " + .resets_at + (if .week_reset != null then "   (policy.week_reset: " + .week_reset + ")" else "   (ISO week, host-local)" end)' <<< "$out"
       ;;
     set)
       while (( $# )); do
