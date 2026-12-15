@@ -109,6 +109,12 @@ fleet_load_policy() {
   BRANCH_PREFIX="$(jq -r '.branch_prefix' <<< "$policy")"
   POLICY_WEEKLY_RUNS="$(jq -r '.weekly_runs' <<< "$policy")"
   POLICY_WEEKLY_COST="$(jq -r '.weekly_cost_usd' <<< "$policy")"
+  # The budget week: asks week.py only when the policy declares a reset rule.
+  if [[ -z "${WEEK_RULED:-}" ]]; then
+    local week_reset; week_reset="$(jq -r '.week_reset // ""' <<< "$policy")"
+    if [[ -n "$week_reset" ]]; then week_init "$MANIFEST" || return 1
+    else WEEK_RULED=0; THIS_WEEK="$(date +%G-%V)"; fi
+  fi
   POLICY_DAILY_CALENDAR="$(jq -r '.daily_calendar' <<< "$policy")"
   POLICY_WEEKLY_CALENDAR="$(jq -r '.weekly_calendar' <<< "$policy")"
 }

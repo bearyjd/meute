@@ -152,11 +152,10 @@ readonly HOLD_FILE="${STATE_DIR}/hold"
 readonly PLAN_QUEUE_FILE="${STATE_DIR}/plan-queue.json"
 readonly PLAN_DONE_FILE="${STATE_DIR}/plan-complete"
 source "${MEUTE_ROOT}/lib/week.sh"
-# A manifest that cannot give a week (bad policy.week_reset, unreadable) does not
-# stop commands that never count rows; week.py has already said why on stderr.
-# Every reader that counts rows (week_rows) fails for the same reason.
-week_init "$MANIFEST" || { THIS_WEEK="$(date +%G-%V)"; unset WEEK_RULED; }
-readonly THIS_WEEK
+# The budget week is settled by fleet_load_policy (it learns policy.week_reset from
+# the policy it already loads, so the default costs no extra process). Commands
+# that never load policy or count rows do not care; a bad rule fails there.
+THIS_WEEK="$(date +%G-%V)"
 
 source "${MEUTE_ROOT}/lib/state.sh"
 source "${MEUTE_ROOT}/lib/fleet.sh"
