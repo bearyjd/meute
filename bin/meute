@@ -30,6 +30,11 @@
 #   findings [--new|--all] [--json]
 #                                 one row per finding — the actual unit of decision;
 #                                  --new hides gone, superseded, claimed and inherited rows
+#   pressure [--json] [thresholds]
+#                                 PRP-002 section 0, read-only and free (no model call): per ISO
+#                                  week, undecided findings of every task and skipped runs by
+#                                  reason (quota gate, own ceiling, host, other). A verdict only
+#                                  once every threshold is set (flags or pressure.conf)
 #   findings verify [--repo R]    is each new finding's file gone, changed or current
 #                                  at the repository's HEAD? (state/finding-status)
 #   claim <id> -f <n> --pr <url>  the finding is covered by an open PR
@@ -147,7 +152,11 @@ readonly HOLD_FILE="${STATE_DIR}/hold"
 readonly PLAN_QUEUE_FILE="${STATE_DIR}/plan-queue.json"
 readonly PLAN_DONE_FILE="${STATE_DIR}/plan-complete"
 source "${MEUTE_ROOT}/lib/week.sh"
-readonly THIS_WEEK="$(week_label "$MANIFEST")"
+# A manifest that cannot give a week (bad policy.week_reset, unreadable) does not
+# stop commands that never count rows; week.py has already said why on stderr.
+# Every reader that counts rows (week_rows) fails for the same reason.
+THIS_WEEK="$(week_label "$MANIFEST")" || THIS_WEEK="$(date +%G-%V)"
+readonly THIS_WEEK
 
 source "${MEUTE_ROOT}/lib/state.sh"
 source "${MEUTE_ROOT}/lib/fleet.sh"
@@ -961,6 +970,7 @@ main() {
     evidence) exec python3 "${MEUTE_ROOT}/lib/evidence.py" "$@" ;;
     readiness) exec python3 -B "${MEUTE_ROOT}/lib/readiness.py" "$MANIFEST" "$@" ;;
     findings) cmd_findings "$@" ;;
+    pressure) exec python3 -B "${MEUTE_ROOT}/lib/pressure.py" "$@" ;;
     show)     cmd_show "$@" ;;
     promote)  cmd_promote "$@" ;;
     resolve)  cmd_resolve "$@" ;;

@@ -102,7 +102,8 @@ readonly WORKTREE_DIR="${MEUTE_ROOT}/.worktrees"
 readonly DATE="$(date +%F)"
 readonly STARTED_AT="$(date --iso-8601=seconds)"
 source "${MEUTE_ROOT}/lib/week.sh"
-readonly THIS_WEEK="$(week_label "$MANIFEST")"
+THIS_WEEK="$(week_label "$MANIFEST")" || { echo "meute: cannot determine the budget week (see above); refusing to run" >&2; exit 1; }
+readonly THIS_WEEK
 # $SECONDS is 0 at script start, so elapsed time is just $SECONDS.
 readonly START_EPOCH=0
 

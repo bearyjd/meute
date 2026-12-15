@@ -36,7 +36,9 @@ _manifest="${MEUTE_MANIFEST:-}"
 [[ -n "$_manifest" ]] || { _manifest="${MEUTE_ROOT}/repos.local.yaml"; [[ -f "$_manifest" ]] || _manifest="${MEUTE_ROOT}/repos.yaml"; }
 # Found next to this file (not under MEUTE_ROOT, which may be a relocated state dir).
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/week.sh"
-readonly WEEK="$(week_label "$_manifest")"
+# A bad policy.week_reset must not read as a full budget: fail loudly instead.
+WEEK="$(week_label "$_manifest")" || { echo "quota-self: cannot determine the budget week (see above)" >&2; exit 1; }
+readonly WEEK
 
 if [[ -n "${MEUTE_WEEKLY_RUNS:-}" && -n "${MEUTE_WEEKLY_COST_USD:-}" ]]; then
   echo "quota-self: set MEUTE_WEEKLY_RUNS or MEUTE_WEEKLY_COST_USD, not both" >&2
@@ -50,8 +52,9 @@ fi
 
 # Only completed runs count. Skips consumed nothing, and neither did a died
 # fire (code=died): the runner failed before any engine ran.
-used="$(awk -F'\t' -v wk="week=${WEEK}" -v mode="${MEUTE_WEEKLY_RUNS:+runs}" '
-  index($0, wk) == 0            { next }
+rows="$(week_rows "$_manifest" "$LOG")" || { echo "quota-self: cannot read the budget week (see above)" >&2; exit 1; }
+used="$(printf '%s\n' "$rows" | awk -F'\t' -v mode="${MEUTE_WEEKLY_RUNS:+runs}" '
+  NF == 0                       { next }
   index($0, "status=skipped")   { next }
   index($0, "\tcode=died\t")    { next }
   {
@@ -59,7 +62,7 @@ used="$(awk -F'\t' -v wk="week=${WEEK}" -v mode="${MEUTE_WEEKLY_RUNS:+runs}" '
     for (i = 1; i <= NF; i++)
       if ($i ~ /^cost=/) { split($i, a, "="); if (a[2] + 0 > 0) n += a[2] }
   }
-  END { printf "%.4f", n + 0 }' "$LOG" 2>/dev/null || echo 0)"
+  END { printf "%.4f", n + 0 }' 2>/dev/null || echo 0)"
 
 budget="${MEUTE_WEEKLY_RUNS:-${MEUTE_WEEKLY_COST_USD}}"
 

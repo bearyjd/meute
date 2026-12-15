@@ -141,12 +141,20 @@ class ManifestTests(unittest.TestCase):
 def checkout(extra=""):
     """A throwaway copy of the runner with its own manifest and state/."""
     root = tempfile.mkdtemp()
-    for part in ("bin", "lib", "tasks", "etiquette"):
+    for part in ("bin", "lib", "tasks", "etiquette", "contrib"):
         shutil.copytree(os.path.join(ROOT, part), os.path.join(root, part))
     os.makedirs(os.path.join(root, "state"))
     with open(os.path.join(root, "repos.local.yaml"), "w") as fh:
         fh.write(BASE.replace("  branch_prefix: meute", f"  branch_prefix: meute\n{extra}"))
     return root
+
+
+def with_ceiling(root, runs):
+    path = os.path.join(root, "repos.local.yaml")
+    with open(path) as fh:
+        text = fh.read().replace("weekly_cost_usd: 5.00", f"weekly_runs: {runs}")
+    with open(path, "w") as fh:
+        fh.write(text)
 
 
 def meute(root, now, *args, extra_env=None):
@@ -221,6 +229,7 @@ class BinMeuteTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, True)
         done = meute(root, epoch(2026, 12, 16, 12, 0), "budget", "show")
         self.assertNotEqual(done.returncode, 0)
+        self.assertIn("policy.week_reset", done.stderr)
 
     def test_default_manifest_is_unchanged(self):
         root = checkout()
@@ -244,6 +253,140 @@ class BinMeuteTests(unittest.TestCase):
         out = subprocess.run(["bash", "-c", f'MEUTE_ROOT="{self.root}"; source "{self.root}/lib/week.sh"; MEUTE_NOW={int(epoch(2026,12,14,15,0))} week_label "{self.root}/repos.local.yaml"'],
                              capture_output=True, text=True)
         self.assertEqual(out.stdout.strip(), "2026-51")
+
+
+class RowWindowTests(unittest.TestCase):
+    """Rows are counted by timestamp under a rule, so a switch never hides or re-counts spend."""
+    def setUp(self):
+        self.root = checkout('  week_reset: "fri 12:00 America/New_York"')
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def log(self, *rows):
+        with open(os.path.join(self.root, "state", "log"), "w") as fh:
+            for stamp, label, cost in rows:
+                fh.write(f"{stamp}\tweek={label}\tstatus=ok\tcost={cost}\n")
+
+    def spent(self, now):
+        return json.loads(meute(self.root, now, "budget", "show", "--json").stdout)["spent_usd"]
+
+    def test_switch_on_a_wednesday_keeps_default_rows_visible_then_does_not_recount_them(self):
+        # Mon-Wed rows were stamped 2026-50 under the ISO default. Under "fri 12:00" the
+        # window holding Wednesday began the previous Friday, so they count at once ...
+        self.log(("2026-12-07T10:00:00-05:00", "2026-50", "2"), ("2026-12-09T10:00:00-05:00", "2026-50", "3"))
+        self.assertEqual(self.spent(epoch(2026, 12, 9, 12, 0)), 5.0)
+        # ... and after Friday 12:00 (new window, label 2026-50 again) they are not re-counted.
+        self.assertEqual(self.spent(epoch(2026, 12, 11, 12, 0)), 0.0)
+
+    def test_monday_before_the_reset_still_sees_this_weeks_default_rows(self):
+        rule_root = checkout('  week_reset: "mon 15:00 America/New_York"')
+        self.addCleanup(shutil.rmtree, rule_root, True)
+        with open(os.path.join(rule_root, "state", "log"), "w") as fh:
+            fh.write("2026-12-14T09:00:00-05:00\tweek=2026-51\tstatus=ok\tcost=4\n")
+        out = json.loads(meute(rule_root, epoch(2026, 12, 14, 10, 0), "budget", "show", "--json").stdout)
+        self.assertEqual((out["week"], out["spent_usd"]), ("2026-50", 4.0))
+
+    def test_run_stamps_the_rule_label_and_the_gate_counts_by_window(self):
+        with_ceiling(self.root, 1)
+        # A row in this window under a stale label spends the ceiling ...
+        self.log(("2026-12-10T12:00:00-05:00", "2026-49", "1"))
+        done = subprocess.run([os.path.join(self.root, "bin", "run.sh"), "daily"], capture_output=True, text=True, cwd=self.root,
+                              env={"PATH": os.environ["PATH"], "HOME": self.root, "USER": "tester", "TZ": "UTC",
+                                   "MEUTE_NOW": str(int(epoch(2026, 12, 9, 12, 0)))})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(os.path.join(self.root, "state", "log")) as fh:
+            last = fh.read().splitlines()[-1]
+        self.assertIn("week=2026-49", last)  # the window began Fri 2026-12-04: ISO week 2026-49
+        self.assertIn("code=budget", last)
+        # ... and a row from before the window start does not, even with the same label.
+        self.log(("2026-12-03T12:00:00-05:00", "2026-49", "1"))
+        done = subprocess.run([os.path.join(self.root, "bin", "run.sh"), "daily"], capture_output=True, text=True, cwd=self.root,
+                              env={"PATH": os.environ["PATH"], "HOME": self.root, "USER": "tester", "TZ": "UTC",
+                                   "MEUTE_NOW": str(int(epoch(2026, 12, 9, 12, 0)))})
+        with open(os.path.join(self.root, "state", "log")) as fh:
+            last = fh.read().splitlines()[-1]
+        self.assertNotIn("code=budget", last)
+
+    def test_status_counts_the_window(self):
+        self.log(("2026-12-07T10:00:00-05:00", "2026-50", "2"), ("2026-12-03T10:00:00-05:00", "2026-49", "7"))
+        done = meute(self.root, epoch(2026, 12, 9, 12, 0), "status")
+        self.assertIn("1 runs", done.stdout)
+        self.assertIn("$2.00", done.stdout)
+
+
+class ManifestStyleTests(unittest.TestCase):
+    """The rule is found by the YAML parser, never by matching text."""
+    def label(self, root):
+        return subprocess.run(["bash", "-c", f'source "{root}/lib/week.sh"; MEUTE_NOW={int(epoch(2026, 12, 14, 15, 0))} week_label "{root}/repos.local.yaml"'],
+                              capture_output=True, text=True)
+
+    def test_flow_style_and_quoted_key_apply(self):
+        for text in ('policy: {week_reset: "mon 15:00 America/New_York"}', '"week_reset": "mon 15:00 America/New_York"'):
+            root = checkout()
+            self.addCleanup(shutil.rmtree, root, True)
+            path = os.path.join(root, "repos.local.yaml")
+            with open(path) as fh:
+                body = fh.read()
+            if text.startswith("policy"):
+                body = body.replace("policy:\n", "", 1).replace("  quota_floor_percent: 30   # keep a third back\n", "")
+                import re
+                body = re.sub(r"(?m)^  (weekly|alert|branch)[^\n]*\n", "", body)
+                body = body.replace("tiers:", text + "\n\ntiers:", 1)
+            else:
+                body = body.replace("  branch_prefix: meute", f"  {text}\n  branch_prefix: meute")
+            with open(path, "w") as fh:
+                fh.write(body)
+            done = self.label(root)
+            self.assertEqual(done.stdout.strip(), "2026-51", (text, done.stderr))
+
+    def test_bad_rule_fails_loudly_in_the_bash_helper_and_the_adapter(self):
+        root = checkout('  week_reset: "garbage"')
+        self.addCleanup(shutil.rmtree, root, True)
+        done = self.label(root)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("policy.week_reset", done.stderr)
+        env = {"PATH": os.environ["PATH"], "HOME": root, "MEUTE_ROOT": root, "MEUTE_MANIFEST": os.path.join(root, "repos.local.yaml"),
+               "MEUTE_WEEKLY_COST_USD": "3"}
+        done = subprocess.run([os.path.join(ROOT, "contrib", "quota-self-budget.sh")], capture_output=True, text=True, env=env)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("policy.week_reset", done.stderr)
+        self.assertEqual(done.stdout.strip(), "")
+
+
+class PressureTests(unittest.TestCase):
+    def test_pressure_buckets_by_the_budget_window(self):
+        import pressure
+        auckland = week.parse_rule("mon 08:00 Pacific/Auckland")
+        # Mon 2026-12-14 10:00 Auckland = Sun 21:00 UTC: window began that morning, label 2026-51.
+        now = datetime.datetime(2026, 12, 13, 21, 0, tzinfo=datetime.timezone.utc).timestamp()
+        self.assertEqual(week.window(now, auckland).label, "2026-51")
+        self.assertEqual(pressure.iso_week(datetime.date(2026, 12, 13)), "2026-50")
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "state"))
+        os.makedirs(os.path.join(root, "reports"))
+        with open(os.path.join(root, "state", "log"), "w") as fh:
+            fh.write("2026-12-13T20:00:00+00:00\tweek=2026-51\tslot=daily\tstatus=ok\tcode=ok\n")
+            fh.write("2026-12-13T10:00:00+00:00\tslot=daily\tstatus=ok\tcode=ok\n")  # no stamp: window by timestamp
+        built = pressure.build(root, datetime.date(2026, 12, 13), {}, auckland, now)
+        self.assertEqual(built["now_week"], "2026-51")
+        self.assertEqual(built["malformed_log_rows"], 0)
+        by_week = {row["week"]: row for row in built["weeks"]}
+        self.assertEqual(by_week["2026-51"]["fires"], 1)
+        self.assertTrue(by_week["2026-51"]["partial"])
+        self.assertEqual(by_week["2026-50"]["fires"], 1)
+
+    def test_cli_reads_the_manifests_rule_and_refuses_a_bad_one(self):
+        root = checkout('  week_reset: "mon 08:00 Pacific/Auckland"')
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "reports"))
+        done = meute(root, epoch(2026, 12, 14, 10, 0, tz=ZoneInfo("Pacific/Auckland")), "pressure", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["now_week"], "2026-51")
+        bad = checkout('  week_reset: "garbage"')
+        self.addCleanup(shutil.rmtree, bad, True)
+        done = meute(bad, 1765000000, "pressure", "--json")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("policy.week_reset", done.stderr)
 
 
 if __name__ == "__main__":

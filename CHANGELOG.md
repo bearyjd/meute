@@ -16,6 +16,13 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ### Added
 - `policy.week_reset` (e.g. `"mon 15:00 America/New_York"`): the budget week resets at that wall-clock moment in that zone instead of the ISO week's Monday 00:00. One definition (`lib/week.py`, `lib/week.sh`) feeds the log stamp, `meute status`, `meute budget show` (now prints `window started` / `resets`, and `window_start` / `resets_at` / `week_reset` in `--json`), the runs count and the gates. Absent, nothing changes. Rows keep the label they were written with; see the README.
+- `meute pressure [--json]`: the reading PRP-002 section 0 gates the cheap-tier build on.
+  Read-only and free (no model or API call). Per ISO week it counts undecided findings of
+  every task (one population for numerator and denominator) and skipped fires by reason:
+  quota gate (`quota-floor`, `quota-unknown`), meute's own weekly ceiling, host load/disk,
+  other. Weeks with few fires are marked partial. It prints a verdict only when the owner
+  has set every threshold (flags or the committed `pressure.conf`), with the rule applied;
+  otherwise counts only. See `docs/PRESSURE.md`.
 - `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
 - Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
   ceiling, any override and the week's spend; `POST` (`budget`) sets it through

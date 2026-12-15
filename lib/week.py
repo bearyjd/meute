@@ -19,19 +19,20 @@ local date on which the window STARTED, in the rule's zone. That keeps one label
 per window, keeps old rows readable, and makes a rule of "mon 00:00 <host zone>"
 label-identical to the default.
 
-Rows are bucketed by the label stamped at write time and are never re-bucketed.
-When the rule changes mid-week, rows written under the old rule keep their label
-and the new rule's current-window label may or may not equal it:
-  * equal (e.g. switching on a Wednesday to a Monday reset): the window simply
-    continues, nothing is zeroed or counted twice;
-  * different (switching on the Monday before the new reset moment): rows
-    stamped under the other rule are not in this window, so at most one partial
-    window's spend is invisible to the gate until labels meet again. Each row
-    carries exactly one label, so spend is never counted twice.
+Counting a window. Under the default, rows are matched by their `week=<label>`
+stamp, as always. Under a rule, a row belongs to the window when its own
+timestamp (the first tab field) lies between the window's start and end,
+whatever label it carries; a row whose timestamp cannot be read falls back to
+its label. So a mid-week switch is seamless both ways: rows written under the
+ISO default earlier in the window are still in it (no spend goes invisible), and
+rows from before the window start are never pulled in by a coincident label
+(nothing is counted in two windows). The label stays the window's display name
+and the stamp new rows carry.
 
-CLI (used by bash): `week.py label MANIFEST` prints the label under a declared
-rule and nothing when the manifest declares none (the caller then uses
-`date +%G-%V`).
+CLI (used by bash): `week.py label MANIFEST` prints the current label (the ISO
+week when the manifest declares no rule) and exits non-zero, with a message on
+stderr, when the manifest or its rule is unusable. `week.py rows MANIFEST LOG`
+prints the LOG rows that belong to the current window.
 """
 from __future__ import annotations
 
@@ -144,18 +145,70 @@ def current(policy: dict, now: float | None = None) -> Window:
     return window(now, rule_from_policy(policy))
 
 
+def timestamp_epoch(text) -> float | None:
+    """Epoch seconds of an ISO-8601 timestamp (a naive one is host-local), else None."""
+    try:
+        moment = datetime.datetime.fromisoformat((text or "").strip().replace("Z", "+00:00"))
+        return moment.timestamp() if moment.tzinfo else moment.astimezone().timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def label_of(text: str, rule: Rule | None) -> str:
+    """The window label of an ISO-8601 timestamp or date (`""` if it is neither).
+    A bare date has no time of day; under a rule it is read as noon in the rule's
+    zone, so it lands in the window that holds most of that day."""
+    text = (text or "").strip()
+    try:
+        if "T" not in text and " " not in text:
+            day = datetime.date.fromisoformat(text)
+            if rule is None:
+                return _label(day)
+            return window(datetime.datetime(day.year, day.month, day.day, 12, tzinfo=_zone(rule.zone)).timestamp(), rule).label
+        moment = timestamp_epoch(text)
+        if moment is None:
+            return ""
+        if rule is None:
+            return _label(datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).date())
+        return window(moment, rule).label
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+def row_in_window(line: str, win: Window, rule: Rule | None) -> bool:
+    stamp = f"week={win.label}"
+    if rule is None:
+        return stamp in line
+    moment = timestamp_epoch(line.split("\t", 1)[0])
+    if moment is None:
+        return stamp in line
+    return win.start.timestamp() <= moment < win.end.timestamp()
+
+
 def main(argv: list) -> int:
-    if len(argv) != 2 or argv[0] != "label":
-        print("usage: week.py label MANIFEST", file=sys.stderr)
+    if not argv or argv[0] not in ("label", "rows") or len(argv) != (2 if argv[0] == "label" else 3):
+        print("usage: week.py label MANIFEST | week.py rows MANIFEST LOG", file=sys.stderr)
         return 2
     import manifest
     try:
         policy = manifest.merged_policy(manifest.load(argv[1]))
-        if policy.get("week_reset") is not None:
-            print(current(policy).label)
+        rule = rule_from_policy(policy)
+        # MEUTE_NOW pins the clock for a rule; the default label has always been
+        # the wall clock's ISO week.
+        win = current(policy) if rule else window(__import__("time").time())
     except manifest.ManifestError as err:
         print(f"meute: {err}", file=sys.stderr)
         return 1
+    if argv[0] == "label":
+        print(win.label)
+        return 0
+    try:
+        with open(argv[2], "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if row_in_window(line, win, rule):
+                    sys.stdout.write(line if line.endswith("\n") else line + "\n")
+    except FileNotFoundError:
+        pass
     return 0
 
 

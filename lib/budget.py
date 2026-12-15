@@ -201,13 +201,13 @@ def cmd_set_budget(args: list) -> int:
     return 0
 
 
-def week_spend(log_path: str, week: str) -> float:
-    """Summed cost= of the rows labelled `week` (lib/week.py) in state/log, as `meute status` adds it."""
+def week_spend(log_path: str, include) -> float:
+    """Summed cost= of the state/log rows `include(line)` accepts (the current window, lib/week.py), as `meute status` adds it."""
     total = 0.0
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                if f"week={week}" not in line:
+                if not include(line):
                     continue
                 for field in line.rstrip("\n").split("\t"):
                     if field.startswith("cost="):
@@ -237,7 +237,8 @@ def cmd_show_budget(args: list) -> int:
     import week as weeks
     win = weeks.current(policy)
     week = win.label
-    spent = round(week_spend(os.path.join(root, "state", "log"), week), 2)
+    spent = round(week_spend(os.path.join(root, "state", "log"),
+                               lambda line: weeks.row_in_window(line, win, weeks.rule_from_policy(policy))), 2)
     out = {"manifest": current(data), "effective": effective,
            "override": [key for key in applied if key in KINDS.values()],
            "week": week, "week_reset": policy.get("week_reset"),

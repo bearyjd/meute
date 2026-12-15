@@ -127,12 +127,11 @@ fleet_load_scope() {
 week_runs() {
   local kind="${1:-}"
   [[ -f "$LOG_FILE" ]] || { printf '0\n'; return 0; }
-  awk -v wk="week=${THIS_WEEK}" -v kf="$kind" '
-    index($0, wk) == 0        { next }
+  week_rows "$MANIFEST" "$LOG_FILE" | awk -v kf="$kind" '
     index($0, "status=skipped") { next }
     index($0, "\tcode=died\t")  { next }
     kf != "" && index($0, "kind=" kf) == 0 { next }
-    { n++ } END { print n + 0 }' "$LOG_FILE"
+    { n++ } END { print n + 0 }'
 }
 
 # 80/20 by design: a community run is allowed only while it keeps the community

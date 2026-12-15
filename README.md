@@ -671,6 +671,7 @@ the inbox is the same thing with a cursor:
 ./bin/meute dismiss <id> -f <n> -r <reason> [-m why]
 ./bin/meute resolve <id> -f <n> -m "fixed in PR #12"
 
+./bin/meute pressure                 # PRP-002 section 0: is review or quota the constraint? (read-only, no model call)
 ./bin/meute tui                      # the inbox in the terminal
 ./bin/meute web                      # the web inbox + Run tab in a browser, loopback only
 ```
@@ -1027,21 +1028,21 @@ The window starts at that wall-clock moment in that zone and lasts to the same
 moment a week later, so a DST change makes one window an hour shorter or longer
 and never moves the reset. A reset time that a spring-forward skips happens at
 the first instant after the gap. Anything that is not a weekday, a 24-hour time
-and a known zone is refused with a `policy.week_reset` error. With the key absent
+and a known zone is refused with a `policy.week_reset` error, by every command
+and by the self-budget adapter (which exits non-zero rather than read a full budget). With the key absent
 nothing changes: ISO week, host-local, byte-for-byte.
 
-Every reader (`meute status`, `meute budget show`, the weekly runs count, the
+Every reader (`meute pressure`, `meute status`, `meute budget show`, the weekly runs count, the
 self-budget gate, `contrib/quota-self-budget.sh`) takes the label from
 `lib/week.py`. The label keeps the `%G-%V` shape; under a rule it is the ISO week
 of the local date the window *started* on, so one window has one label.
 
-Rows are bucketed by the label stamped when they were written and are never
-re-bucketed. Changing the rule mid-week therefore never zeroes or doubles spend:
-if the new window's label equals the old week's (the usual case, e.g. switching
-on a Wednesday), the window just continues; if it differs (switching on the
-Monday before the new reset moment), rows stamped under the other rule sit in
-the neighbouring label, so at most one partial window of spend is not seen until
-the labels meet again. A run takes its label when it starts, so a run that
+Under a rule, a row is in the current window when its own timestamp lies
+between the window's start and end, whatever label it carries (a row whose
+timestamp cannot be read falls back to its label). Changing the rule mid-week
+therefore neither hides nor double-counts spend: rows written earlier in the
+window under the ISO default still count in it, and rows from before the window
+start are never pulled in by a coinciding label. A run takes its label when it starts, so a run that
 crosses the reset belongs to the window it began in. `meute budget show [--json]`
 prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
 in JSON). The reset is a manifest-only setting; `meute budget set` changes
