@@ -40,6 +40,27 @@ week_rows() {
   if (( WEEK_RULED )); then
     python3 "${_WEEK_LIB}/week.py" rows "$manifest" "$log"
   else
-    awk -v wk="week=${THIS_WEEK}" 'index($0, wk) { print }' "$log"
+    # By stamp, or by the host-local date of the row's timestamp falling in this
+    # ISO week: rows stamped under a since-removed week_reset rule carry the label
+    # of the day their window started, which can differ from their ISO week. For a
+    # default-only log the two agree, so nothing changes. Builtins only (no spawn);
+    # skipped if the clock disagrees with THIS_WEEK (a pinned `date`).
+    local now noon i days=""
+    printf -v now '%(%s)T' -1
+    printf -v noon '%(%H*3600+%M*60+%S)T' -1
+    noon=$(( now - ( $noon ) + 43200 ))
+    local dow; printf -v dow '%(%u)T' "$noon"
+    local mon=$(( noon - (dow - 1) * 86400 )) lbl
+    printf -v lbl '%(%G-%V)T' "$mon"
+    if [[ "$lbl" == "$THIS_WEEK" ]]; then
+      for i in 0 1 2 3 4 5 6; do
+        local d; printf -v d '%(%Y-%m-%d)T' $(( mon + i * 86400 ))
+        days+="${d},"
+      done
+    fi
+    awk -v wk="week=${THIS_WEEK}" -v days="$days" '
+      BEGIN { n = split(days, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") ok[a[i]] = 1 }
+      index($0, wk) { print; next }
+      { d = substr($0, 1, 10); if (d in ok && substr($0, 11, 1) == "T") print }' "$log"
   fi
 }

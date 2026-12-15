@@ -255,6 +255,38 @@ class BinMeuteTests(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "2026-51")
 
 
+class RuleRemovedTests(unittest.TestCase):
+    """Dropping week_reset mid-week must not hide spend stamped under the rule."""
+    def rows(self, *rows):
+        root = checkout()
+        self.addCleanup(shutil.rmtree, root, True)
+        log = os.path.join(root, "state", "log")
+        with open(log, "w") as fh:
+            for stamp, label in rows:
+                fh.write(f"{stamp}\tweek={label}\tstatus=ok\tcost=1\n")
+        out = subprocess.run(["bash", "-c", f'source "{root}/lib/week.sh"; week_rows "{root}/repos.local.yaml" "{log}"'],
+                             capture_output=True, text=True, env={"PATH": os.environ["PATH"], "HOME": root, "USER": "tester"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.splitlines()
+
+    def test_rows_stamped_under_a_removed_rule_stay_visible_this_week(self):
+        now = datetime.datetime.now().astimezone()
+        monday = now - datetime.timedelta(days=now.weekday())
+        this = now.strftime("%G-%V")
+        old = (now - datetime.timedelta(days=9)).strftime("%G-%V")
+        hit = monday.replace(hour=12, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+        stale = (now - datetime.timedelta(days=9)).isoformat(timespec="seconds")
+        got = self.rows((hit, old), (stale, old), (now.isoformat(timespec="seconds"), this), ("garbage", old))
+        self.assertEqual(len(got), 2)
+        self.assertTrue(got[0].startswith(hit) and got[1].startswith(now.isoformat(timespec="seconds")))
+
+    def test_default_only_log_is_counted_by_label_as_before(self):
+        now = datetime.datetime.now().astimezone()
+        this = now.strftime("%G-%V")
+        got = self.rows((now.isoformat(timespec="seconds"), this), ("not-a-time", this))
+        self.assertEqual(len(got), 2)
+
+
 class RowWindowTests(unittest.TestCase):
     """Rows are counted by timestamp under a rule, so a switch never hides or re-counts spend."""
     def setUp(self):

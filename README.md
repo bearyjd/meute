@@ -1039,10 +1039,13 @@ of the local date the window *started* on, so one window has one label.
 
 Under a rule, a row is in the current window when its own timestamp lies
 between the window's start and end, whatever label it carries (a row whose
-timestamp cannot be read falls back to its label). Changing the rule mid-week
-therefore neither hides nor double-counts spend: rows written earlier in the
-window under the ISO default still count in it, and rows from before the window
-start are never pulled in by a coinciding label. A run takes its label when it starts, so a run that
+timestamp cannot be read falls back to its label). Without a rule, a row counts
+when its label is this ISO week's or when the host-local date of its timestamp
+falls in this ISO week, so removing the rule mid-week keeps the spend stamped under
+it visible. Changing the rule mid-week therefore neither hides nor double-counts
+spend: rows written earlier in the window under the ISO default still count in
+it, and rows from before the window start are never pulled in by a coinciding
+label. A run takes its label when it starts, so a run that
 crosses the reset belongs to the window it began in. `meute budget show [--json]`
 prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
 in JSON). The reset is a manifest-only setting; `meute budget set` changes
