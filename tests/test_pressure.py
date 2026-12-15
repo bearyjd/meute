@@ -148,6 +148,13 @@ class Verdicts(Fixture):
         self.assertEqual(v["result"], "build")
         self.assertIn("rule", v)
 
+    def test_missing_reports_store_is_no_verdict_not_build(self):
+        self.steady(["2026-47", "2026-48", "2026-49"], quota_skips=3)
+        (self.root / "reports").rmdir()
+        v = self.build({**ALL, "min_steady_weeks": 3})["verdict"]
+        self.assertEqual((v["status"], v["result"]), ("insufficient", None))
+        self.assertIn("no findings store read", v["detail"])
+
     def test_wait_when_quiet_and_not_declining(self):
         self.steady(["2026-49", "2026-50"])
         self.assertEqual(self.build(ALL)["verdict"]["result"], "wait")

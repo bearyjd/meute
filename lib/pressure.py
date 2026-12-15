@@ -270,7 +270,7 @@ def resolve_thresholds(args, config: dict) -> dict:
 
 # ---------------------------------------------------------------- verdict ---
 
-def verdict(rows: list[dict], thresholds: dict, now: dt.date) -> dict:
+def verdict(rows: list[dict], thresholds: dict, now: dt.date, store_read: bool = True) -> dict:
     missing = [k for k in THRESHOLDS if k not in thresholds]
     if missing:
         return {"status": "unset", "result": None,
@@ -283,6 +283,10 @@ def verdict(rows: list[dict], thresholds: dict, now: dt.date) -> dict:
             f"{share_min:.0%} of fires -> build; backlog at most {cap} otherwise -> wait; "
             f"else no verdict. The window must end at the last complete week. A week is partial if it is the current week or has under "
             f"{thresholds['partial_min_runs']} fires")
+    if not store_read:
+        return {"status": "insufficient", "result": None, "rule": rule,
+                "detail": "no findings store read (reports/ is missing or unreadable under this root), so the "
+                          "backlog is unmeasured; check MEUTE_ROOT"}
     window: list[dict] = []
     for row in reversed(rows):
         if row["partial"]:
@@ -325,11 +329,12 @@ def verdict(rows: list[dict], thresholds: dict, now: dt.date) -> dict:
 def build(root: str, now: dt.date, thresholds: dict) -> dict:
     now_week = iso_week(now)
     log_weeks, malformed = read_log(os.path.join(root, "state", "log"), now_week)
+    store_read = os.path.isdir(os.path.join(root, "reports"))
     try:
         findings, unreadable = read_findings(root)
     except Exception as e:  # a broken store is stated, never a crash or a silent zero
         sys.stderr.write(f"meute: pressure: could not read the findings: {e}\n")
-        findings, unreadable = [], 0
+        findings, unreadable, store_read = [], 0, False
     counted, extra = count_findings(findings, now_week)
     seen = sorted(set(log_weeks) | set(counted["raised"]))
     rows = []
@@ -347,7 +352,7 @@ def build(root: str, now: dt.date, thresholds: dict) -> dict:
         })
     return {"weeks": rows, "thresholds": thresholds, "now_week": now_week,
             "malformed_log_rows": malformed, "unreadable_reports": unreadable,
-            "findings": extra, "verdict": verdict(rows, thresholds, now)}
+            "findings": extra, "verdict": verdict(rows, thresholds, now, store_read)}
 
 
 def render(result: dict) -> str:
