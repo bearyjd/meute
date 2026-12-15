@@ -155,7 +155,7 @@ source "${MEUTE_ROOT}/lib/week.sh"
 # A manifest that cannot give a week (bad policy.week_reset, unreadable) does not
 # stop commands that never count rows; week.py has already said why on stderr.
 # Every reader that counts rows (week_rows) fails for the same reason.
-THIS_WEEK="$(week_label "$MANIFEST")" || THIS_WEEK="$(date +%G-%V)"
+week_init "$MANIFEST" || { THIS_WEEK="$(date +%G-%V)"; unset WEEK_RULED; }
 readonly THIS_WEEK
 
 source "${MEUTE_ROOT}/lib/state.sh"

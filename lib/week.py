@@ -29,8 +29,8 @@ rows from before the window start are never pulled in by a coincident label
 (nothing is counted in two windows). The label stays the window's display name
 and the stamp new rows carry.
 
-CLI (used by bash): `week.py label MANIFEST` prints the current label (the ISO
-week when the manifest declares no rule) and exits non-zero, with a message on
+CLI (used by bash): `week.py label MANIFEST` prints the current label under a declared
+rule and nothing when there is none (the caller then uses `date +%G-%V`), and exits non-zero, with a message on
 stderr, when the manifest or its rule is unusable. `week.py rows MANIFEST LOG`
 prints the LOG rows that belong to the current window.
 """
@@ -193,14 +193,13 @@ def main(argv: list) -> int:
     try:
         policy = manifest.merged_policy(manifest.load(argv[1]))
         rule = rule_from_policy(policy)
-        # MEUTE_NOW pins the clock for a rule; the default label has always been
-        # the wall clock's ISO week.
         win = current(policy) if rule else window(__import__("time").time())
     except manifest.ManifestError as err:
         print(f"meute: {err}", file=sys.stderr)
         return 1
     if argv[0] == "label":
-        print(win.label)
+        if rule:  # nothing for the default: the caller's `date +%G-%V` is the label
+            print(win.label)
         return 0
     try:
         with open(argv[2], "r", encoding="utf-8", errors="replace") as handle:

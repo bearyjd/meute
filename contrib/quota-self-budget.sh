@@ -37,8 +37,7 @@ _manifest="${MEUTE_MANIFEST:-}"
 # Found next to this file (not under MEUTE_ROOT, which may be a relocated state dir).
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/week.sh"
 # A bad policy.week_reset must not read as a full budget: fail loudly instead.
-WEEK="$(week_label "$_manifest")" || { echo "quota-self: cannot determine the budget week (see above)" >&2; exit 1; }
-readonly WEEK
+week_init "$_manifest" || { echo "quota-self: cannot determine the budget week (see above)" >&2; exit 1; }
 
 if [[ -n "${MEUTE_WEEKLY_RUNS:-}" && -n "${MEUTE_WEEKLY_COST_USD:-}" ]]; then
   echo "quota-self: set MEUTE_WEEKLY_RUNS or MEUTE_WEEKLY_COST_USD, not both" >&2

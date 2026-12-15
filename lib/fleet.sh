@@ -124,10 +124,12 @@ fleet_load_scope() {
   rm -f "$all_file"
 }
 
+declare -F week_rows >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/week.sh"
+
 week_runs() {
   local kind="${1:-}"
   [[ -f "$LOG_FILE" ]] || { printf '0\n'; return 0; }
-  week_rows "$MANIFEST" "$LOG_FILE" | awk -v kf="$kind" '
+  week_rows "${MANIFEST:-}" "$LOG_FILE" | awk -v kf="$kind" '
     index($0, "status=skipped") { next }
     index($0, "\tcode=died\t")  { next }
     kf != "" && index($0, "kind=" kf) == 0 { next }
