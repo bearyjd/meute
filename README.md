@@ -671,6 +671,7 @@ the inbox is the same thing with a cursor:
 ./bin/meute dismiss <id> -f <n> -r <reason> [-m why]
 ./bin/meute resolve <id> -f <n> -m "fixed in PR #12"
 
+./bin/meute pressure                 # PRP-002 section 0: is review or quota the constraint? (read-only, no model call)
 ./bin/meute tui                      # the inbox in the terminal
 ./bin/meute web                      # the web inbox + Run tab in a browser, loopback only
 ```

@@ -15,6 +15,13 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
 
 ### Added
+- `meute pressure [--json]`: the reading PRP-002 section 0 gates the cheap-tier build on.
+  Read-only and free (no model or API call). Per ISO week it counts undecided findings of
+  every task (one population for numerator and denominator) and skipped fires by reason:
+  quota gate (`quota-floor`, `quota-unknown`), meute's own weekly ceiling, host load/disk,
+  other. Weeks with few fires are marked partial. It prints a verdict only when the owner
+  has set every threshold (flags or the committed `pressure.conf`), with the rule applied;
+  otherwise counts only. See `docs/PRESSURE.md`.
 - `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
 - Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
   ceiling, any override and the week's spend; `POST` (`budget`) sets it through

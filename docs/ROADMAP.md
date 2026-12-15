@@ -94,7 +94,9 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 ### PRP-002 and PRP-003
 
 - PRP-002 (cheap-tier execution via OmniRoute): proposed, gated on a
-  measurement, not built (`docs/prp/PRP-002-omniroute-executor.md`).
+  measurement, not built (`docs/prp/PRP-002-omniroute-executor.md`). The
+  reader for that measurement exists: `meute pressure` ([docs/PRESSURE.md](PRESSURE.md)).
+  It waits on enough steady weeks and on the owner setting thresholds.
 - PRP-003: screen 1 built; the remaining screens are blocked on PRP-002
   (`docs/prp/PRP-003-triage-tui.md`).
 
