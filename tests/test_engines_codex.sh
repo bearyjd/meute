@@ -66,6 +66,19 @@ test_engines_codex() {
   codex_case limit-curly-escaped '{"type":"turn.failed","error":{"message":"You\u2019ve hit your usage limit."}}
 ' '' '' 1
   is  "codex: the same wording as a JSON \\u2019 escape holds" "$RATE_LIMITED" "1"
+  codex_case limit-upper '{"type":"turn.failed","error":{"message":"YOU'\''VE HIT YOUR USAGE LIMIT"}}
+' '' '' 1
+  is  "codex: a different-case message is no hold" "$RATE_LIMITED" "0"
+  codex_case limit-nul '{"type":"turn.failed","error":{"message":"usage\u0000_limit_reached"}}
+' '' '' 1
+  is  "codex: a NUL inside the signature is no hold" "$RATE_LIMITED" "0"
+  local big t0 took
+  big="$(head -c 300000 /dev/zero | tr '\0' A)"
+  t0=$SECONDS
+  codex_case limit-huge "{\"type\":\"turn.failed\",\"error\":{\"message\":\"$big\"}}
+" '' '' 1
+  took=$(( SECONDS - t0 ))
+  is  "codex: a huge message is bounded (fast, no hold)" "$RATE_LIMITED:$(( took < 10 ))" "0:1"
   local loc v
   for loc in C POSIX C.UTF-8; do
     v="$(LC_ALL="$loc" bash -c 'source "$1"; CODEX_LAST="$2/last"; extract_codex "$2/out" "$2/err" 1 || true; printf "%s" "$RATE_LIMITED"' _ "$REPO/lib/engines.sh" "$root/limit-curly" 2>&1)"

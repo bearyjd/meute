@@ -238,10 +238,10 @@ engine_argv_codex() {
 # spent for hours.
 codex_is_rate_limit() {
   local LC_ALL=C
-  local m="${1,,}" q=$'\xe2\x80\x99'
+  local m="$1" q=$'\xe2\x80\x99'
   m="${m#"${m%%[![:space:]]*}"}"
   m="${m%"${m##*[![:space:]]}"}"
-  local re="^(you('|${q})ve hit your usage limit\.?|usage_limit_reached)\$"
+  local re="^(You('|${q})ve hit your usage limit\.?|usage_limit_reached)\$"
   [[ "$m" =~ $re ]]
 }
 
@@ -297,8 +297,10 @@ extract_codex() {
     hold_lines="$(jq -rs "$defs"'
       ([.[] | select(.type == "turn.started" or .type == "turn.completed" or fail)] | last) as $c
       | if $c == null or ($c | fail | not) then empty
-        else $c.type, ($c | fields | .[] | split("\n") | join(" ")) end' <<<"$events" 2>/dev/null)" || hold_lines=""
+        else $c.type, ($c | fields | .[] | (if test("[\u0000-\u0008\u000b-\u001f\u007f]") then "?control" else . end) | split("\n") | join(" ")) end' <<<"$events" 2>/dev/null)" || hold_lines=""
   fi
+  # Untrusted and unbounded: cap before the redaction/cleaning path (quadratic).
+  detail="${detail:0:2048}"
   [[ "$turns" =~ ^[0-9]+$ ]] || turns=0
   [[ "$failed_n" =~ ^[0-9]+$ ]] || failed_n=0
   [[ "$rc" =~ ^[0-9]+$ ]] || rc=0
@@ -308,6 +310,7 @@ extract_codex() {
   if (( rc != 0 )) && [[ "$term" == "true" ]]; then terminal=1; fi
   if [[ -n "$err" && -r "$err" ]]; then
     tail_err="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1)" || tail_err=""
+    tail_err="${tail_err:0:2048}"
   fi
 
   if [[ -s "${CODEX_LAST:-}" ]] && (( failed_n == 0 && terminal == 0 )); then
