@@ -16,7 +16,7 @@
 > | "Before Phase 3: a Codex quota probe" ; "First container repo" | **Still open.** PRP-004 phases 3 to 7 are not built (no review stage or publishing on `main`). |
 > | PATs "expire **2026-12-27**" | **Not checkable here.** That date is three weeks after `ea5b0d8`. |
 > | "`git log/diff/show --output=` ... no stock list names those now" | **True since #82** (2026-11-30); the validator refuses such rules. |
-> | Claude prompt is an argument (implicit; see #51) | **Changed.** Claude gets its prompt on stdin since #85; `codex` still takes it as an argument. |
+> | Claude prompt is an argument (implicit; see #51) | **Changed.** Claude gets its prompt on stdin since #85; `codex` does too. |
 
 **As of:** 2026-09-27 (updated after `#28` merged and the claude secret branch was built). **Repo:** `https://github.com/bearyjd/meute` (public, `main`).
 **Read first:** `docs/prp/PRP-004-container-review-publish.md` — §5 is the Atelier
