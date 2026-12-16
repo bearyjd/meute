@@ -1507,6 +1507,15 @@ test_p24_redact() {
   is    "p2.4 redact: ordinary text passes unchanged" \
         "$(printf 'see https://example.com/a@b and task-sk-1\n' | python3 "$red")" \
         "see https://example.com/a@b and task-sk-1"
+  # JWTs and Authorization Bearer tokens (codex's CLI diagnostics quote them);
+  # prose that merely says "bearer" is untouched.
+  out="$(printf 'tok eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnLXNpZy1zaWc end; Authorization: Bearer abcDEF0123456789abcDEF0123 end\n' | python3 "$red")"
+  hasnt "p2.4 redact: a JWT is removed"           "$out" "eyJzdWIiOiJ1c2VyIn0"
+  hasnt "p2.4 redact: a Bearer token is removed"  "$out" "abcDEF0123456789"
+  has   "p2.4 redact: ...the word Bearer is kept" "$out" "Bearer [REDACTED]"
+  is    "p2.4 redact: prose with 'bearer' is unchanged" \
+        "$(printf 'the bearer authentication scheme is described in section nine\nBearer of bad news\n' | python3 "$red")" \
+        "$(printf 'the bearer authentication scheme is described in section nine\nBearer of bad news\n')"
   # A token used as the bare username (legacy 40-hex GitHub PAT, Azure DevOps,
   # Bitbucket) is a credential too; a short username such as git@ is not.
   out="$(printf 'https://%s@github.com/o/x.git and https://%s@dev.azure.com/o/p\n' "$_P24_HEX" "$_P24_AZ" \

@@ -56,6 +56,7 @@ skip() { printf '  skip  %s\n        %s\n' "$1" "$2"; }
 
 source "$REPO/tests/test_resilience.sh"
 source "$REPO/tests/test_publish.sh"
+source "$REPO/tests/test_engines_codex.sh"
 source "$REPO/tests/test_codex_stdin.sh"
 
 meute() { "$FIXTURE/bin/meute" "$@"; }
@@ -6815,6 +6816,7 @@ test_scan_health
 test_pause
 test_hold_extend
 test_engines
+test_engines_codex
 test_scratch_without_lfs
 test_scratch_lfs_run
 test_self_budget
