@@ -101,7 +101,9 @@ readonly RATE_LIMIT_HOLD="24h"
 readonly WORKTREE_DIR="${MEUTE_ROOT}/.worktrees"
 readonly DATE="$(date +%F)"
 readonly STARTED_AT="$(date --iso-8601=seconds)"
-readonly THIS_WEEK="$(date +%G-%V)"
+source "${MEUTE_ROOT}/lib/week.sh"
+week_init "$MANIFEST" || { echo "meute: cannot determine the budget week (see above); refusing to run" >&2; exit 1; }
+readonly THIS_WEEK
 # $SECONDS is 0 at script start, so elapsed time is just $SECONDS.
 readonly START_EPOCH=0
 
@@ -685,18 +687,19 @@ run_entry() {
   # -- cwd or --cd -- is unverified (PRP-004 §8), and moving the process
   # would change the sandbox's shape on a guess.
   local -a engine_cd=()
-  # claude reads its prompt on stdin. codex takes it as an argument and would
-  # append anything on stdin to it, so it gets an empty one -- never the
-  # runner's, which from a terminal would hold the run until its timeout.
+  # Both engines read the prompt on stdin, never the runner's own, which from
+  # a terminal would hold the run until its timeout.
   local engine_stdin=/dev/null
-  # container_run's, which reads it by name: set for claude only.
+  # container_run's, which reads it by name: set for both engines.
   local CONTAINER_PROMPT_FILE=""
   if (( CONTAINER_MODE )); then
     # The paths the engine is told about are the container's, and podman
     # enforces the timeout, so neither cd nor `timeout` belongs here.
     case "$engine" in
       claude) engine_argv_claude; CONTAINER_PROMPT_FILE="$prompt_file" ;;
-      codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container ;;
+      codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container \
+                || abort_precondition "$entry" "empty prompt"
+              CONTAINER_PROMPT_FILE="$prompt_file" ;;
       *) die "unknown engine: $engine" ;;
     esac
     container_run "$entry" build "$engine" "$WORKTREE" "$OUT_DIR" -- \
@@ -704,7 +707,9 @@ run_entry() {
   else
     case "$engine" in
       claude) engine_argv_claude; engine_stdin="$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;
-      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host; engine_cd=( : ) ;;
+      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host \
+                || abort_precondition "$entry" "empty prompt"
+              engine_stdin="$prompt_file"; engine_cd=( : ) ;;
       *) die "unknown engine: $engine" ;;
     esac
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \

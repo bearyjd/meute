@@ -116,6 +116,9 @@ POLICY_DEFAULTS = {
     "quota_max_age_hours": None,
     "weekly_runs": None,
     "weekly_cost_usd": None,
+    # When the weekly budget window resets: "mon 15:00 America/New_York".
+    # None keeps the ISO week of the host's local date. lib/week.py owns it.
+    "week_reset": None,
     "community_share": 0.20,
     "tier3_max_in_flight": 3,
     "branch_prefix": "meute",
@@ -218,6 +221,12 @@ def merged_policy(data: dict) -> dict:
         raise ManifestError("policy.weekly_runs: must be a positive integer")
     if cost is not None and (not isinstance(cost, (int, float)) or float(cost) <= 0):
         raise ManifestError("policy.weekly_cost_usd: must be a positive number")
+    if policy["week_reset"] is not None:
+        import week
+        try:
+            week.parse_rule(policy["week_reset"])
+        except week.WeekRuleError as err:
+            raise ManifestError(f"policy.{err}") from None
     load = policy["max_load_per_cpu"]
     if isinstance(load, bool) or not isinstance(load, (int, float)) or not math.isfinite(load) or load < 0:
         raise ManifestError("policy.max_load_per_cpu: must be a number >= 0 (0 disables the load check)")
