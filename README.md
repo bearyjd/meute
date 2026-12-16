@@ -1641,13 +1641,15 @@ contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
 on them yet: publishing is PRP-004 phase 5, not built.
 `review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
 default, and a manifest that never sets it true behaves as before. When true, a
-tier-3 build (a `requires_specced_ticket` task) that finished ok and committed
+tier-3 build (a `requires_specced_ticket` task on a tier that writes code) that finished ok and committed
 writes one `state/stages` row (`stage=review`, branch, base, build report,
 engine) and leaves the ticket queued instead of retiring it. No row is written
 when the build committed nothing, when its engine did not finish ok (the ticket
-is rebuilt), or when the branch tip is not the commit the run made (the log
-line carries `review-row-skipped:` and the ticket is retired as without the
-key). Nothing reads these rows yet: the review stage is not built, and the
+is rebuilt). When the branch tip is not the commit the run made, or the row
+does not read back as written, the entry is logged as an error
+(`review-row-skipped:` or `review-row-failed:`) and the ticket stays queued;
+it is not retired. `mark-delivered` moves a retired machine ticket's row to
+`done`. Nothing reads these rows yet: the review stage is not built, and the
 runner still aborts a stage entry. So once a row exists, that ticket is not
 built again; each time the rotation reaches its stage entry the runner logs an
 aborted error for it, unless the reviewing engine (the one that did not build)

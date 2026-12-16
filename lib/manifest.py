@@ -821,10 +821,11 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
                  if image else None,
         "network": tier.get("network", ""),
         "push": bool(project.get("push", False)),
-        # Only for a tier-3 ticket task whose repo opted in, so every other
-        # entry reads exactly as before.
+        # Only for a tier-3 build -- a specced-ticket task on a tier that writes
+        # code, and not the review tier itself -- whose repo opted in, so every
+        # other entry reads exactly as before.
         **({"review": True} if project.get("review") and task.get("requires_specced_ticket")
-           else {}),
+           and tier.get("writes_code") and tier_name != REVIEW_TIER else {}),
         "stage_entry": False,
     }
 

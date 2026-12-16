@@ -216,13 +216,13 @@ test_stages_write() {
     || ok "stages write: a failed build leaves no row"
 
   # An engine that detached HEAD: the scratch branch never got the commit.
-  # No row; what happens to the ticket is main's behaviour, untouched.
+  # No row, and the entry fails keeping its ticket (review is on).
   root="$base/detached"; stages_write_fixture "$root" true
   out="$(stages_write_run "$root" f.txt detach)"
   [[ -e "$root/state/stages" ]] && bad "stages write: a branch without the commit leaves no row" "$(cat "$root/state/stages")" \
     || ok "stages write: a branch without the commit leaves no row"
   has "stages write: ...and the log line says why" "$(tail -1 "$root/state/log")" "review-row-skipped:branch-is-not-the-commit"
-  has "stages write: ...and the ticket is retired as on main" "$out" "retired from the queue"
+  has "stages write: ...the entry is an error and the ticket is kept (see below)" "$(tail -1 "$root/state/log")" "kept queued"
 
   # An engine that committed on the branch, then detached and left more
   # edits: the branch tip is not the commit this run logs, so no row may send
@@ -233,6 +233,45 @@ test_stages_write() {
     && ok "stages write: half-detached build made a commit" || bad "stages write: half-detached build made a commit" "$(tail -1 "$root/state/log")"
   [[ -e "$root/state/stages" ]] && bad "stages write: a branch behind the logged commit leaves no row" "$(cat "$root/state/stages")" \
     || ok "stages write: a branch behind the logged commit leaves no row"
+
+  # HIGH: with review on, a handoff that cannot be made (the branch is not
+  # the commit) keeps the ticket queued and fails the entry; it is not retired.
+  root="$base/detached"
+  hasnt "stages write: a failed handoff does not retire the ticket" "$out" "retired from the queue"
+  has "stages write: ...the entry is an error" "$(tail -1 "$root/state/log")" "status=error"
+  has "stages write: ...and the ticket is still queued" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r .ticket_id)" "T-1"
+  # A machine ticket stays specced on a failed handoff too.
+  root="$base/machine-detached"; stages_write_fixture "$root" true machine
+  stages_write_run "$root" f.txt detach >/dev/null
+  is  "stages write: machine ticket kept on a failed handoff" \
+      "$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['tickets']['r'][0]['specced'])" "$root/state/tickets.yaml")" "True"
+  # ...and review off with the same detach keeps main's retire.
+  root="$base/off-detached"; stages_write_fixture "$root" false
+  out="$(stages_write_run "$root" f.txt detach)"
+  has "stages write: review off, detached: retired as on main" "$out" "retired from the queue"
+
+  # MEDIUM: the write is read back. A stages path that cannot take the row
+  # (a directory) is a failed handoff, not a reported success.
+  root="$base/unwritable"; stages_write_fixture "$root" true
+  mkdir -p "$root/state/stages"
+  out="$(stages_write_run "$root" f.txt)"
+  has "stages write: an unwritable row is logged" "$(tail -1 "$root/state/log")" "review-row-failed"
+  has "stages write: ...as an error" "$(tail -1 "$root/state/log")" "status=error"
+  hasnt "stages write: ...and the ticket is not retired" "$out" "retired from the queue"
+
+  # MEDIUM: mark-delivered moves the ticket's review row to done, so the
+  # retired machine ticket does not strand it.
+  root="$base/machine"
+  MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" mark-delivered "$root/repos.yaml" r T-1 meute/x >/dev/null
+  is  "stages write: mark-delivered moves the row to done" "$(cut -f2 "$root/state/stages")" "done"
+  is  "stages write: ...keeping its other columns" "$(cut -f1,3- "$root/state/stages" | awk -F'\t' '{print NF}')" "5"
+  hasnt "stages write: ...so the retired ticket's row is not stranded" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" validate "$root/repos.yaml" 2>&1)" "no task consumes"
+  # A hand-written ticket is not retired, so its row is left as it is.
+  root="$base/on"
+  MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" mark-delivered "$root/repos.yaml" r T-1 meute/x >/dev/null
+  is  "stages write: mark-delivered leaves a hand-written ticket's row" "$(cut -f2 "$root/state/stages")" "review"
 
   # With no repo opted in, the queue reads state/stages exactly as on main:
   # a same-named community ticket still takes the row.

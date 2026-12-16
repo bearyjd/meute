@@ -48,5 +48,26 @@ class ReviewKeyTest(unittest.TestCase):
         manifest.checked_ticket("w", {"id": "T\t\\1", "title": "x"})
 
 
+class ReviewGateTest(unittest.TestCase):
+    """The entry carries review only for a tier-3 build: a tier that writes code."""
+
+    def entry(self, tier_name, tier, task=None):
+        project = {"name": "r", "path": "/tmp/r", "spec": "s", "review": True}
+        task = task or {"requires_specced_ticket": True, "template": "t.md"}
+        defaults = {"engine": "claude", "model": "m", "file_budget": 1,
+                    "timeout_seconds": 1, "runtime": "host"}
+        tier = {"tools": "Read", "permission_mode": "plan", "writes_code": False, **tier}
+        return manifest.build_entry("personal", project, "t", task, tier_name, tier, defaults, "/tmp")
+
+    def test_a_writing_tier_carries_review(self):
+        self.assertIs(self.entry("tier3", {"writes_code": True}).get("review"), True)
+
+    def test_a_non_writing_tier_does_not(self):
+        self.assertNotIn("review", self.entry("tier2", {"writes_code": False}))
+
+    def test_the_review_tier_does_not(self):
+        self.assertNotIn("review", self.entry(manifest.REVIEW_TIER, {"writes_code": True}))
+
+
 if __name__ == "__main__":
     unittest.main()
