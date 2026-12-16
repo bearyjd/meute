@@ -55,6 +55,7 @@ hasnt(){ [[ "$2" != *"$3"* ]] && ok "$1" || bad "$1" "[$2] unexpectedly contains
 skip() { printf '  skip  %s\n        %s\n' "$1" "$2"; }
 
 source "$REPO/tests/test_resilience.sh"
+source "$REPO/tests/test_stages_write.sh"
 source "$REPO/tests/test_publish.sh"
 source "$REPO/tests/test_engines_codex.sh"
 source "$REPO/tests/test_codex_stdin.sh"
@@ -6947,6 +6948,7 @@ test_p1_7b_verify_hardening
 test_p1_7b_rewritten_rename
 test_p26_unknown_policy_keys
 test_kv_writes_locked
+test_stages_write
 test_durable_decisions
 test_publish; test_publish_invariants
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
