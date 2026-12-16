@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `baf73a6`.
+Status of Meute as of `main` at `0a003b9`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -30,18 +30,23 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   (#91). `meute health` reads a scan that never succeeded under a private
   `HOME` correctly (#108, closes issue #92).
 - `codex` gets its prompt on stdin, not in argv (#110, the code half of issue #51).
+- The codex adapter sets the 24-hour hold only for an exact usage-limit
+  message, counts turns and keeps the failure detail (#105).
+- `meute pressure`, the zero-spend reader for PRP-002 section 0 (#114);
+  `policy.week_reset`, a configurable budget week (#115); tests no longer
+  depend on `USER` or a real `claude` (#113).
+- PRP-004 phase 4 opt-in and phase 5 script, both off by default: the
+  `review:` key and the `state/stages` row (#111), and `lib/publish.sh`
+  (#109), which nothing calls.
 
 ## In progress / in review
 
-Open draft pull requests, none merged. For PRP-004 (container review and
-publish), everything stays off by default, fails closed and never merges
-anything by itself.
+One open draft pull request. For PRP-004 (container review and publish),
+everything stays off by default, fails closed and never merges anything by
+itself.
 
-- #105: codex adapter sets the 429 hold narrowly. Review found the match too
-  broad, so it is not ready.
-- #107: PRP-004 review verdict parser (`report.py verdict`). Draft.
-- #109: PRP-004 publish script (`lib/publish.sh`). Inert: nothing calls it yet.
-- #111: PRP-004 opt-in `review:` manifest key and the `state/stages` row. Draft.
+- #107: PRP-004 review verdict parser (`report.py verdict`). Draft, checks
+  pass, not merged; `lib/report.py` on `main` has no `verdict` command yet.
 
 Managed runs have merged. The
 [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
@@ -95,11 +100,14 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 - Phase 3: Codex observed (an observation week). The week has not happened; it
   needs the credentials fixed and either a Codex quota probe or an explicitly
   stubbed reading under a self-budget cap (PRP-004 section 8).
-- Phase 4: review stage (and demotion). Pieces are in draft (#107 verdict
-  parser, #111 opt-in key); none is merged.
+- Phase 4: review stage (and demotion). Merged: the opt-in `review:` key and
+  the `state/stages` row a committed tier-3 build leaves (#111). Not built: the
+  review stage itself, so nothing consumes that row (the runner still aborts a
+  stage entry, and `meute doctor` only warns about stranded rows), and the
+  verdict parser is still the draft #107. Demotion is not built.
 - Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`
-  keys, but nothing acts on them). The publish script is in draft (#109) and
-  inert; none is merged.
+  keys, but nothing acts on them). `lib/publish.sh` is merged (#109) but inert:
+  nothing calls it, and it has not been exercised against real GitHub.
 - Phase 6: GitHub MCP in the review stage. Not started.
 - Phase 7: spec and critique on Fable. Not started.
 - Open items in section 8, among them: the preflight cannot detect a revoked
@@ -110,7 +118,9 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 ### PRP-002 and PRP-003
 
 - PRP-002 (cheap-tier execution via OmniRoute): proposed, gated on a
-  measurement, not built (`docs/prp/PRP-002-omniroute-executor.md`).
+  measurement, not built (`docs/prp/PRP-002-omniroute-executor.md`). The
+  reader for that measurement exists: `meute pressure` ([docs/PRESSURE.md](PRESSURE.md)).
+  It waits on enough steady weeks and on the owner setting thresholds.
 - PRP-003: screen 1 built; the remaining screens are blocked on PRP-002
   (`docs/prp/PRP-003-triage-tui.md`).
 

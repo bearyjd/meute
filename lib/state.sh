@@ -68,11 +68,11 @@ _kv_set_row() {
   local tmp row
   tmp="$(mktemp "$(dirname "$file")/.kv.XXXXXX")"
   if [[ -f "$file" ]]; then
-    awk -F'\t' -v key="$key" '$1 != key' "$file" > "$tmp"
+    awk -F'\t' -v key="$key" '$1 != key' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
   fi
   row="$key"
   local field
   for field in "$@"; do row+="$(printf '\t%s' "$field")"; done
-  printf '%s\n' "$row" >> "$tmp"
+  printf '%s\n' "$row" >> "$tmp" || { rm -f "$tmp"; return 1; }
   mv "$tmp" "$file"
 }

@@ -48,11 +48,11 @@ cmd_status() {
   done
 
   local total community cost
-  total="$(week_runs)"; community="$(week_runs community)"
-  cost="$(awk -F'\t' -v wk="week=${THIS_WEEK}" '
-      index($0, wk) == 0 { next }
+  total="$(week_runs)" && community="$(week_runs community)" \
+    || die "status: cannot read this budget week (fix policy.week_reset or the manifest)"
+  cost="$(week_rows "$MANIFEST" "$LOG_FILE" | awk -F'\t' '
       { for (i = 1; i <= NF; i++) if ($i ~ /^cost=/) { split($i, a, "="); if (a[2] + 0 > 0) s += a[2] } }
-      END { printf "%.2f", s + 0 }' "$LOG_FILE" 2>/dev/null || echo 0)"
+      END { printf "%.2f", s + 0 }' 2>/dev/null || echo 0)"
   local ceiling=""
   fleet_wire_self_budget >/dev/null 2>&1 || true
   [[ -n "${MEUTE_WEEKLY_COST_USD:-}" ]] && ceiling=" of \$${MEUTE_WEEKLY_COST_USD}"

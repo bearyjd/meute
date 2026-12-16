@@ -671,6 +671,7 @@ the inbox is the same thing with a cursor:
 ./bin/meute dismiss <id> -f <n> -r <reason> [-m why]
 ./bin/meute resolve <id> -f <n> -m "fixed in PR #12"
 
+./bin/meute pressure                 # PRP-002 section 0: is review or quota the constraint? (read-only, no model call)
 ./bin/meute tui                      # the inbox in the terminal
 ./bin/meute web                      # the web inbox + Run tab in a browser, loopback only
 ```
@@ -1017,6 +1018,43 @@ Cost per run scales with repo size far more than with task type, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
+
+#### When the budget week resets
+
+By default the "week" is the ISO week (`%G-%V`) of the host's local date: it
+turns over Monday 00:00. To reset at another moment, name it in the manifest:
+
+```yaml
+policy:
+  week_reset: "mon 15:00 America/New_York"   # <weekday> <24h HH:MM> <IANA zone>
+```
+
+The window starts at that wall-clock moment in that zone and lasts to the same
+moment a week later, so a DST change makes one window an hour shorter or longer
+and never moves the reset. A reset time that a spring-forward skips happens at
+the first instant after the gap. Anything that is not a weekday, a 24-hour time
+and a known zone is refused with a `policy.week_reset` error, by every command
+and by the self-budget adapter (which exits non-zero rather than read a full budget). With the key absent
+nothing changes: ISO week, host-local, byte-for-byte.
+
+Every reader (`meute pressure`, `meute status`, `meute budget show`, the weekly runs count, the
+self-budget gate, `contrib/quota-self-budget.sh`) takes the label from
+`lib/week.py`. The label keeps the `%G-%V` shape; under a rule it is the ISO week
+of the local date the window *started* on, so one window has one label.
+
+Under a rule, a row is in the current window when its own timestamp lies
+between the window's start and end, whatever label it carries (a row whose
+timestamp cannot be read falls back to its label). Without a rule, a row counts
+when its label is this ISO week's or when the host-local date of its timestamp
+falls in this ISO week, so removing the rule mid-week keeps the spend stamped under
+it visible. Changing the rule mid-week therefore neither hides nor double-counts
+spend: rows written earlier in the window under the ISO default still count in
+it, and rows from before the window start are never pulled in by a coinciding
+label. A run takes its label when it starts, so a run that
+crosses the reset belongs to the window it began in. `meute budget show [--json]`
+prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
+in JSON). The reset is a manifest-only setting; `meute budget set` changes
+the ceiling alone.
 
 ### `meute policy` — an override that cannot be forgotten
 
@@ -1606,6 +1644,26 @@ podman secret; if it is missing the run is refused, with no fallback. Design,
 contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
 `push:` and `auto_merge:` are accepted by the manifest schema but nothing acts
 on them yet: publishing is PRP-004 phase 5, not built.
+`review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
+default, and a manifest that never sets it true behaves as before. When true, a
+tier-3 build (a `requires_specced_ticket` task on a tier that writes code) that finished ok and committed
+writes one `state/stages` row (`stage=review`, branch, base, build report,
+engine) and leaves the ticket queued instead of retiring it. No row is written
+when the build committed nothing, when its engine did not finish ok (the ticket
+is rebuilt). When the branch tip is not the commit the run made, or the row
+does not read back as written, the entry is logged as an error
+(`review-row-skipped:` or `review-row-failed:`) and the ticket stays queued;
+it is not retired. `mark-delivered` moves a retired machine ticket's row to
+`done`. Nothing reads these rows yet: the review stage is not built, and the
+runner still aborts a stage entry. So once a row exists, that ticket is not
+built again; each time the rotation reaches its stage entry the runner logs an
+aborted error for it, unless the reviewing engine (the one that did not build)
+has no readable quota or is under the floor, in which case the entry is not
+run and no abort is logged. To undo, set `review: false` and delete the
+ticket's line from `state/stages`. `review: true` is refused at validation
+unless a `tier3-review` tier exists, no `community:` entry shares the repo's
+name (rows are keyed `<name>/<ticket>`), and none of the repo's ticket ids
+contains a control character or a backslash.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are
