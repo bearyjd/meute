@@ -35,8 +35,8 @@ test_engines_codex() {
   is "codex: a retried 429 stream error on a run that finished is ok, no hold" "$ENGINE_STATUS:$RATE_LIMITED" "ok:0"
 
   codex_case limit '{"type":"turn.started"}
-{"type":"error","message":"You'\''ve hit your usage limit. Try again at 3:00 PM."}
-{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Try again at 3:00 PM."}}
+{"type":"error","message":"You'\''ve hit your usage limit."}
+{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit."}}
 ' '' ''
   is  "codex: usage limit is an error" "$ENGINE_STATUS" "error"
   is  "codex: usage limit sets the hold flag" "$RATE_LIMITED" "1"
@@ -59,18 +59,18 @@ test_engines_codex() {
   is "codex: a last error event on a run that exited 0 is no hold" "$ENGINE_STATUS:$RATE_LIMITED" "error:0"
 
   # The binary writes the apostrophe as U+2019, and the timer runs under C.
-  codex_case limit-curly '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Plus to continue."}}
+  codex_case limit-curly '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit."}}
 ' '' '' 1
   is  "codex: the binary's U+2019 wording holds" "$RATE_LIMITED" "1"
   has "codex: ...and is the detail" "$ENGINE_DETAIL" "rate-limited: You’ve hit your usage limit."
-  codex_case limit-curly-escaped '{"type":"turn.failed","error":{"message":"You\u2019ve hit your usage limit for this model."}}
+  codex_case limit-curly-escaped '{"type":"turn.failed","error":{"message":"You\u2019ve hit your usage limit."}}
 ' '' '' 1
   is  "codex: the same wording as a JSON \\u2019 escape holds" "$RATE_LIMITED" "1"
   local loc v
   for loc in C POSIX C.UTF-8; do
     v="$(LC_ALL="$loc" bash -c 'source "$1"; CODEX_LAST="$2/last"; extract_codex "$2/out" "$2/err" 1 || true; printf "%s" "$RATE_LIMITED"' _ "$REPO/lib/engines.sh" "$root/limit-curly" 2>&1)"
     is "codex: the U+2019 wording holds under LC_ALL=$loc" "$v" "1"
-    v="$(LC_ALL="$loc" bash -c 'source "$1"; codex_is_rate_limit "$2" && echo held || echo free' _ "$REPO/lib/engines.sh" "You’ve hit your usage limit. To get more access now, send a request to your admin" 2>&1)"
+    v="$(LC_ALL="$loc" bash -c 'source "$1"; codex_is_rate_limit "$2" && echo held || echo free' _ "$REPO/lib/engines.sh" "You’ve hit your usage limit." 2>&1)"
     is "codex: the matcher takes the U+2019 wording under LC_ALL=$loc" "$v" "held"
     v="$(LC_ALL="$loc" bash -c 'source "$1"; codex_is_rate_limit "$2" && echo held || echo free' _ "$REPO/lib/engines.sh" "You’’ve hit your usage limit" 2>&1)"
     is "codex: a doubled apostrophe is no match under LC_ALL=$loc" "$v" "free"
@@ -147,6 +147,55 @@ test_engines_codex() {
 ' '' ''
   is "codex: a 5xx quoting the usage-limit wording is no hold" "$RATE_LIMITED" "0"
 
+  # The WHOLE message must be the signature: a signature followed by anything
+  # that is not the signature's own full stop is no hold, so a terminal error
+  # that merely starts with the quota code cannot stand the fleet down.
+  local tail_msg
+  for tail_msg in "usage_limit_reached: false; HTTP 503 Service Unavailable" \
+                  "usage_limit_reached - upstream returned 503" \
+                  "You've hit your usage limit. HTTP 503 Service Unavailable" \
+                  "You've hit your usage limit; retrying" ; do
+    codex_case "whole-$RANDOM" "{\"type\":\"turn.failed\",\"error\":{\"message\":\"$tail_msg\"}}
+" '' '' 1
+    is "codex: '$tail_msg' is no hold (whole message must be the signature)" "$RATE_LIMITED" "0"
+    has "codex: ...and stays the detail" "$ENGINE_DETAIL" "${tail_msg:0:20}"
+  done
+  codex_case whole-503-error '{"type":"error","message":"usage_limit_reached: false; HTTP 503 Service Unavailable"}
+' '' '' 1
+  is "codex: a terminal error event that starts with the quota code and says 503 is no hold" "$RATE_LIMITED" "0"
+  codex_case whole-long-wording '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 3:00 PM."}}
+' '' '' 1
+  is  "codex: the longer real-looking wording is a deliberate miss until a live failure is captured" "$RATE_LIMITED" "0"
+  has "codex: ...and is still logged with its detail" "$ENGINE_DETAIL" "Upgrade to Plus"
+  codex_case whole-exact-dot '{"type":"turn.failed","error":{"message":"You'\''ve hit your usage limit."}}
+' '' '' 1
+  is "codex: the signature with its own full stop is a hold" "$RATE_LIMITED" "1"
+  codex_case whole-exact-ws '{"type":"turn.failed","error":{"message":"  usage_limit_reached \n"}}
+' '' '' 1
+  is "codex: surrounding whitespace does not defeat the exact match" "$RATE_LIMITED" "1"
+
+  # A final message plus an error event: the event's message is the detail.
+  codex_case final-401 '{"type":"turn.started"}
+{"type":"error","message":"401 Unauthorized: token expired"}
+{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+' 'done' 'noisy stderr line' 1
+  is  "codex: final message, rc 1 and an earlier error event is an error" "$ENGINE_STATUS:$REPORT" "error:done"
+  has "codex: ...the event's message is in the detail" "$ENGINE_DETAIL" "401 Unauthorized: token expired"
+  has "codex: ...with the exit status" "$ENGINE_DETAIL" "engine exited 1"
+  is  "codex: ...and no hold" "$RATE_LIMITED" "0"
+  codex_case final-401-last '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+{"type":"error","message":"401 Unauthorized: token expired"}
+' 'done' '' 1
+  has "codex: final message, rc 1, error event last: the event is the detail" "$ENGINE_DETAIL" "401 Unauthorized: token expired"
+  codex_case final-limit-mid '{"type":"error","message":"usage_limit_reached"}
+{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+' 'done' '' 1
+  is "codex: a quota event followed by a later event on a run with a final message is no hold" "$RATE_LIMITED" "0"
+  codex_case final-ok-error '{"type":"error","message":"stream hiccup"}
+{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+' 'done' '' 0
+  is "codex: a survived error on a run that exited 0 stays ok with no detail" "$ENGINE_STATUS:$ENGINE_DETAIL" "ok:"
+
   # An old retried 429 is never the hold's source.
   codex_case early-429 '{"type":"error","message":"429 Too Many Requests"}
 {"type":"turn.completed","usage":{}}
@@ -217,6 +266,17 @@ You'\''ve hit your usage limit. (stderr is never trusted)'
   is "codex: ...and no hold" "$RATE_LIMITED" "0"
 
   local long; long="$(printf 'x%.0s' $(seq 1 600))"
+  # CLI diagnostics reach the detail through engine_detail_clean: a JWT or a
+  # Bearer header in a stderr line or an event must not be stored.
+  local jwt='eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2lnbmF0dXJlLXNpZ25hdHVyZQ'
+  codex_case jwt-err '' 'half' "401 Unauthorized: Authorization: Bearer ${jwt}" 1
+  hasnt "codex: a JWT in the stderr detail is redacted" "$ENGINE_DETAIL" "eyJhbGciOiJSUzI1NiJ9"
+  hasnt "codex: ...whole, not only its head" "$ENGINE_DETAIL" "c2lnbmF0dXJl"
+  codex_case jwt-event "{\"type\":\"error\",\"message\":\"refresh failed: Bearer abcDEF0123456789abcDEF0123456789 rejected\"}
+" '' '' 1
+  hasnt "codex: an opaque Bearer token in an event is redacted" "$ENGINE_DETAIL" "abcDEF0123456789"
+  has   "codex: ...and the surrounding text is kept" "$ENGINE_DETAIL" "refresh failed"
+
   codex_case garbage "this is not json
 {broken
 {\"type\":\"error\",\"message\":\"bad\\nthing\\tsecret sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789 ${long}\"}
@@ -293,8 +353,8 @@ PY
   [[ ! -e "$root/state/hold" ]] && ok "codex hold e2e: a 401 leaves no hold" || bad "codex hold e2e: a 401 leaves no hold" "state/hold exists"
 
   : > "$root/state/cursor"
-  printf '%s\n' '{"type":"error","message":"You’ve hit your usage limit. Try again later."}' \
-    '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again later."}}' > "$root/stub/event"
+  printf '%s\n' '{"type":"error","message":"You’ve hit your usage limit."}' \
+    '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit."}}' > "$root/stub/event"
   local before; before="$(grep -c 'engine=codex' "$root/state/log")"
   out="$(run)"
   is  "codex hold e2e: exactly one new log line for the run" "$(( $(grep -c 'engine=codex' "$root/state/log") - before ))" "1"

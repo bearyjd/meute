@@ -34,6 +34,8 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Fixed
+- Codex adapter: the log row now carries the codex failure's own message (it read only the final-message file), `TURNS` counts `turn.completed` events, and a usage-limit failure sets the 24-hour fleet hold (`state/hold`) as claude's 429 does. The hold is deliberately exact: the WHOLE failure message (every message field of the last failure event) must be `You've hit your usage limit` (with or without its full stop) or `usage_limit_reached`; a message that merely begins with that text, "exceeded retry limit ... 429", "HTTP 429", 401, 5xx and stderr never hold. Codex's longer real wording (it appends a plan/reset-time sentence) is therefore a missed hold, logged as a plain error, until a live failure is captured. A run that wrote a final message but exited nonzero is an error whose detail is `engine exited N: <the stream's error message, else the last stderr line>`.
+- `lib/redact.py` also redacts JWTs and `Bearer <token>` values (20+ token characters with a digit; prose such as "bearer authentication" is untouched), since codex CLI diagnostics are stored in the log row detail. This filter is shared by reports and claude's detail.
 - `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#92).
 - Managed API: `start` while another managed run is `launching` or `running` is refused
   with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the

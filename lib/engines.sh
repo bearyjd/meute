@@ -213,13 +213,20 @@ engine_argv_codex() {
 # Whether one message is codex's usage-limit error: the provider declining
 # for a spent pool. A false positive stands the WHOLE fleet down for
 # RATE_LIMIT_HOLD, a false negative only wastes slots, so this is deliberately
-# narrow: the message must BEGIN with one of two signatures of codex-cli
-# 0.177.0's usage-limit error (wording read out of its binary, not seen on a
-# live failure), followed by a non-word character or the end of the message:
+# exact: the WHOLE message, after trimming surrounding whitespace, must be one
+# of two signatures of codex-cli 0.177.0's usage-limit error (wording read out
+# of its binary, not seen on a live failure), the first optionally ending in
+# its own full stop:
 #   "You've hit your usage limit"   the error's text. The binary writes the
 #                                   apostrophe as U+2019; ASCII ' is accepted
 #                                   too.
 #   usage_limit_reached             the same error's code
+# Anything after the signature -- "; HTTP 503 ...", " - upstream 503", a
+# plan-upgrade sentence -- makes it no match: free text that merely begins
+# with the signature may say anything after it, and earlier rounds showed that
+# every prefix rule leaks. The cost is that codex's longer real wording (it
+# appends a plan and reset-time sentence) is a MISS until a live failure has
+# been captured and its full text, or a structured code, can be matched here.
 # The match is on bytes under the C locale, whatever locale the caller runs
 # in: the timer runs under C, where a bracket expression cannot hold the
 # three-byte U+2019, so the apostrophe is an alternation of byte strings.
@@ -233,7 +240,8 @@ codex_is_rate_limit() {
   local LC_ALL=C
   local m="${1,,}" q=$'\xe2\x80\x99'
   m="${m#"${m%%[![:space:]]*}"}"
-  local re="^(you('|${q})ve hit your usage limit|usage_limit_reached)([^a-z0-9_]|\$)"
+  m="${m%"${m##*[![:space:]]}"}"
+  local re="^(you('|${q})ve hit your usage limit\.?|usage_limit_reached)\$"
   [[ "$m" =~ $re ]]
 }
 
@@ -249,7 +257,7 @@ codex_is_rate_limit() {
 #
 # Status. ok needs a final message, no turn.failed, and exit status 0. With a
 # nonzero status and a final message the detail is "engine exited N" plus the
-# last stderr line; if the stream also ENDS on an error event, that event is
+# message of the last failure event, else the last stderr line; if the stream also ENDS on an error event, that event is
 # the failure. An error event that is not the last event, on a run that
 # exited 0 with a final message, was survived and changes nothing.
 #
@@ -309,7 +317,11 @@ extract_codex() {
       return 0
     fi
     ENGINE_STATUS="error"
-    ENGINE_DETAIL="$(engine_detail_clean "engine exited ${rc}${tail_err:+: $tail_err}")"
+    # The stream's own error message, when it said one, is the better detail
+    # (a 401 the CLI reported as an event); the last stderr line is the
+    # fallback. Neither sets a hold: the run wrote its answer.
+    local why="${detail:-$tail_err}"
+    ENGINE_DETAIL="$(engine_detail_clean "engine exited ${rc}${why:+: $why}")"
     return 1
   fi
 
