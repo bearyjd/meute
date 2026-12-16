@@ -717,7 +717,7 @@ run_entry() {
   fi
   case "$engine" in
     claude) extract_claude "$out" || true ;;
-    codex)  extract_codex        || true ;;
+    codex)  extract_codex "$out" "$err" "$rc" || true ;;
   esac
   if (( rc != 0 )) && [[ "$ENGINE_STATUS" == "ok" ]]; then
     ENGINE_STATUS="error"; ENGINE_DETAIL="engine exited ${rc}"
