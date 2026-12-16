@@ -32,6 +32,10 @@ a sample too small to mean anything.
 **As of 2026-08-29 the sample is four runs**, three of them on one day, and the
 timers are not yet armed. The reading needs consecutive unattended days first.
 
+**The reader is `meute pressure`** (`docs/PRESSURE.md`). The `cmd_findings`
+filter described below no longer exists on `main`; the reader counts every task
+regardless.
+
 **When the reader is built, count the same population on both sides.**
 `cmd_findings` filters to `task == "audit-security"` (bin/meute), so "findings"
 means audit findings only. A ratio whose numerator counts every report and whose

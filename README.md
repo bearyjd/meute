@@ -671,6 +671,7 @@ the inbox is the same thing with a cursor:
 ./bin/meute dismiss <id> -f <n> -r <reason> [-m why]
 ./bin/meute resolve <id> -f <n> -m "fixed in PR #12"
 
+./bin/meute pressure                 # PRP-002 section 0: is review or quota the constraint? (read-only, no model call)
 ./bin/meute tui                      # the inbox in the terminal
 ./bin/meute web                      # the web inbox + Run tab in a browser, loopback only
 ```
@@ -1012,6 +1013,43 @@ Seven daily audits across mid-sized repos is comfortably $6–9, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
+
+#### When the budget week resets
+
+By default the "week" is the ISO week (`%G-%V`) of the host's local date: it
+turns over Monday 00:00. To reset at another moment, name it in the manifest:
+
+```yaml
+policy:
+  week_reset: "mon 15:00 America/New_York"   # <weekday> <24h HH:MM> <IANA zone>
+```
+
+The window starts at that wall-clock moment in that zone and lasts to the same
+moment a week later, so a DST change makes one window an hour shorter or longer
+and never moves the reset. A reset time that a spring-forward skips happens at
+the first instant after the gap. Anything that is not a weekday, a 24-hour time
+and a known zone is refused with a `policy.week_reset` error, by every command
+and by the self-budget adapter (which exits non-zero rather than read a full budget). With the key absent
+nothing changes: ISO week, host-local, byte-for-byte.
+
+Every reader (`meute pressure`, `meute status`, `meute budget show`, the weekly runs count, the
+self-budget gate, `contrib/quota-self-budget.sh`) takes the label from
+`lib/week.py`. The label keeps the `%G-%V` shape; under a rule it is the ISO week
+of the local date the window *started* on, so one window has one label.
+
+Under a rule, a row is in the current window when its own timestamp lies
+between the window's start and end, whatever label it carries (a row whose
+timestamp cannot be read falls back to its label). Without a rule, a row counts
+when its label is this ISO week's or when the host-local date of its timestamp
+falls in this ISO week, so removing the rule mid-week keeps the spend stamped under
+it visible. Changing the rule mid-week therefore neither hides nor double-counts
+spend: rows written earlier in the window under the ISO default still count in
+it, and rows from before the window start are never pulled in by a coinciding
+label. A run takes its label when it starts, so a run that
+crosses the reset belongs to the window it began in. `meute budget show [--json]`
+prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
+in JSON). The reset is a manifest-only setting; `meute budget set` changes
+the ceiling alone.
 
 ### `meute policy` — an override that cannot be forgotten
 
@@ -1616,16 +1654,11 @@ the host and `-s danger-full-access` inside a container, where the container is
 the boundary, and the final message is read from `-o` rather than a JSON envelope. Set
 `MEUTE_CODEX_MODEL` to pin a model.
 
-The two differ in who can read the prompt. `claude` gets it on stdin, on the
-host and in a container (`podman run -i`), so it is not on the engine's or
-podman's command line. If `MEUTE_PODMAN` names a wrapper, it must pass stdin
-through to `podman run` unchanged: one that closes it fails the run, and one
-that reads part of it hands claude a cut-off prompt that can still look like a
-successful run. Neither that nor the default `distrobox-host-exec` route has been
-tried. `codex` still gets the prompt as an argument: while a codex run is live,
-anyone who can see that process's arguments (by default every local user; not
-one in a separate PID namespace, or under `hidepid`) can read the whole prompt,
-including the repository's `spec`, ticket notes and issue text, in `ps` or
-`/proc/<pid>/cmdline`. Under `runtime: container` it is on the
-`podman run` command line too. For either engine, the short-lived step that
+Both engines get the prompt on stdin, on the host and in a container
+(`podman run -i`), so it is not on the engine's or podman's command line. If
+`MEUTE_PODMAN` names a wrapper, it must pass stdin through to `podman run`
+unchanged: one that closes it fails the run, and one that reads part of it
+hands the engine a cut-off prompt that can still look like a successful run.
+Neither that nor the default `distrobox-host-exec` route has been tried. An
+empty rendered prompt is refused rather than run. For either engine, the short-lived step that
 renders the template still takes those values as arguments.
