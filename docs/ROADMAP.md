@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `0a003b9`.
+Status of Meute as of `main` at `b510350`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
