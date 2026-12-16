@@ -12,54 +12,69 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## [Unreleased]
 
 ### Added
-- `lib/publish.sh` (PRP-004 phase 5; sourced, called from nowhere, inert): pushes a finished branch to its own repo and opens a DRAFT PR, then records a `state/prs` row. Create-only push from a scratch repo with every caller `GIT_*` variable dropped, `gh` pinned to github.com, the PR read back (repo, draft, branch, base, commit, url) both before and after the one checks snapshot so the recorded snapshot belongs to the recorded commit, one publish at a time per ledger, and no row on any failure. Never merges. Also makes `_kv_set_row` fail instead of installing a partial ledger. Not exercised against real GitHub.
-
-### Removed
-- `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
-
-### Added
-- Opt-in `review: true` on a `repos:` entry (PRP-004 phase 4): a tier-3 build that committed leaves one `state/stages` row (`review`, branch, base, build report, engine) and its ticket stays queued; nothing reads the row yet, and without the key nothing changes. The write needs a specced-ticket task on a tier that writes code, and the row is read back before it counts. If the handoff cannot be made (the branch is not the commit, the row did not land), the entry logs an error with `review-row-skipped:` or `review-row-failed:` and keeps its ticket instead of retiring it. `meute promote`'s mark-delivered moves a retired machine ticket's row to `done`. Validation of an opted-in repo requires `tiers.tier3-review`, no same-named `community:` entry and ticket ids free of control characters and backslashes.
-- `policy.week_reset` (e.g. `"mon 15:00 America/New_York"`): the budget week resets at that wall-clock moment in that zone instead of the ISO week's Monday 00:00. One definition (`lib/week.py`, `lib/week.sh`) feeds the log stamp, `meute status`, `meute budget show` (now prints `window started` / `resets`, and `window_start` / `resets_at` / `week_reset` in `--json`), the runs count and the gates. Absent, nothing changes. Rows keep the label they were written with; see the README.
-- `meute pressure [--json]`: the reading PRP-002 section 0 gates the cheap-tier build on.
+- `lib/publish.sh` (PRP-004 phase 5, #109; sourced, called from nowhere, inert): pushes a finished branch to its own repo and opens a DRAFT PR, then records a `state/prs` row. Create-only push from a scratch repo with every caller `GIT_*` variable dropped, `gh` pinned to github.com, the PR read back (repo, draft, branch, base, commit, url) both before and after the one checks snapshot so the recorded snapshot belongs to the recorded commit, one publish at a time per ledger, and no row on any failure. Never merges. Also makes `_kv_set_row` fail instead of installing a partial ledger. Not exercised against real GitHub.
+- `meute web --gh-account LOGIN`: a project selector in the Run tab that lists that
+  account's repositories (own and organisation, no forks or archived) and stages the
+  local checkout of a ticked one. A repository with no checkout in the last plan scan
+  is listed but cannot be staged; the server re-checks the checkout's origin on enqueue (#98).
+- Opt-in `review: true` on a `repos:` entry (PRP-004 phase 4, #111): a tier-3 build that committed leaves one `state/stages` row (`review`, branch, base, build report, engine) and its ticket stays queued; no review stage consumes the row yet (the runner aborts a stage entry; `meute doctor` only warns about stranded rows), and without the key nothing changes. The write needs a specced-ticket task on a tier that writes code, and the row is read back before it counts. If the handoff cannot be made (the branch is not the commit, the row did not land), the entry logs an error with `review-row-skipped:` or `review-row-failed:` and keeps its ticket instead of retiring it. `meute promote`'s mark-delivered moves a retired machine ticket's row to `done`. Validation of an opted-in repo requires `tiers.tier3-review`, no same-named `community:` entry and ticket ids free of control characters and backslashes.
+- `policy.week_reset` (#115; e.g. `"mon 15:00 America/New_York"`): the budget week resets at that wall-clock moment in that zone instead of the ISO week's Monday 00:00. One definition (`lib/week.py`, `lib/week.sh`) feeds the log stamp, `meute status`, `meute budget show` (now prints `window started` / `resets`, and `window_start` / `resets_at` / `week_reset` in `--json`), the runs count and the gates. Absent, nothing changes. Rows keep the label they were written with; see the README.
+- `meute pressure [--json]` (#114): the reading PRP-002 section 0 gates the cheap-tier build on.
   Read-only and free (no model or API call). Per ISO week it counts undecided findings of
   every task (one population for numerator and denominator) and skipped fires by reason:
   quota gate (`quota-floor`, `quota-unknown`), meute's own weekly ceiling, host load/disk,
   other. Weeks with few fires are marked partial. It prints a verdict only when the owner
   has set every threshold (flags or the committed `pressure.conf`), with the rule applied;
   otherwise counts only. See `docs/PRESSURE.md`.
-- `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note.
-- Managed API: a separate `budget` scope. `GET /api/v1/managed/budget` (`read`) shows the
+- `contrib/systemd/meute-web.service`: a user unit template that keeps `meute web` running on loopback, with install steps in its header and a README note (#101).
+- Managed API: a separate `budget` scope (#100). `GET /api/v1/managed/budget` (`read`) shows the
   ceiling, any override and the week's spend; `POST` (`budget`) sets it through
   `meute budget set`, as `paseo:<operator>`, with optional compare-and-set.
-- `meute budget show|set`: read and change the permanent weekly ceiling
+- `meute budget show|set` (#99): read and change the permanent weekly ceiling
   (`--weekly-cost USD` or `--weekly-runs N`) in `repos.local.yaml` with a
   one-line, comment-preserving edit, a `.bak`, an optional `--expect`
   compare-and-set, and a row in `state/budget-changes.log`. It refuses the
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
+### Changed
+- `codex` receives its prompt on stdin instead of as an argument, on the host and in a container (#110, refs #51).
+- The test suites no longer depend on `USER` or on a real `claude` on the host (#113).
+
+### Removed
+- `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed (#103).
+
 ### Fixed
-- Codex adapter: the log row now carries the codex failure's own message (it read only the final-message file), `TURNS` counts `turn.completed` events, and a usage-limit failure sets the 24-hour fleet hold (`state/hold`) as claude's 429 does. The hold is deliberately exact: the WHOLE failure message (every message field of the last failure event) must be `You've hit your usage limit` (with or without its full stop) or `usage_limit_reached`; a message that merely begins with that text, "exceeded retry limit ... 429", "HTTP 429", 401, 5xx and stderr never hold. Codex's longer real wording (it appends a plan/reset-time sentence) is therefore a missed hold, logged as a plain error, until a live failure is captured. A run that wrote a final message but exited nonzero is an error whose detail is `engine exited N: <the stream's error message, else the last stderr line>`.
-- `lib/redact.py` also redacts JWTs and `Bearer <token>` values (20+ token characters with a digit; prose such as "bearer authentication" is untouched), since codex CLI diagnostics are stored in the log row detail. This filter is shared by reports and claude's detail.
-- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and health reports "the repository scan has never succeeded" from it when the timer unit files are out of reach (#92).
+- `meute scan`: a scan that began with `notify` on and finds it off when it ends now drops
+  the queued counts, but only after it has verified that the queue belongs to the account
+  it scanned with (a scan that fails before that check, or reads a manifest that is still
+  changing, leaves the queue for the next scan);
+  a token that cannot list organisations no longer advances the listing cutoff; a
+  repository counts as attempted only when a call naming it was started (#90 items A, B, E, #104).
+- Unpinned triage holds the token `gh` used at start, so a later `gh auth switch` does not
+  change it mid-run; unpinned triage collects from github.com only, so it does not follow
+  a `gh` whose default host is an Enterprise one (#90 item C, #106).
+- `meute health` no longer reads healthy for a scan that never succeeded when HOME is private or replaced: `install-timers` now records the arm time in `state/timers-armed`, and when the timer unit files are out of reach health counts from that time, reporting "the repository scan has not succeeded for Nh" once the threshold has passed. With no recorded arm time it reports "the repository scan has never succeeded" at once (#108, issue #92).
+- Codex adapter (#105): the log row now carries the codex failure's own message (it read only the final-message file), `TURNS` counts `turn.completed` events, and a usage-limit failure sets the 24-hour fleet hold (`state/hold`) as claude's 429 does. The hold is deliberately exact: the WHOLE failure message (every message field of the last failure event) must be `You've hit your usage limit` (with or without its full stop) or `usage_limit_reached`; a message that merely begins with that text, "exceeded retry limit ... 429", "HTTP 429", 401, 5xx and stderr never hold. Codex's longer real wording (it appends a plan/reset-time sentence) is therefore a missed hold, logged as a plain error, until a live failure is captured. A run that wrote a final message but exited nonzero is an error whose detail is `engine exited N: <the stream's error message, else the last stderr line>`.
+- `lib/redact.py` (#105) also redacts JWTs and `Bearer <token>` values (20+ token characters with a digit; prose such as "bearer authentication" is untouched), since codex CLI diagnostics are stored in the log row detail. This filter is shared by reports and claude's detail.
 - Managed API: `start` while another managed run is `launching` or `running` is refused
   with `409 run-active` instead of being accepted and ending `finished` with exit 11 on the
   runner lock. A replayed request key still returns its stored receipt, and a dead run that
   still reads `running` is settled by one recovery pass first. `fleet-held` keeps its
-  meaning (a stopping or unreconciled `unconfirmed` run).
+  meaning (a stopping or unreconciled `unconfirmed` run) (#102).
 - Managed runs need systemd 254 or newer (`systemd-run --expand-environment`). `start` and
   `scheduled` now refuse with "systemd too old for managed runs" and the version found
-  (HTTP `503 systemd-too-old`), `meute doctor` reports it, and the runbook states the minimum.
+  (HTTP `503 systemd-too-old`), `meute doctor` reports it, and the runbook states the minimum (#102).
 - Managed runs: the `failed` systemd unit of a run that finished with a non-zero exit, and of
   an `unconfirmed` run once reconciled, is retired like a stopped run's. Earlier runs are not
-  retired retroactively.
+  retired retroactively (#102).
 - Staged manual runs dispatch the approved manifest, policy, queue entry and
-  prompt from a private snapshot.
+  prompt from a private snapshot (#96).
 - An initialized but missing run ledger blocks managed and legacy starts.
-  Browser drain starts surface an active managed hold before launching.
+  Browser drain starts surface an active managed hold before launching (#96).
 - Recovery supervision starts before a managed launch claim commits. A retry
-  can reuse the claim without submitting the workload twice.
+  can reuse the claim without submitting the workload twice (#96).
 - New launches get unique systemd service identities across checkouts. Earlier
-  runs keep their original service names through an upgrade.
+  runs keep their original service names through an upgrade (#96).
 
 ### Docs
 - Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md), including

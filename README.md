@@ -146,7 +146,7 @@ every run with `the 'claude' CLI is not on PATH`. `doctor` prints a block you ca
 paste, along these lines:
 
 ```cron
-PATH=/home/you/.local/bin:/home/you/.npm-global/bin:/usr/bin:/bin
+PATH=/path/to/bin:/path/to/npm-global/bin:/usr/bin:/bin
 17 3 * * *   cd /path/to/meute && ./bin/run.sh daily  >> state/cron.log 2>&1
 41 4 * * 6   cd /path/to/meute && ./bin/run.sh weekly >> state/cron.log 2>&1
 ```
@@ -717,8 +717,18 @@ both commands behave exactly as before, except that `--expected-revision` or
 A run selection records that operator `O` wants manifest task `R/T` run in a
 slot. **Staging starts nothing**: it does not run, queue or schedule the task,
 it never touches `state/plan-queue.json`, the cursor, the log, the hold or any
-lock, and `bin/run.sh` never reads selections. Starting one is a later
-roadmap step.
+lock, and `bin/run.sh` never reads selections. Starting a staged
+selection is done by a managed run (see the web Run tab below), not by this
+command. **Start managed run** needs `meute web --managed-credentials FILE` and
+an operator token with the read and start scopes; without them the ordinary Go
+button runs the existing plan queue and leaves the selection unconsumed. A
+managed start also refuses a selection that:
+
+- was staged by a different operator than the token's;
+- was staged with `--product-task`;
+- is for a task whose runtime is not `host` (container tasks);
+- has expired or been cancelled, or whose manifest, policy or task template
+  changed since it was staged.
 
 `stage` is refused with `writes-disabled` unless `state/fleet-writes.enabled`
 is a passing owner record (the same default-off gate as the other receipt
@@ -775,6 +785,9 @@ work:
 3. **Enqueue** -- stages only the ticked repos, *adding* them to any staged
    queue (`--append`), so unattempted work and completion marks survive. A
    repo the CLI refuses is named in the notice; the others are still staged.
+   To list a GitHub account's repositories in the project selector, start the
+   server with `meute web --gh-account LOGIN`; a repository can be ticked only
+   when the last plan scan found a local checkout of it.
 4. **Start** (after a confirm click) -- Go runs the daily slot, then the weekly
    slot, for the staged items only (staged read-only tasks are mostly
    weekly-only; repos.yaml lists at least one read-only task for both slots), one
@@ -996,20 +1009,12 @@ Declare a ceiling in the manifest and it applies with no environment at all:
 
 ```yaml
 policy:
-  weekly_cost_usd: 15.0     # or weekly_runs: 20 — one or the other
+  weekly_cost_usd: AMOUNT  # or weekly_runs: COUNT — one or the other
 ```
 
-Observed cost per run, so you can calibrate rather than guess — it scales with
-repo size far more than with task type:
+`AMOUNT` and `COUNT` are placeholders: put your own number there.
 
-| Repo | Files | Task | Cost | Turns |
-|---|---|---|---|---|
-| veille-finance | 124 | lint-sweep | $0.17 | 12 |
-| immich-journal | 79 | audit-security | $0.36 | 18 |
-| bascule-bluetooth | 201 | audit-security | $1.29 | 47 |
-| immich-journal | 79 | draft-ticket (opus) | $2.60 | 56 |
-
-Seven daily audits across mid-sized repos is comfortably $6–9, so a ceiling
+Cost per run scales with repo size far more than with task type, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
@@ -1057,7 +1062,7 @@ To lower the floor or cap for a night without editing the manifest (and
 remembering to put it back):
 
 ```sh
-./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=50 --for 8h -r "night run"
+./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=AMOUNT --for 8h -r "night run"
 ./bin/meute policy show
 ./bin/meute policy clear          # lift it early
 MEUTE_QUOTA_FLOOR=1 ./bin/run.sh daily   # one invocation, nothing written
@@ -1114,7 +1119,7 @@ what happens to it.
 
 `meute plan` takes a read-only inventory of every git checkout under a directory
 (default: this checkout's parent), compared to the manifest. Repo identity is
-`device:inode`, so `/home/<you>` and `/var/home/<you>` spellings of the same tree
+`device:inode`, so a symlinked and a real-path spelling of the same tree
 agree. Linked worktrees, submodules, repos with no commits yet, and repos whose
 git dir lives outside the scan root are skipped. The depth limit is
 `MEUTE_PLAN_MAX_DEPTH` (default 4, max 16).
