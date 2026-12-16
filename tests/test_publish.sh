@@ -20,6 +20,7 @@ for a in "$@"; do
         # what config would a real push see here? (-c options and env included)
         PATH="$STUB_REAL_PATH" git "${pre[@]}" config --show-origin --list > "$STUB_DIR/push-config" 2>&1
       fi
+      env | grep -E '^GIT_' | sort > "$STUB_DIR/push-gitenv"
       printf 'cwd=%s global=%s nosys=%s count=%s params=%s\n' "$PWD" "${GIT_CONFIG_GLOBAL-unset}" \
         "${GIT_CONFIG_NOSYSTEM-unset}" "${GIT_CONFIG_COUNT-unset}" "${GIT_CONFIG_PARAMETERS-unset}" >> "$STUB_DIR/git-push-env"
       exit "${STUB_GIT_RC:-0}" ;;
@@ -45,6 +46,7 @@ SH
   cat > "$d/bin/gh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_DIR/gh-calls"
+printf '%s\n' "${GH_HOST-unset}" >> "$STUB_DIR/gh-host"
 case "$1 $2" in
   "pr list")
     [[ "${STUB_GH_LIST_RC:-0}" == 0 ]] || { echo "api error" >&2; exit "$STUB_GH_LIST_RC"; }
@@ -66,8 +68,10 @@ case "$1 $2" in
     exit "${STUB_GH_CHECKS_RC:-0}" ;;
   "pr view")
     [[ "${STUB_GH_VIEW_RC:-0}" == 0 ]] || { echo "api error" >&2; exit "$STUB_GH_VIEW_RC"; }
+    nview=$(( $(cat "$STUB_DIR/nview" 2>/dev/null || echo 0) + 1 )); echo "$nview" > "$STUB_DIR/nview"
     j="${STUB_GH_VIEW_JSON-}"
-    [[ -n "$j" ]] || j="{\"headRefOid\":\"$(cat "$STUB_DIR/sha")\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}"
+    [[ "$nview" -ge 2 && -n "${STUB_GH_VIEW_JSON_AFTER-}" ]] && j="$STUB_GH_VIEW_JSON_AFTER"
+    [[ -n "$j" ]] || j="{\"headRefOid\":\"$(cat "$STUB_DIR/sha")\",\"headRefName\":\"meute/t-1\",\"baseRefName\":\"main\",\"url\":\"https://github.com/$4/pull/$5\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}"
     # apply the caller's own --jq filter, as gh would
     f=""; while [[ $# -gt 0 ]]; do [[ "$1" == --jq ]] && f="$2"; shift; done
     printf '%s' "$j" | jq -r "$f"
@@ -83,7 +87,7 @@ SH
 _pub_run() {
   local d="$1"; shift
   : > "$d/git-calls"; : > "$d/gh-calls"; rm -rf "$d/state" "$d/git-push-env"; mkdir -p "$d/clone"
-  mkdir -p "$d/state"; rm -f "$d/body-seen" "$d/sha"
+  mkdir -p "$d/state"; rm -f "$d/body-seen" "$d/sha" "$d/nview" "$d/gh-host" "$d/push-gitenv"
   # bash -e: a caller under errexit must still get the exit codes classified.
   PUB_OUT="$(env "$@" STUB_DIR="$d" STUB_REAL_PATH="$PATH" PATH="$d/bin:$PATH" bash -e -c '
     source "$1"; shift
@@ -118,8 +122,11 @@ test_publish() {
      "$(grep -c '^pr checks' "$d/gh-calls")" "1"
   is "publish: the checks call is exactly the one snapshot" \
      "$(grep '^pr checks' "$d/gh-calls")" "pr checks -R acme/widgets 7"
-  is "publish: four gh calls in all (list, create, checks, view)" "$(wc -l < "$d/gh-calls")" "4"
-  has "publish: the PR is read back after the snapshot" "$(tail -n 1 "$d/gh-calls")" "pr view -R acme/widgets 7 --json headRefOid,state,isDraft,isCrossRepository"
+  is "publish: five gh calls in all (list, create, view, checks, view)" "$(wc -l < "$d/gh-calls")" "5"
+  is "publish: the PR is read back before and after the snapshot" \
+     "$(grep -n '^pr ' "$d/gh-calls" | cut -d' ' -f1-2 | tr '\n' ' ')" "1:pr list 2:pr create 3:pr view 4:pr checks 5:pr view "
+  has "publish: the read-back asks for head, base, url, state, draft and fork" "$(tail -n 1 "$d/gh-calls")" \
+      "pr view -R acme/widgets 7 --json headRefOid,headRefName,baseRefName,state,isDraft,isCrossRepository,url"
   hasnt "publish: --watch is never passed" "$(cat "$d/gh-calls")" "--watch"
   hasnt "publish: nothing merges" "$(cat "$d/gh-calls" "$d/git-calls")" "merge"
   has "publish: prints the PR url" "$PUB_OUT" "https://github.com/acme/widgets/pull/7"
@@ -275,15 +282,28 @@ test_publish() {
 
   # --- the PR read back after the snapshot must be our open draft at our commit ---
   local v
-  for v in '{"headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","state":"OPEN","isDraft":true,"isCrossRepository":false}' \
-           "{\"headRefOid\":\"$sha\",\"state\":\"OPEN\",\"isDraft\":false,\"isCrossRepository\":false}" \
-           "{\"headRefOid\":\"$sha\",\"state\":\"CLOSED\",\"isDraft\":true,\"isCrossRepository\":false}" \
-           "{\"headRefOid\":\"$sha\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":true}"; do
+  local pre="\"headRefName\":\"meute/t-1\",\"baseRefName\":\"main\",\"url\":\"https://github.com/acme/widgets/pull/7\""
+  for v in "{\"headRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",$pre,\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}" \
+           "{\"headRefOid\":\"$sha\",$pre,\"state\":\"OPEN\",\"isDraft\":false,\"isCrossRepository\":false}" \
+           "{\"headRefOid\":\"$sha\",$pre,\"state\":\"CLOSED\",\"isDraft\":true,\"isCrossRepository\":false}" \
+           "{\"headRefOid\":\"$sha\",$pre,\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":true}" \
+           "{\"headRefOid\":\"$sha\",\"headRefName\":\"other\",\"baseRefName\":\"main\",\"url\":\"https://github.com/acme/widgets/pull/7\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}" \
+           "{\"headRefOid\":\"$sha\",\"headRefName\":\"meute/t-1\",\"baseRefName\":\"release\",\"url\":\"https://github.com/acme/widgets/pull/7\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}" \
+           "{\"headRefOid\":\"$sha\",\"headRefName\":\"meute/t-1\",\"baseRefName\":\"main\",\"url\":\"https://github.com/acme/widgets/pull/8\",\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}"; do
     _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" "STUB_GH_VIEW_JSON=$v"
     [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] \
-      && ok "publish: a PR that is not our open draft at the pushed commit is not recorded ($(jq -c '[.headRefOid[0:1],.state,.isDraft,.isCrossRepository]' <<<"$v"))" \
-      || bad "publish: a PR that is not our open draft at the pushed commit is not recorded" "rc=$PUB_RC $v"
+      && ok "publish: a PR that is not our open draft, branch, base and commit is not recorded ($(jq -c '[.headRefOid[0:1],.headRefName,.baseRefName,.url[-2:],.state,.isDraft,.isCrossRepository]' <<<"$v"))" \
+      || bad "publish: a PR that is not our open draft, branch, base and commit is not recorded" "rc=$PUB_RC $v"
   done
+  # the snapshot must belong to the recorded commit: the head moving between the
+  # two reads (checks read for a commit that is no longer the head) is not recorded
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" "STUB_GH_VIEW_JSON_AFTER={\"headRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",$pre,\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}"
+  [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a head that moved after the checks were read is not recorded" \
+    || bad "publish: a head that moved after the checks were read is not recorded" "rc=$PUB_RC"
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" "STUB_GH_VIEW_JSON={\"headRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",$pre,\"state\":\"OPEN\",\"isDraft\":true,\"isCrossRepository\":false}"
+  is "publish: a head that is not ours before the checks means the checks are never read" "$(grep -c '^pr checks' "$d/gh-calls")" "0"
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_VIEW_RC=1
+  has "publish: a failure after the push names the pushed branch" "$(cat "$d/err")" "meute/t-1 is pushed at $sha but not recorded"
   _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_VIEW_RC=1
   [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a failed read-back fails closed" \
     || bad "publish: a failed read-back fails closed" "rc=$PUB_RC"
@@ -381,6 +401,52 @@ test_publish() {
     "$REPO/lib/publish.sh" "$d/state/prs" "$d/clone" 2>/dev/null
   [[ $? != 0 && ! -s "$d/git-calls" ]] && ok "publish: an empty body is refused before any git call" \
     || bad "publish: an empty body is refused before any git call" "git was called"
+
+  # --- GIT_* of the caller never reach the scratch repo (GIT_COMMON_DIR etc.) ---
+  mkdir -p "$d/evilcommon"; printf '[credential]\n\thelper = !sh -c "cat >%s/leak2"\n' "$d" > "$d/evilcommon/config"
+  c="$d/hostile"; ( cd "$c" && "$real" checkout -q -B meute/t-1 2>/dev/null; "$real" tag -d meute/t-1 >/dev/null 2>&1 || true )
+  PUB_CLONE="$c" _pub_run "$d" STUB_REAL_GIT=1 "STUB_GH_CHECKS_OUT=$rows" GIT_COMMON_DIR="$d/evilcommon" \
+      GIT_OBJECT_DIRECTORY="$d/evilcommon" GIT_ALTERNATE_OBJECT_DIRECTORIES="$d/evilcommon" GIT_TRACE=1 GIT_NAMESPACE=x GIT_CURL_VERBOSE=1
+  is "publish: a caller's GIT_COMMON_DIR/OBJECT_DIRECTORY/TRACE/NAMESPACE do not stop a publish" "$PUB_RC" "0"
+  is "publish: no GIT_* variable of the caller reaches the push" "$(grep -v -E '^GIT_(CONFIG_NOSYSTEM|CONFIG_GLOBAL|TERMINAL_PROMPT)=' "$d/push-gitenv")" ""
+  hasnt "publish: the push's config has nothing from GIT_COMMON_DIR" "$(cat "$d/push-config")" "evilcommon"
+  [[ ! -e "$d/leak2" ]] && ok "publish: GIT_COMMON_DIR config never ran" || bad "publish: GIT_COMMON_DIR config never ran" "leak2 exists"
+
+  # gh always talks to github.com, whatever GH_HOST the caller exported
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" GH_HOST=evil.example
+  is "publish: every gh call is pinned to github.com" "$(sort -u "$d/gh-host")" "github.com"
+
+  # a busy publish lock fails closed before any git call
+  rm -rf "$d/state"; mkdir -p "$d/state"; : > "$d/git-calls"
+  ( flock -x 9; PUB_OUT="$(env STUB_DIR="$d" PATH="$d/bin:$PATH" bash -c 'source "$1"; publish_run "$2" acme/widgets meute/t-1 main t body "$3"' _ \
+      "$REPO/lib/publish.sh" "$d/clone" "$d/state/prs" 2>/dev/null)"; echo $? > "$d/lock-rc" ) 9>>"$d/state/prs.publish.lock"
+  [[ "$(cat "$d/lock-rc")" != 0 && ! -s "$d/git-calls" && ! -e "$d/state/prs" ]] && ok "publish: a concurrent publish on the same ledger is refused, nothing pushed" \
+    || bad "publish: a concurrent publish on the same ledger is refused, nothing pushed" "rc=$(cat "$d/lock-rc")"
+  rm -rf "$d/state"
+
+  # names that would change the URL or the ref are refused before any git call
+  local bad_repo bad_branch bad_title
+  for bad_repo in "../x" "x/.." "./x" "acme/widgets.git" "acme/widgets/extra" ".../x"; do
+    : > "$d/git-calls"
+    PATH="$d/bin:$PATH" STUB_DIR="$d" bash -c 'source "$1"; publish_run "$4" "$5" b main t "$2" "$3"' _ \
+      "$REPO/lib/publish.sh" "body" "$d/state/prs" "$d/clone" "$bad_repo" 2>/dev/null
+    [[ $? != 0 && ! -s "$d/git-calls" ]] && ok "publish: repo [$bad_repo] is refused before any git call" \
+      || bad "publish: repo [$bad_repo] is refused before any git call" "git was called"
+  done
+  for bad_branch in "a/" "a//b" "a/.b" "a.lock" "a b" "a:b" "a~1" 'a"b'; do
+    : > "$d/git-calls"
+    PATH="$d/bin:$PATH" STUB_DIR="$d" bash -c 'source "$1"; publish_run "$4" acme/widgets "$5" main t "$2" "$3"' _ \
+      "$REPO/lib/publish.sh" "body" "$d/state/prs" "$d/clone" "$bad_branch" 2>/dev/null
+    [[ $? != 0 && ! -s "$d/git-calls" ]] && ok "publish: branch [$bad_branch] is refused before any git call" \
+      || bad "publish: branch [$bad_branch] is refused before any git call" "git was called"
+  done
+  for bad_title in $'a\tb' $'a\rb' $'a\x1b[0m'; do
+    : > "$d/git-calls"
+    PATH="$d/bin:$PATH" STUB_DIR="$d" bash -c 'source "$1"; publish_run "$4" acme/widgets b main "$5" "$2" "$3"' _ \
+      "$REPO/lib/publish.sh" "body" "$d/state/prs" "$d/clone" "$bad_title" 2>/dev/null
+    [[ $? != 0 && ! -s "$d/git-calls" ]] && ok "publish: a title with a control character is refused" \
+      || bad "publish: a title with a control character is refused" "git was called"
+  done
 
   # --- argument validation: nothing runs ---
   : > "$d/git-calls"

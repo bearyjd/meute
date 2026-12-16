@@ -11,6 +11,9 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## [Unreleased]
 
+### Added
+- `lib/publish.sh` (PRP-004 phase 5; sourced, called from nowhere, inert): pushes a finished branch to its own repo and opens a DRAFT PR, then records a `state/prs` row. Create-only push from a scratch repo with every caller `GIT_*` variable dropped, `gh` pinned to github.com, the PR read back (repo, draft, branch, base, commit, url) both before and after the one checks snapshot so the recorded snapshot belongs to the recorded commit, one publish at a time per ledger, and no row on any failure. Never merges. Also makes `_kv_set_row` fail instead of installing a partial ledger. Not exercised against real GitHub.
+
 ### Removed
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed.
 
