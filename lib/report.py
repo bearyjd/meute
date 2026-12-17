@@ -8,6 +8,8 @@ separately in state/reports.
 
 Subcommands
     meta     <path>   -- front-matter as a JSON object
+    verdict  <path>   -- the review stage's verdict block as JSON; nonzero if absent,
+                         malformed or duplicated (PRP-004 4.3)
     summary  <path>   -- one-line digest for a list view
     findings <path>   -- JSON list of findings, for `meute promote` to index into
 """
@@ -45,6 +47,8 @@ def read(path: str) -> tuple[dict, str]:
             text = handle.read()
     except OSError as error:
         raise ReportError(f"{path}: {error.strerror}") from error
+    except UnicodeDecodeError as error:
+        raise ReportError(f"{path}: not valid UTF-8") from error
     return split_report(text)
 
 
@@ -186,6 +190,175 @@ def summarise(meta: dict, body: str) -> str:
     return (first[:57] + "...") if len(first) > 60 else (first or "-")
 
 
+FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
+VERDICTS = ("approve", "changes", "reject")
+VERDICT_LINE_RE = re.compile(r"^verdict:[ \t]*(.*?)[ \t]*$")
+# Any line that could be a verdict line once a renderer strips indentation or
+# block-quote markers. Deliberately wider than VERDICT_LINE_RE.
+VERDICT_ANYWHERE_RE = re.compile(r"^[ \t>]*verdict:")
+FINDINGS_LINE_RE = re.compile(r"^findings:[ \t]*$")
+FINDING_ITEM_RE = re.compile(r"^[ \t]*-[ \t]+(\S.*?)[ \t]*$")
+
+# Raw HTML that runs to an end marker and may span blank lines (CommonMark HTML
+# block kinds 1 to 5), as (start, end markers). Any other line starting with a
+# tag is treated as raw HTML up to the next blank line (a superset of kinds 6, 7).
+HTML_SPANS = (
+    (re.compile(r"^ {0,3}<(?:pre|script|style|textarea)(?=[ \t>]|$)", re.IGNORECASE),
+     ("</pre>", "</script>", "</style>", "</textarea>")),
+    (re.compile(r"^ {0,3}<!--"), ("-->",)),
+    (re.compile(r"^ {0,3}<\?"), ("?>",)),
+    (re.compile(r"^ {0,3}<!\[CDATA\["), ("]]>",)),
+    (re.compile(r"^ {0,3}<![A-Za-z]"), (">",)),
+)
+HTML_TAG_RE = re.compile(r"^ {0,3}</?[A-Za-z]")
+
+
+def _blank(line: str) -> bool:
+    """Blank as Markdown means it: spaces and tabs only, not other whitespace."""
+    return not line.strip(" \t")
+
+
+def _indent(line: str) -> int:
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def fenced_blocks(text: str) -> tuple:
+    """Every top-level fenced block in text, in order, plus the lines of text.
+
+    Returns (blocks, lines); a block is (opening line index, closing line index).
+
+    This is a line scanner, not a Markdown renderer, and it does not try to be
+    one. Where the two could disagree about whether a fence is open, it raises
+    instead of guessing, so that what it accepts is what a renderer shows:
+
+    - A fence is three or more backticks or tildes, closed only by the same
+      character at least as long (so a quoted diff holding a shorter fence does
+      not end the block early). An unclosed fence is an error.
+    - A fence line inside raw HTML is an error. A renderer shows it as HTML
+      text or hides it in a comment, and where the HTML ends depends on the
+      container it sits in. So is a multi-line comment or <pre> opened right
+      under another tag, with no blank line between.
+    - A fence or HTML span opened with indentation may belong to a list item,
+      which ends at the first less-indented line whatever the fence says. Such
+      a line while the fence or span is open is an error.
+
+    Raw HTML starts only at the start of a line, as in CommonMark: `<!--`
+    mentioned in the middle of a sentence is plain text.
+    """
+    # CommonMark breaks lines only on \n, \r and \r\n, not on U+2028 and friends.
+    lines = re.split(r"\r\n|\r|\n", text)
+    blocks: list = []
+    fence = None  # (marker, indent, opening index)
+    html_end = None  # end markers of an open HTML span
+    html_indent = 0  # indentation of the line that opened it
+    html_para = False  # inside tag-led HTML that ends at a blank line
+    for index, line in enumerate(lines):
+        match = FENCE_RE.match(line)
+        if fence is not None:
+            marker, indent, start = fence
+            if not _blank(line) and _indent(line) < indent:
+                raise ReportError("verdict: a line is indented less than the code fence around it")
+            if (match and match.group(2)[0] == marker[0] and len(match.group(2)) >= len(marker)
+                    and _blank(match.group(3))):
+                blocks.append((start, index))
+                fence = None
+            continue
+        # A backtick fence's info string may not contain a backtick.
+        if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
+            if html_end is not None or html_para:
+                raise ReportError("verdict: code fence inside raw HTML")
+            fence = (match.group(2), len(match.group(1)), index)
+            continue
+        if html_end is not None:
+            if not _blank(line) and _indent(line) < html_indent:
+                raise ReportError("verdict: a line is indented less than the raw HTML around it")
+            if any(end in line.lower() for end in html_end):
+                html_end = None
+        else:
+            for start_re, ends in HTML_SPANS:
+                if start_re.match(line):
+                    if not any(end in line.lower() for end in ends):
+                        if html_para:
+                            # Either this opens a span or it is text of the HTML
+                            # above it; the two readings end in different places.
+                            raise ReportError("verdict: nested raw HTML")
+                        html_end, html_indent = ends, _indent(line)
+                    break
+            else:
+                if HTML_TAG_RE.match(line):
+                    html_para = True
+        if _blank(line):
+            html_para = False
+    if fence is not None:
+        raise ReportError("verdict: unterminated code fence")
+    return blocks, lines
+
+
+def parse_verdict(text: str) -> dict:
+    """The review verdict from a final message, or ReportError saying why not.
+
+    The message must END with the verdict block: a flush-left fenced block
+    whose first non-blank line is `verdict: <word>`, with only blank lines after
+    its closing fence. It is therefore the last fenced block, and a verdict
+    quoted in a diff or an example earlier in the message is never taken.
+
+    Exactly one line of the whole message may start with `verdict:`, counting
+    indented and block-quoted lines wherever they sit. That check does not
+    depend on how the message is fenced, so a second verdict cannot hide in a
+    nested or indented block: two is an error, not a choice.
+
+    No error message repeats text from the report.
+    """
+    blocks, lines = fenced_blocks(text)
+    verdict_lines = [i for i, ln in enumerate(lines) if VERDICT_ANYWHERE_RE.match(ln)]
+
+    def first_line(span: tuple) -> int:
+        return next((i for i in range(span[0] + 1, span[1]) if not _blank(lines[i])), -1)
+
+    if not verdict_lines:
+        raise ReportError("verdict: no verdict block")
+    start, end = blocks[-1] if blocks else (-1, -1)
+    if not blocks or first_line(blocks[-1]) not in verdict_lines:
+        if len(verdict_lines) > 1:
+            raise ReportError("verdict: more than one verdict line")
+        if any(first_line(span) in verdict_lines for span in blocks):
+            raise ReportError("verdict: the verdict block is not the last fenced block")
+        raise ReportError("verdict: no verdict block")
+    # str.strip() on purpose: a stray non-breaking space after the block is text too.
+    if any(ln.strip() for ln in lines[end + 1:]):
+        raise ReportError("verdict: text after the verdict block")
+    if len(verdict_lines) > 1:
+        raise ReportError("verdict: more than one verdict line")
+    if _indent(lines[start]) or _indent(lines[end]):
+        raise ReportError("verdict: the verdict block is indented")
+    body = [ln for ln in lines[start + 1:end] if not _blank(ln)]
+    match = VERDICT_LINE_RE.match(body[0])
+    word = match.group(1) if match else ""
+    if word not in VERDICTS:
+        raise ReportError(f"verdict: unknown verdict word, want one of {'|'.join(VERDICTS)}")
+    rest = body[1:]
+    if not rest or not FINDINGS_LINE_RE.match(rest[0]):
+        raise ReportError("verdict: findings: is missing")
+    findings = []
+    for number, line in enumerate(rest[1:], 1):
+        item = FINDING_ITEM_RE.match(line)
+        if not item:
+            raise ReportError(f"verdict: malformed findings line {number}")
+        findings.append(item.group(1))
+    if word != "approve" and not findings:
+        raise ReportError(f"verdict: {word} with no findings")
+    return {"verdict": word, "findings": findings}
+
+
+def cmd_verdict(args: list) -> int:
+    meta, body = read(args[0])
+    if meta.get("status") not in (None, "ok") or body.lstrip().startswith(FAILED_MARKER):
+        raise ReportError("verdict: the run did not produce a report")
+    print(json.dumps(parse_verdict(body)))
+    return 0
+
+
 def cmd_meta(args: list) -> int:
     meta, _ = read(args[0])
     print(json.dumps(meta))
@@ -210,6 +383,9 @@ def cmd_findings(args: list) -> int:
 
 
 COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings}
+
+
+COMMANDS["verdict"] = cmd_verdict
 
 
 def fail(message: str) -> int:
