@@ -797,6 +797,12 @@ work:
    item finish.
 5. **Progress** -- the page polls the run status (current item, done/remaining,
    recent outcomes).
+   A read-only line above it shows the weekly ceiling, what is spent, what is left, the
+   reset day and whether an override is in force, labelled "own estimate, not an
+   invoice". After a run stopped on the weekly ceiling it reads "weekly budget spent,
+   resets DAY". The page cannot change the budget: there is no write route behind the
+   line (`GET /api/budget` only, behind the page token, cached for a few seconds, and
+   never logged). Change the ceiling with `meute budget set`.
 
 Resolve and Dismiss on the inbox tab are durable decisions: the page sends
 the same transaction as `meute resolve|dismiss --request-key` (above), under the
@@ -1018,6 +1024,12 @@ Cost per run scales with repo size far more than with task type, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
+
+`meute budget set --weekly-cost AMOUNT` (or `--weekly-runs COUNT`) writes the ceiling
+for you. With no `repos.local.yaml` yet it creates one as a copy of `repos.yaml`
+(owner-only, gitignored) and puts the ceiling in it; `repos.yaml` is never written. An
+existing `repos.local.yaml` is edited in place and the old one is kept as
+`repos.local.yaml.bak`. `MEUTE_MANIFEST` pointing at `repos.yaml` is still refused.
 
 #### When the budget week resets
 
