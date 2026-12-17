@@ -6870,6 +6870,7 @@ test_p2_container_argv
 test_p2_engine_argv
 test_codex_prompt_stdin
 test_stdin_passthrough_check
+test_stdin_canary_enrollment
 test_p2_scratch_clone
 test_p2_scratch_import
 test_p2_fail_closed

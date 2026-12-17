@@ -1739,16 +1739,20 @@ volume), over a prompt of the same size whose last line is a canary the engine
 can only know by reading to the end. For example, with a throwaway read-only
 task: a template under `tasks/` that is about 70 KB of filler (a long
 HTML comment) and ends with a line that asks the engine to quote the line
-`CANARY-` followed by a random string, a `tasks:` entry for it in
-`repos.local.yaml` (read-only tier, `slots: [daily]`), and
+`CANARY-` followed by a random string. Enroll it in `repos.local.yaml` in both
+places ("Adding a task" above): define it under the top-level `tasks:` mapping
+(`tier: tier2`, `template: tasks/YOUR_CANARY_TASK.md`, `slots: [daily]`), and
+add its name to `YOUR_REPO`'s own `tasks:` list. A task that is defined but not
+listed under the repo is never queued, so the run below finds nothing to do.
+Then run:
 
 ```sh
 ./bin/run.sh daily --source manifest --repo YOUR_REPO --task YOUR_CANARY_TASK --runtime container
 ```
 
 If the report quotes the canary line, the engine got the whole prompt through
-the real route. Delete the template and the entry afterwards; neither belongs
-in a commit. This step is not scripted and is not exercised by any test.
+the real route. Delete the template and both entries afterwards; none belongs
+in a commit. The run itself is not scripted and is not exercised by any test.
 
 Closing #51 is a judgment you make by hand once step 2 has been run for each
 engine you rely on. Nothing in meute does it for you or reopens it.

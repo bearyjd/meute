@@ -87,3 +87,42 @@ STUB
   is  "stdin check: a wrapper that reads part of stdin first fails" "$rc" "1"
   has "stdin check: ...and says FAILED" "$out" "wrapper passthrough FAILED"
 }
+
+# Step 2 of the README's check enrolls a throwaway canary task. The queue only
+# holds a task that is both defined under the top-level `tasks:` mapping and
+# named in the repo's own `tasks:` list, so the README must say both, and the
+# claim it makes (defined-only queues nothing) must be true of the real queue.
+test_stdin_canary_enrollment() {
+  local root="$FIXTURE/stdin-canary"; mkdir -p "$root/tasks"
+  local step2
+  step2="$(awk '/^\*\*Step 2:/{on=1} on&&/^Closing #51/{on=0} on' "$REPO/README.md")"
+  has "canary enrollment: the README names the top-level tasks mapping" "$step2" "top-level \`tasks:\` mapping"
+  has "canary enrollment: ...and the repo's own tasks list" "$step2" "\`YOUR_REPO\`'s own \`tasks:\` list"
+  has "canary enrollment: ...and says an unlisted task is never queued" "$step2" "never queued"
+
+  printf 'canary-example\n' > "$root/tasks/canary-example.md"
+  # Write a manifest whose repo lists CANARY (a task name) or nothing.
+  mk() {  # LISTED(yes|no) -> manifest path
+    python3 - "$REPO/repos.yaml" "$root" "$1" <<'PY'
+import sys, pathlib, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+root = pathlib.Path(sys.argv[2])
+d["tasks"] = {"canary-example": {"tier": "tier2", "template": "tasks/canary-example.md",
+                                 "slots": ["daily"]}}
+repo = {"name": "canary-repo", "path": str(root), "spec": "fixture canary"}
+if sys.argv[3] == "yes":
+    repo["tasks"] = ["canary-example"]
+d["repos"] = [repo]
+out = root / f"repos-{sys.argv[3]}.yaml"
+yaml.safe_dump(d, open(out, "w"), sort_keys=False)
+print(out)
+PY
+  }
+  local unlisted listed q
+  unlisted="$(mk no)"; listed="$(mk yes)"
+  q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$unlisted" daily 2>&1)"
+  is "canary enrollment: defined but not listed under the repo, nothing is queued" "$q" ""
+  q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$listed" daily 2>&1)"
+  is "canary enrollment: defined and listed, the task is queued for the repo" \
+     "$(jq -r '"\(.repo) \(.task)"' <<< "$q")" "canary-repo canary-example"
+}
