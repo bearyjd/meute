@@ -106,7 +106,7 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
   review stage itself, so nothing consumes that row (the runner still aborts a
   stage entry, and `meute doctor` only warns about stranded rows), and the
   verdict parser (#107, merged) is not wired in. Stage plumbing is built: the
-  row carries the reviewed head SHA (a five-column row is refused) and the
+  row carries the reviewed head SHA (a five-column row holds only its own ticket, fail closed) and the
   aborted stage entry logs `stage=review|resolve|publish`. Stubs and fixtures
   only; no live fleet, real engine or remote. Demotion is not built.
 - Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`

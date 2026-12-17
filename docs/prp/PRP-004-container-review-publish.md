@@ -765,7 +765,10 @@ What running it disclosed, in the order it changed the design:
   must assert the branch tip is still the commit that was reviewed, so a
   sixth column `reviewed_head` (full lowercase SHA, written from the build's
   HEAD and read back) is part of the row. A five-column row from before the
-  column is refused by validation with a message saying so (fail closed):
+  column is refused PER TICKET (fail closed): that ticket yields no stage
+  entry and no fresh build, validate warns on stderr, and every other ticket
+  and repo builds as before; a `done` five-column row is harmless. The queue
+  is never halted fleet-wide by one. Filling the SHA from the branch tip would bless whatever is there:
   filling the SHA from the branch's current tip would bless whatever is
   there. Delete the row (the specced ticket then builds afresh) or append
   the commit by hand. `state/log`'s `stage=` now also carries `review`,

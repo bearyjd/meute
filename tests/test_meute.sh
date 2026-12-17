@@ -4553,7 +4553,21 @@ test_p4_rule7_stage_entries() {
   printf 'netlens/NL-14\treview\tmeute/x\n' > "$root/state/stages"
   has "rule 7: a short row is refused"      "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: expected stage, branch, base, build_report, engine, reviewed_head"
   printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
-  has "rule 7: a five-column row is refused, fail closed" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: five-column row from before reviewed_head; refused (fail closed)"
+  # A legacy row holds its own ticket and nothing else: no stage entry, no
+  # fresh build over the row's branch, and the rest of the fleet still builds.
+  rm -f "$root/state/stages"
+  others_before="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r 'select(.ticket_id!="NL-14").key' | sort | md5sum)"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  has "rule 7: a five-column row is reported, its ticket held" "$(validate "$root/repos.yaml" "$root")" "five-column row(s) from before reviewed_head, their tickets are held (fail closed)"
+  q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly)"; rc=$?
+  is "rule 7: a five-column row does not stop the queue" "$rc" "0"
+  is "rule 7: ...its ticket yields no entry" "$(jq -r 'select(.ticket_id=="NL-14").key' <<< "$q" | wc -l)" "0"
+  is "rule 7: ...every other entry is still built" "$(jq -r 'select(.ticket_id!="NL-14").key' <<< "$q" | sort | md5sum)" "$others_before"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  is "rule 7: list-stages flags the legacy row" "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/repos.yaml" | jq -r .legacy)" "true"
+  printf 'netlens/NL-14\tdone\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  is "rule 7: a five-column done row is harmless: no warning" "$(validate "$root/repos.yaml" "$root" | grep -c 'five-column')" "0"
+  is "rule 7: ...and the ticket builds as for any done row" "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r 'select(.ticket_id=="NL-14").stage_entry')" "false"
   printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\tabc123\n' > "$root/state/stages"
   has "rule 7: a short reviewed_head is refused" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: reviewed_head must be a full lowercase commit SHA"
   printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t\n' > "$root/state/stages"
