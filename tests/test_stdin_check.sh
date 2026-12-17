@@ -1,0 +1,67 @@
+# The README's credential-free stdin passthrough check (#51) is a command a
+# person pastes, so it is run here exactly as written: the fenced block between
+# the stdin-passthrough markers, against stand-in podman wrappers. Sourced from
+# tests/test_meute.sh, which supplies REPO, FIXTURE and the ok/bad/is/has/hasnt
+# helpers; nothing here runs on its own. No real podman or image is used.
+
+test_stdin_passthrough_check() {
+  local root="$FIXTURE/stdin-check"; mkdir -p "$root"
+  local block
+  block="$(awk '/stdin-passthrough:begin/{on=1; next} /stdin-passthrough:end/{on=0}
+                on && !/^```/' "$REPO/README.md")"
+  [[ -n "$block" ]] && ok "stdin check: the README carries the command" \
+                    || bad "stdin check: the README carries the command" "no block between the markers"
+
+  # A stand-in for `podman run`: finds the image's command (`-c SCRIPT` after
+  # --entrypoint sh IMAGE), records the flags before it, and runs SCRIPT with
+  # the stdin it was given -- whole, cut short, or closed, by MODE. `cd /tmp`
+  # is pointed at a scratch directory so the test never writes to /tmp.
+  cat > "$root/podman" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "$root/argv"
+[[ "\$1" == run ]] || exit 64
+shift
+while [[ \$# -gt 0 && "\$1" != -c ]]; do shift; done
+script="\${2//cd \/tm?/cd $root}"
+case "\${MODE:-whole}" in
+  whole)  exec sh -c "\$script" ;;
+  cut)    head -c 40000 | sh -c "\$script" ;;
+  closed) exec sh -c "\$script" < /dev/null ;;
+  eaten)  head -c 1 > /dev/null; exec sh -c "\$script" ;;
+esac
+STUB
+  chmod +x "$root/podman"
+
+  local out rc
+  run_check() {  # MODE -> out, rc
+    rc=0
+    out="$( cd "$REPO" && MEUTE_PODMAN="$root/podman" MODE="$1" bash -c "$block" 2>&1 )" || rc=$?
+  }
+
+  run_check whole
+  is  "stdin check: a wrapper that passes stdin through succeeds" "$rc" "0"
+  has "stdin check: ...and says so, in these words" "$out" "wrapper passthrough ok"
+  hasnt "stdin check: ...never claiming the engine was verified" "$out" "stdin verified"
+  is  "stdin check: the local and image lines agree" \
+      "$(sed -n 's/^local: //p' <<< "$out")" "$(sed -n 's/^image: //p' <<< "$out")"
+  has "stdin check: ...at the documented size" "$out" "local: 70066 bytes sha256 "
+  local argv; argv="$(cat "$root/argv")"
+  is  "stdin check: podman run is given -i" "$(grep -cx -- '-i' <<< "$argv")" "1"
+  is  "stdin check: ...with the network off and no pull" \
+      "$(grep -cx -e '--network=none' -e '--pull=never' <<< "$argv")" "2"
+  hasnt "stdin check: no prompt text on the podman command" "$argv" "LAST-LINE-OF-PROMPT"
+
+  run_check cut
+  is  "stdin check: a wrapper that cuts the prompt short fails" "$rc" "1"
+  has "stdin check: ...and says FAILED, not ok" "$out" "wrapper passthrough FAILED"
+  hasnt "stdin check: ...without the ok line" "$out" "wrapper passthrough ok"
+  has "stdin check: ...showing the shorter count" "$out" "image: 40000 bytes"
+
+  run_check closed
+  is  "stdin check: a wrapper that closes stdin fails" "$rc" "1"
+  has "stdin check: ...with an empty count" "$out" "image: 0 bytes"
+
+  run_check eaten
+  is  "stdin check: a wrapper that reads part of stdin first fails" "$rc" "1"
+  has "stdin check: ...and says FAILED" "$out" "wrapper passthrough FAILED"
+}

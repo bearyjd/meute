@@ -1684,6 +1684,65 @@ Both engines get the prompt on stdin, on the host and in a container
 `MEUTE_PODMAN` names a wrapper, it must pass stdin through to `podman run`
 unchanged: one that closes it fails the run, and one that reads part of it
 hands the engine a cut-off prompt that can still look like a successful run.
-Neither that nor the default `distrobox-host-exec` route has been tried. An
+Neither that nor the default `distrobox-host-exec` route has been tried; the
+next section is how to try it. An
 empty rendered prompt is refused rather than run. For either engine, the short-lived step that
 renders the template still takes those values as arguments.
+
+### Checking the stdin route (refs #51)
+
+Two steps, the first needs no credential. Both are the owner's to run and to
+judge: nothing here reopens or closes #51, writes a state marker, or adds a
+command.
+
+**Step 1: does the wrapper pass the prompt through?** Run from the repo root,
+with `IMAGE` set to the `image.tag` of any pinned image on this host. It sends a
+fixed, synthetic prompt of about 70 KB (awkward first line, no real content)
+through the same podman the runner resolves (`MEUTE_PODMAN`, else
+`distrobox-host-exec podman` inside a container, else `podman`) with the
+runner's `run -i` flags and no network, and has the image count and hash what
+arrives. It runs `sh`, `cat`, `wc` and `sha256sum` in the image, not an engine,
+so it holds no credential.
+
+<!-- stdin-passthrough:begin -->
+```sh
+( . lib/container.sh; read -ra P <<< "$(podman_cmd)"; IMAGE=agent-example:g0000000
+  f="$(mktemp)"; trap 'rm -f "$f"' EXIT
+  { printf -- '--not-a-flag "quoted" $(not run) `nor this`\n\n'
+    head -c 70000 /dev/zero | tr '\0' 'x'; printf '\nLAST-LINE-OF-PROMPT\n'; } > "$f"
+  want="$(wc -c < "$f") bytes sha256 $(sha256sum < "$f" | cut -d' ' -f1)"
+  got="$(timeout 120 "${P[@]}" run --rm -i --detach-keys= --init --pull=never --network=none \
+    --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+    --userns=keep-id:uid=1000,gid=1000 --entrypoint sh "$IMAGE" \
+    -c 'cd /tmp && cat > p && echo "$(wc -c < p) bytes sha256 $(sha256sum < p | cut -d" " -f1)"' < "$f")"
+  echo "local: $want"; echo "image: $got"
+  [ "$got" = "$want" ] && echo "wrapper passthrough ok" || { echo "wrapper passthrough FAILED"; false; } )
+```
+<!-- stdin-passthrough:end -->
+
+The two lines carry the same count and hash, and the last line printed is
+`wrapper passthrough ok`. That proves the wrapper hands the bytes through
+unchanged, including a prompt too large for argv. It does not prove that
+`claude` or `codex` reads stdin to the end: it is not "stdin verified". A
+wrapper that closes stdin, or reads part of it, shows a different count or
+hash and ends in `wrapper passthrough FAILED`.
+
+**Step 2: does a real engine read all of it?** One real run in the pinned
+image, with the engine's credential (the claude podman secret or the codex
+volume), over a prompt of the same size whose last line is a canary the engine
+can only know by reading to the end. For example, with a throwaway read-only
+task: a template under `tasks/` that is about 70 KB of filler (a long
+HTML comment) and ends with a line that asks the engine to quote the line
+`CANARY-` followed by a random string, a `tasks:` entry for it in
+`repos.local.yaml` (read-only tier, `slots: [daily]`), and
+
+```sh
+./bin/run.sh daily --source manifest --repo YOUR_REPO --task YOUR_CANARY_TASK --runtime container
+```
+
+If the report quotes the canary line, the engine got the whole prompt through
+the real route. Delete the template and the entry afterwards; neither belongs
+in a commit. This step is not scripted and is not exercised by any test.
+
+Closing #51 is a judgment you make by hand once step 2 has been run for each
+engine you rely on. Nothing in meute does it for you or reopens it.
