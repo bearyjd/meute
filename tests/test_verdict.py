@@ -222,6 +222,20 @@ class ParseVerdict(unittest.TestCase):
         with self.assertRaisesRegex(report.ReportError, "more than one"):
             report.parse_verdict(message(quoted + "\n" + real))
 
+    def test_closing_fence_must_be_at_least_as_long_and_the_same_character(self):
+        inner = "verdict: approve\nfindings:\n"
+        # A shorter closing fence does not close a longer opener.
+        with self.assertRaisesRegex(report.ReportError, "unterminated"):
+            report.parse_verdict("`" * 4 + "\n" + inner + "`" * 3 + "\n")
+        with self.assertRaisesRegex(report.ReportError, "unterminated"):
+            report.parse_verdict("~" * 4 + "\n" + inner + "~" * 3 + "\n")
+        # Another fence character does not close it either.
+        with self.assertRaisesRegex(report.ReportError, "unterminated"):
+            report.parse_verdict("`" * 3 + "\n" + inner + "~" * 3 + "\n")
+        # An equal or longer closing fence does.
+        self.assertEqual(report.parse_verdict("`" * 4 + "\n" + inner + "`" * 4 + "\n")["verdict"], "approve")
+        self.assertEqual(report.parse_verdict("`" * 3 + "\n" + inner + "`" * 5 + "\n")["verdict"], "approve")
+
     def test_second_verdict_cannot_hide_in_indentation_or_a_quote(self):
         real = block("verdict: approve", "findings:")
         hidden = (
