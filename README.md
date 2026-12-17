@@ -1696,7 +1696,8 @@ judge: nothing here reopens or closes #51, writes a state marker, or adds a
 command.
 
 **Step 1: does the wrapper pass the prompt through?** Run from the repo root,
-with `IMAGE` set to the `image.tag` of any pinned image on this host. It sends a
+with `IMAGE` exported as the `image.tag` of any pinned image on this host (the
+command stops at once if it is unset, and never overwrites it). It sends a
 fixed, synthetic prompt of about 70 KB (awkward first line, no real content)
 through the same podman the runner resolves (`MEUTE_PODMAN`, else
 `distrobox-host-exec podman` inside a container, else `podman`) with the
@@ -1706,15 +1707,18 @@ so it holds no credential.
 
 <!-- stdin-passthrough:begin -->
 ```sh
-( . lib/container.sh; read -ra P <<< "$(podman_cmd)"; IMAGE=agent-example:g0000000
+( . lib/container.sh; read -ra P <<< "$(podman_cmd)"
+  : "${IMAGE:?export IMAGE as the image.tag of a pinned image}"
   f="$(mktemp)"; trap 'rm -f "$f"' EXIT
   { printf -- '--not-a-flag "quoted" $(not run) `nor this`\n\n'
     head -c 70000 /dev/zero | tr '\0' 'x'; printf '\nLAST-LINE-OF-PROMPT\n'; } > "$f"
   want="$(wc -c < "$f") bytes sha256 $(sha256sum < "$f" | cut -d' ' -f1)"
+  rc=0
   got="$(timeout 120 "${P[@]}" run --rm -i --detach-keys= --init --pull=never --network=none \
     --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
     --userns=keep-id:uid=1000,gid=1000 --entrypoint sh "$IMAGE" \
-    -c 'cd /tmp && cat > p && echo "$(wc -c < p) bytes sha256 $(sha256sum < p | cut -d" " -f1)"' < "$f")"
+    -c 'cd /tmp && cat > p && echo "$(wc -c < p) bytes sha256 $(sha256sum < p | cut -d" " -f1)"' < "$f")" || rc=$?
+  [ "$rc" = 0 ] || { echo "podman run failed (exit $rc): no passthrough result, check IMAGE and podman"; exit 1; }
   echo "local: $want"; echo "image: $got"
   [ "$got" = "$want" ] && echo "wrapper passthrough ok" || { echo "wrapper passthrough FAILED"; false; } )
 ```
@@ -1722,10 +1726,12 @@ so it holds no credential.
 
 The two lines carry the same count and hash, and the last line printed is
 `wrapper passthrough ok`. That proves the wrapper hands the bytes through
-unchanged, including a prompt too large for argv. It does not prove that
+unchanged, at a size above a 64 KiB pipe buffer. It does not prove that
 `claude` or `codex` reads stdin to the end: it is not "stdin verified". A
 wrapper that closes stdin, or reads part of it, shows a different count or
-hash and ends in `wrapper passthrough FAILED`.
+hash and ends in `wrapper passthrough FAILED`. If podman itself fails (for
+example the image is not on this host), it says `podman run failed` instead: that
+is not a passthrough result either way.
 
 **Step 2: does a real engine read all of it?** One real run in the pinned
 image, with the engine's credential (the claude podman secret or the codex

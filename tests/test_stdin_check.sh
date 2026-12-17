@@ -11,6 +11,7 @@ test_stdin_passthrough_check() {
                 on && !/^```/' "$REPO/README.md")"
   [[ -n "$block" ]] && ok "stdin check: the README carries the command" \
                     || bad "stdin check: the README carries the command" "no block between the markers"
+  hasnt "stdin check: the README does not claim argv coverage" "$(cat "$REPO/README.md")" "too large for argv"
 
   # A stand-in for `podman run`: finds the image's command (`-c SCRIPT` after
   # --entrypoint sh IMAGE), records the flags before it, and runs SCRIPT with
@@ -24,6 +25,7 @@ shift
 while [[ \$# -gt 0 && "\$1" != -c ]]; do shift; done
 script="\${2//cd \/tm?/cd $root}"
 case "\${MODE:-whole}" in
+  podmanfail) echo "Error: image not known" >&2; exit 125 ;;
   whole)  exec sh -c "\$script" ;;
   cut)    head -c 40000 | sh -c "\$script" ;;
   closed) exec sh -c "\$script" < /dev/null ;;
@@ -35,7 +37,7 @@ STUB
   local out rc
   run_check() {  # MODE -> out, rc
     rc=0
-    out="$( cd "$REPO" && MEUTE_PODMAN="$root/podman" MODE="$1" bash -c "$block" 2>&1 )" || rc=$?
+    out="$( cd "$REPO" && MEUTE_PODMAN="$root/podman" MODE="$1" IMAGE="${2-img-example:t0}" bash -c "$block" 2>&1 )" || rc=$?
   }
 
   run_check whole
@@ -50,6 +52,26 @@ STUB
   is  "stdin check: ...with the network off and no pull" \
       "$(grep -cx -e '--network=none' -e '--pull=never' <<< "$argv")" "2"
   hasnt "stdin check: no prompt text on the podman command" "$argv" "LAST-LINE-OF-PROMPT"
+
+  is  "stdin check: the IMAGE from the environment is the image run" \
+      "$(grep -cx -- 'img-example:t0' <<< "$argv")" "1"
+
+  run_check whole other-example:t1
+  is  "stdin check: ...whatever IMAGE is set to" \
+      "$(grep -cx -- 'other-example:t1' "$root/argv")" "1"
+
+  rm -f "$root/argv"
+  run_check whole ""
+  is  "stdin check: an unset or empty IMAGE stops the command" "$rc" "1"
+  has "stdin check: ...naming IMAGE" "$out" "IMAGE"
+  [[ ! -e "$root/argv" ]] && ok "stdin check: ...before podman is run" \
+                          || bad "stdin check: ...before podman is run" "podman was called"
+
+  run_check podmanfail
+  is  "stdin check: a podman failure is a failure" "$rc" "1"
+  has "stdin check: ...reported as podman's, with its exit code" "$out" "podman run failed (exit 125)"
+  hasnt "stdin check: ...and not blamed on the wrapper" "$out" "wrapper passthrough FAILED"
+  hasnt "stdin check: ...nor reported ok" "$out" "wrapper passthrough ok"
 
   run_check cut
   is  "stdin check: a wrapper that cuts the prompt short fails" "$rc" "1"
