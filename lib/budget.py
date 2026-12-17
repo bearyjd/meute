@@ -29,7 +29,7 @@ import stat
 import yaml
 
 from manifest import ManifestError, load, parse_manifest, repo_root
-from manifest_write import refuse_tracked_manifest, replace_atomically, validate_merged
+from manifest_write import refuse_tracked_manifest, replace_atomically, seed_missing_local, validate_merged
 
 KINDS = {"cost": "weekly_cost_usd", "runs": "weekly_runs"}
 MAX_COST = decimal.Decimal(10000)
@@ -149,6 +149,10 @@ def audit(fd: int, actor: str, old: dict, new: dict, reason: str) -> None:
 def cmd_set_budget(args: list) -> int:
     """set-budget MANIFEST KIND AMOUNT ACTOR REASON EXPECTED: one JSON line.
 
+    A MANIFEST named repos.local.yaml that does not exist is created from the
+    checkout's repos.yaml (no .bak: there is nothing to back up) and the line
+    says `"created": true`; an existing one is backed up as before.
+
     KIND is cost or runs. EXPECTED is "" or what the manifest must hold now
     (`cost:5.00`, `runs:20`, `none`): a caller that read the ceiling first
     cannot overwrite a change somebody else made in between.
@@ -163,8 +167,13 @@ def cmd_set_budget(args: list) -> int:
     os.makedirs(os.path.join(root, "state"), mode=0o700, exist_ok=True)
     with open(os.path.join(root, "state", ".budget.lock"), "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with open(target, "r", encoding="utf-8", newline="") as handle:
-            text = handle.read()
+        seed = seed_missing_local(manifest)
+        created = seed is not None
+        if created:
+            text = seed
+        else:
+            with open(target, "r", encoding="utf-8", newline="") as handle:
+                text = handle.read()
         if "\r" in text:
             raise ManifestError("budget set: this manifest has CRLF line ends; edit it by hand")
         try:
@@ -177,8 +186,8 @@ def cmd_set_budget(args: list) -> int:
                                 f"found {describe(old)}; read it again")
         new = {"kind": kind, "value": value}
         validate_merged(old_data, root)
-        if old == new:
-            print(json.dumps({"ok": True, "changed": False, "old": old, "new": new}))
+        if old == new and not created:
+            print(json.dumps({"ok": True, "changed": False, "created": False, "old": old, "new": new}))
             return 0
         new_text = edit_text(text, KINDS[kind], value)
         try:
@@ -194,10 +203,14 @@ def cmd_set_budget(args: list) -> int:
                                 "edit it by hand")
         validate_merged(new_data, root)
         log_fd = open_audit(root)
-        replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
-        replace_atomically(target, lambda handle: handle.write(new_text))
+        if created:
+            replace_atomically(target, lambda handle: (os.fchmod(handle.fileno(), 0o600),
+                                                       handle.write(new_text)))
+        else:
+            replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
+            replace_atomically(target, lambda handle: handle.write(new_text))
         audit(log_fd, actor, old, new, reason)
-    print(json.dumps({"ok": True, "changed": True, "old": old, "new": new}))
+    print(json.dumps({"ok": True, "changed": True, "created": created, "old": old, "new": new}))
     return 0
 
 

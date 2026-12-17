@@ -62,7 +62,8 @@
 #   budget set {--weekly-cost USD | --weekly-runs N} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
 #                                  change that ceiling in the manifest, for good (a one-line edit,
 #                                  comments kept, old file saved as .bak, change logged in
-#                                  state/budget-changes.log); an expiring override is `policy set`
+#                                  state/budget-changes.log; with no repos.local.yaml yet, one is
+#                                  created from repos.yaml); an expiring override is `policy set`
 #   policy set k=v... --for 8h [-r why]
 #                                 override quota_floor_percent, weekly_runs, weekly_cost_usd,
 #                                 community_share or tier3_max_in_flight until it expires (7d max)
@@ -776,9 +777,15 @@ cmd_budget() {
         esac
       done
       [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD or --weekly-runs N"
-      manifest_is_tracked \
-        && die "budget set: refusing to write repos.yaml (tracked schema doc, hand-commented) -- create repos.local.yaml first: cp repos.yaml repos.local.yaml"
-      out="$(python3 "$MANIFEST_PY" set-budget "$MANIFEST" "$kind" "$amount" "$actor" "$reason" "$expect")" \
+      # With no repos.local.yaml yet (and no MEUTE_MANIFEST naming something else) the
+      # ceiling goes into a new one, seeded from repos.yaml; repos.yaml is never written.
+      local target="$MANIFEST"
+      if manifest_is_tracked; then
+        [[ -z "${MEUTE_MANIFEST:-}" && ! -e "${MEUTE_ROOT}/repos.local.yaml" && ! -L "${MEUTE_ROOT}/repos.local.yaml" ]] \
+          || die "budget set: refusing to write repos.yaml (tracked schema doc, hand-commented) -- create repos.local.yaml first: cp repos.yaml repos.local.yaml"
+        target="${MEUTE_ROOT}/repos.local.yaml"
+      fi
+      out="$(python3 "$MANIFEST_PY" set-budget "$target" "$kind" "$amount" "$actor" "$reason" "$expect")" \
         || die "budget set: nothing was changed"
       if (( json )); then printf '%s\n' "$out"; return 0; fi
       jq -r '
@@ -786,8 +793,10 @@ cmd_budget() {
           elif .kind == "runs" then .value + " runs a week" else "none" end;
         if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
         else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
-      if jq -e '.changed' <<< "$out" >/dev/null; then
-        note "takes effect at the next run; the old manifest is kept as $(basename "$MANIFEST").bak"
+      if jq -e '.created' <<< "$out" >/dev/null; then
+        note "created $(basename "$target") from repos.yaml (gitignored; repos.yaml is untouched); takes effect at the next run"
+      elif jq -e '.changed' <<< "$out" >/dev/null; then
+        note "takes effect at the next run; the old manifest is kept as $(basename "$target").bak"
       fi
       ;;
     *) die "unknown budget command: ${sub} (try: meute budget show | set --weekly-cost USD)" ;;

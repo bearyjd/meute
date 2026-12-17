@@ -39,6 +39,7 @@ import stat
 import struct
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -63,6 +64,7 @@ STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
     "projects.js": "text/javascript; charset=utf-8",
+    "budget.js": "text/javascript; charset=utf-8",
     "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
 }
@@ -300,6 +302,27 @@ def get_run_status(h: "Handler", query: dict) -> None:
     call_run(h, "status")
 
 
+# The Run tab's budget line: read-only, behind the same token as every other GET, and
+# the figures are only ever sent to the page, never logged. The page polls, the read
+# starts a process, so one answer is reused for a few seconds.
+BUDGET_CACHE_SECONDS = 10
+BUDGET_LINE_FIELDS = ("effective", "override", "week", "week_reset", "resets_at", "spent", "remaining")
+
+
+def get_budget(h: "Handler", query: dict) -> None:
+    server = h.server
+    with server.budget_lock:
+        cached_at, line = server.budget_cache
+        if line is None or time.monotonic() - cached_at >= BUDGET_CACHE_SECONDS:
+            try:
+                shown = server.managed_controller.budget("show-budget")
+            except managed_web.CommandError as exc:
+                return h.send_json(exc.status, {"ok": False, "error": exc.code, "message": str(exc)})
+            line = {key: shown[key] for key in BUDGET_LINE_FIELDS if key in shown}
+            server.budget_cache = (time.monotonic(), line)
+    h.send_json(200, line)
+
+
 MANAGED_PATH = "/api/v1/managed/"
 
 
@@ -446,6 +469,7 @@ ROUTES = {
     ("POST", "/api/run/start"): post_run_start,
     ("POST", "/api/run/stop"): post_run_stop,
     ("GET", "/api/run/status"): get_run_status,
+    ("GET", "/api/budget"): get_budget,
 }
 
 
@@ -808,6 +832,8 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.managed_credentials = managed_credentials
     server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
     server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root, gh_account=gh_account)
+    server.budget_lock = threading.Lock()
+    server.budget_cache = (0.0, None)  # (monotonic time, the line the page shows)
     return server, server.token
 
 
