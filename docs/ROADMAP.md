@@ -89,8 +89,9 @@ Not done, or not confirmed:
 Issue #51 is open. The claude half merged in #85 and the codex half in #110
 (both engines now get the prompt on stdin, on the host and in a container). Not
 verified: a run in the pinned image with a real token, and the
-`distrobox-host-exec podman` route; neither has been run. Whether #51 can be
-closed is the owner's call.
+`distrobox-host-exec podman` route; neither has been run. The README section
+"Checking the stdin route" has the two steps (a credential-free wrapper check,
+then one real run). Whether #51 can be closed is the owner's call.
 
 ### PRP-004, phases not built
 
