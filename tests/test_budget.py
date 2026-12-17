@@ -4,6 +4,7 @@ Nothing here touches a real manifest or a real state/: every test works in a
 temporary directory that stands in for the checkout."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -244,6 +245,149 @@ class SetBudgetTests(unittest.TestCase):
         rows = self.read(os.path.join(self.root, "state", budget.LOG_NAME)).splitlines()
         self.assertEqual(len(rows), 8)  # one audit row per change, none lost
         self.assertEqual(len([r for r in rows]), 8)
+
+
+# The tracked schema doc a missing repos.local.yaml starts from: no ceiling of its own.
+TRACKED = BASE.replace("  weekly_cost_usd: 5.00   # the cap I chose\n", "")
+
+
+class CreateLocalManifestTests(unittest.TestCase):
+    """`set-budget` on a repos.local.yaml that does not exist yet creates it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.path = os.path.join(self.root, "repos.local.yaml")
+        self.tracked = os.path.join(self.root, "repos.yaml")
+        os.makedirs(os.path.join(self.root, "tasks"))
+        with open(os.path.join(self.root, "tasks", "audit-security.md"), "w") as fh:
+            fh.write("audit\n")
+        with open(self.tracked, "w") as fh:
+            fh.write(TRACKED)
+
+    def read(self, path):
+        with open(path) as fh:
+            return fh.read()
+
+    def set(self, path=None, kind="cost", amount="12", expected="", ok=True):
+        path = path or self.path
+        return run_cli(path, self.root, "set-budget", path, kind, amount, "cli", "first", expected, expect_ok=ok)
+
+    def test_creates_it_from_the_tracked_doc_private_with_no_backup(self):
+        out = json.loads(self.set().stdout)
+        self.assertEqual((out["changed"], out["created"], out["old"]["kind"], out["new"]["value"]),
+                         (True, True, None, "12.00"))
+        self.assertEqual(self.read(self.path), budget.edit_text(TRACKED, "weekly_cost_usd", "12.00"))
+        self.assertEqual(oct(os.stat(self.path).st_mode & 0o777), "0o600")
+        self.assertFalse(os.path.exists(self.path + ".bak"))
+        self.assertEqual(self.read(self.tracked), TRACKED)  # the tracked doc is never written
+        row = self.read(os.path.join(self.root, "state", budget.LOG_NAME)).splitlines()
+        self.assertEqual([c for i, c in enumerate(row[0].split("\t")) if i > 0],
+                         ["cli", "none", "cost:12.00", "first"])
+
+    def test_a_second_set_is_an_ordinary_change_with_a_backup(self):
+        self.set()
+        first = self.read(self.path)
+        out = json.loads(self.set(amount="30").stdout)
+        self.assertEqual((out["changed"], out["created"]), (True, False))
+        self.assertEqual(self.read(self.path + ".bak"), first)
+
+    def test_a_refused_set_creates_nothing(self):
+        for kind, amount, expected in (("cost", "0", ""), ("cost", "5", "cost:9.00"), ("gold", "5", "")):
+            self.assertNotEqual(self.set(kind=kind, amount=amount, expected=expected, ok=False).returncode, 0)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "state", budget.LOG_NAME)))
+
+    def test_a_broken_audit_log_creates_nothing(self):
+        os.makedirs(os.path.join(self.root, "state", budget.LOG_NAME))
+        self.assertNotEqual(self.set(ok=False).returncode, 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_tracked_doc_that_would_not_validate_creates_nothing(self):
+        with open(self.tracked, "w") as fh:
+            fh.write(TRACKED.replace("repos: []", "repos:\n  - name: ''\n"))
+        self.assertNotEqual(self.set(ok=False).returncode, 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_only_a_local_manifest_beside_the_tracked_doc_is_created(self):
+        other = os.path.join(self.root, "mine.yaml")
+        elsewhere = os.path.join(self.root, "sub", "repos.local.yaml")
+        os.makedirs(os.path.dirname(elsewhere))
+        for target in (other, elsewhere):
+            done = self.set(path=target, ok=False)
+            self.assertNotEqual(done.returncode, 0, target)
+            self.assertFalse(os.path.exists(target), target)
+
+    def test_a_dangling_link_is_not_replaced(self):
+        os.symlink(os.path.join(self.root, "nowhere.yaml"), self.path)
+        self.assertNotEqual(self.set(ok=False).returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "nowhere.yaml")))
+
+    def test_without_a_tracked_doc_nothing_is_created(self):
+        os.unlink(self.tracked)
+        self.assertNotEqual(self.set(ok=False).returncode, 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_the_tracked_doc_itself_is_still_refused(self):
+        done = self.set(path=self.tracked, ok=False)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.read(self.tracked), TRACKED)
+
+
+class BinMeuteCreateTests(unittest.TestCase):
+    """`meute budget set` on a checkout that has only the tracked repos.yaml."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for part in ("bin", "lib", "tasks", "etiquette", "contrib"):
+            shutil.copytree(os.path.join(ROOT, part), os.path.join(self.root, part))
+        shutil.copy(os.path.join(ROOT, "repos.yaml"), os.path.join(self.root, "repos.yaml"))
+        os.makedirs(os.path.join(self.root, "state"))
+        self.local = os.path.join(self.root, "repos.local.yaml")
+
+    def meute(self, *args, **env):
+        env = {"PATH": os.environ["PATH"], "HOME": self.root, "USER": "tester", "TZ": "UTC", **env}
+        return subprocess.run([os.path.join(self.root, "bin", "meute"), *args],
+                              capture_output=True, text=True, env=env)
+
+    def tracked_text(self):
+        with open(os.path.join(self.root, "repos.yaml")) as fh:
+            return fh.read()
+
+    def test_creates_repos_local_yaml_and_says_so(self):
+        before = self.tracked_text()
+        done = self.meute("budget", "set", "--weekly-cost", "12", "-r", "first")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("created repos.local.yaml from repos.yaml", done.stderr)
+        self.assertNotIn(".bak", done.stderr)
+        self.assertTrue(os.path.isfile(self.local))
+        self.assertEqual(self.tracked_text(), before)
+        shown = json.loads(self.meute("budget", "show", "--json").stdout)
+        self.assertEqual(shown["manifest"], {"kind": "cost", "value": "12.00"})
+        again = self.meute("budget", "set", "--weekly-cost", "30")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("repos.local.yaml.bak", again.stderr)
+        self.assertTrue(os.path.isfile(self.local + ".bak"))
+
+    def test_json_says_it_was_created(self):
+        out = json.loads(self.meute("budget", "set", "--weekly-runs", "9", "--json").stdout)
+        self.assertEqual((out["created"], out["changed"], out["new"]), (True, True, {"kind": "runs", "value": "9"}))
+
+    def test_a_manifest_override_naming_the_tracked_doc_is_still_refused(self):
+        before = self.tracked_text()
+        done = self.meute("budget", "set", "--weekly-cost", "12",
+                          MEUTE_MANIFEST=os.path.join(self.root, "repos.yaml"))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("refusing to write repos.yaml", done.stderr)
+        self.assertFalse(os.path.exists(self.local))
+        self.assertEqual(self.tracked_text(), before)
+
+    def test_a_refused_amount_leaves_no_file_behind(self):
+        done = self.meute("budget", "set", "--weekly-cost", "0")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse(os.path.exists(self.local))
 
 
 class ShowBudgetTests(unittest.TestCase):

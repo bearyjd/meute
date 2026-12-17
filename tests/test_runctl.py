@@ -167,6 +167,19 @@ class DrainTests(RunCtlCase):
         status = self.run_to_end()
         self.assertEqual(len(self.fleet.drain_calls()), 1)
         self.assertIn("budget", status["stopped_reason"])
+        self.assertEqual(status["stopped_code"], "weekly-budget")
+
+    def test_only_the_weekly_budget_stop_has_a_code_and_a_new_run_clears_it(self):
+        self.ctl.enqueue([ALPHA])
+        self.fleet.drains = [lambda: 13, lambda: 0]
+        status = self.run_to_end()
+        self.assertIn("quota floor", status["stopped_reason"])
+        self.assertIsNone(status["stopped_code"])
+        self.fleet.drains = [lambda: 12, lambda: 0]
+        self.assertEqual(self.run_to_end()["stopped_code"], "weekly-budget")
+        self.fleet.drains = [lambda: 0, lambda: 0]
+        status = self.run_to_end()
+        self.assertEqual((status["stopped_reason"], status["stopped_code"]), ("drain finished", None))
 
     def test_nothing_eligible_in_daily_still_runs_weekly(self):
         self.ctl.enqueue([ALPHA])

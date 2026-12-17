@@ -30,6 +30,11 @@
 #   findings [--new|--all] [--json]
 #                                 one row per finding — the actual unit of decision;
 #                                  --new hides gone, superseded, claimed and inherited rows
+#   pressure [--json] [thresholds]
+#                                 PRP-002 section 0, read-only and free (no model call): per ISO
+#                                  week, undecided findings of every task and skipped runs by
+#                                  reason (quota gate, own ceiling, host, other). A verdict only
+#                                  once every threshold is set (flags or pressure.conf)
 #   findings verify [--repo R]    is each new finding's file gone, changed or current
 #                                  at the repository's HEAD? (state/finding-status)
 #   claim <id> -f <n> --pr <url>  the finding is covered by an open PR
@@ -57,7 +62,8 @@
 #   budget set {--weekly-cost USD | --weekly-runs N} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
 #                                  change that ceiling in the manifest, for good (a one-line edit,
 #                                  comments kept, old file saved as .bak, change logged in
-#                                  state/budget-changes.log); an expiring override is `policy set`
+#                                  state/budget-changes.log; with no repos.local.yaml yet, one is
+#                                  created from repos.yaml); an expiring override is `policy set`
 #   policy set k=v... --for 8h [-r why]
 #                                 override quota_floor_percent, weekly_runs, weekly_cost_usd,
 #                                 community_share or tier3_max_in_flight until it expires (7d max)
@@ -146,7 +152,11 @@ readonly LOCK_FILE="${STATE_DIR}/.lock"
 readonly HOLD_FILE="${STATE_DIR}/hold"
 readonly PLAN_QUEUE_FILE="${STATE_DIR}/plan-queue.json"
 readonly PLAN_DONE_FILE="${STATE_DIR}/plan-complete"
-readonly THIS_WEEK="$(date +%G-%V)"
+source "${MEUTE_ROOT}/lib/week.sh"
+# The budget week is settled by fleet_load_policy (it learns policy.week_reset from
+# the policy it already loads, so the default costs no extra process). Commands
+# that never load policy or count rows do not care; a bad rule fails there.
+THIS_WEEK="$(date +%G-%V)"
 
 source "${MEUTE_ROOT}/lib/state.sh"
 source "${MEUTE_ROOT}/lib/fleet.sh"
@@ -748,7 +758,9 @@ cmd_budget() {
           elif .kind == "runs" then .value + " runs a week" else "none set" end;
         "weekly ceiling   \(.effective | ceiling)" + (if (.override | length) > 0 then "   (an override is in force; the manifest says \(.manifest | ceiling))" else "" end),
         "this week        " + .week + "   $" + .spent + " spent"
-          + (if .remaining != null then ", $" + .remaining + " left" else "" end)' <<< "$out"
+          + (if .remaining != null then ", $" + .remaining + " left" else "" end),
+        "window started   " + .window_start,
+        "resets           " + .resets_at + (if .week_reset != null then "   (policy.week_reset: " + .week_reset + ")" else "   (ISO week, host-local)" end)' <<< "$out"
       ;;
     set)
       while (( $# )); do
@@ -765,9 +777,15 @@ cmd_budget() {
         esac
       done
       [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD or --weekly-runs N"
-      manifest_is_tracked \
-        && die "budget set: refusing to write repos.yaml (tracked schema doc, hand-commented) -- create repos.local.yaml first: cp repos.yaml repos.local.yaml"
-      out="$(python3 "$MANIFEST_PY" set-budget "$MANIFEST" "$kind" "$amount" "$actor" "$reason" "$expect")" \
+      # With no repos.local.yaml yet (and no MEUTE_MANIFEST naming something else) the
+      # ceiling goes into a new one, seeded from repos.yaml; repos.yaml is never written.
+      local target="$MANIFEST"
+      if manifest_is_tracked; then
+        [[ -z "${MEUTE_MANIFEST:-}" && ! -e "${MEUTE_ROOT}/repos.local.yaml" && ! -L "${MEUTE_ROOT}/repos.local.yaml" ]] \
+          || die "budget set: refusing to write repos.yaml (tracked schema doc, hand-commented) -- create repos.local.yaml first: cp repos.yaml repos.local.yaml"
+        target="${MEUTE_ROOT}/repos.local.yaml"
+      fi
+      out="$(python3 "$MANIFEST_PY" set-budget "$target" "$kind" "$amount" "$actor" "$reason" "$expect")" \
         || die "budget set: nothing was changed"
       if (( json )); then printf '%s\n' "$out"; return 0; fi
       jq -r '
@@ -775,8 +793,10 @@ cmd_budget() {
           elif .kind == "runs" then .value + " runs a week" else "none" end;
         if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
         else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
-      if jq -e '.changed' <<< "$out" >/dev/null; then
-        note "takes effect at the next run; the old manifest is kept as $(basename "$MANIFEST").bak"
+      if jq -e '.created' <<< "$out" >/dev/null; then
+        note "created $(basename "$target") from repos.yaml (gitignored; repos.yaml is untouched); takes effect at the next run"
+      elif jq -e '.changed' <<< "$out" >/dev/null; then
+        note "takes effect at the next run; the old manifest is kept as $(basename "$target").bak"
       fi
       ;;
     *) die "unknown budget command: ${sub} (try: meute budget show | set --weekly-cost USD)" ;;
@@ -958,6 +978,7 @@ main() {
     evidence) exec python3 "${MEUTE_ROOT}/lib/evidence.py" "$@" ;;
     readiness) exec python3 -B "${MEUTE_ROOT}/lib/readiness.py" "$MANIFEST" "$@" ;;
     findings) cmd_findings "$@" ;;
+    pressure) exec python3 -B "${MEUTE_ROOT}/lib/pressure.py" "$@" ;;
     show)     cmd_show "$@" ;;
     promote)  cmd_promote "$@" ;;
     resolve)  cmd_resolve "$@" ;;

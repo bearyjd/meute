@@ -106,6 +106,9 @@ IMAGE_TAG = re.compile(r"^agent-([A-Za-z0-9._-]+):g[0-9a-f]+$")
 IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 # The owner's GitHub repository, `owner/name`. It is the only source of the
 # push URL and the `-R` for gh; nothing derives it from `git remote`.
+# A state/stages key is one tab-separated field on one line, and lib/state.sh
+# hands it to awk -v, which reads backslash escapes.
+ROW_KEY_UNSAFE = re.compile(r"[\x00-\x1f\x7f\\]")
 OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 POLICY_DEFAULTS = {
@@ -113,6 +116,9 @@ POLICY_DEFAULTS = {
     "quota_max_age_hours": None,
     "weekly_runs": None,
     "weekly_cost_usd": None,
+    # When the weekly budget window resets: "mon 15:00 America/New_York".
+    # None keeps the ISO week of the host's local date. lib/week.py owns it.
+    "week_reset": None,
     "community_share": 0.20,
     "tier3_max_in_flight": 3,
     "branch_prefix": "meute",
@@ -215,6 +221,12 @@ def merged_policy(data: dict) -> dict:
         raise ManifestError("policy.weekly_runs: must be a positive integer")
     if cost is not None and (not isinstance(cost, (int, float)) or float(cost) <= 0):
         raise ManifestError("policy.weekly_cost_usd: must be a positive number")
+    if policy["week_reset"] is not None:
+        import week
+        try:
+            week.parse_rule(policy["week_reset"])
+        except week.WeekRuleError as err:
+            raise ManifestError(f"policy.{err}") from None
     load = policy["max_load_per_cpu"]
     if isinstance(load, bool) or not isinstance(load, (int, float)) or not math.isfinite(load) or load < 0:
         raise ManifestError("policy.max_load_per_cpu: must be a number >= 0 (0 disables the load check)")
@@ -312,7 +324,7 @@ def merged_defaults(data: dict) -> dict:
     # be read by nothing and look like it was honoured.
     if "network" in supplied:
         raise ManifestError("defaults.network: set per tier, not in defaults")
-    for key in ("image", "push", "auto_merge"):
+    for key in ("image", "push", "auto_merge", "review"):
         if key in supplied:
             raise ManifestError(f"defaults.{key}: set per repo, not in defaults")
     return defaults
@@ -334,6 +346,8 @@ def checked_tiers(data: dict) -> dict:
         # web tools" and wave a web tier through a plan that never allowed one.
         if not isinstance(tier["tools"], str):
             raise ManifestError(f"tiers.{name}.tools: must be a comma-separated string")
+        if "review" in tier:
+            raise ManifestError(f"tiers.{name}.review: set per repo, in a repos: entry")
         checked_tier_network(name, tier)
         checked_tier_collect(name, tier)
         checked_rules(f"tiers.{name}", tier)
@@ -419,6 +433,8 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
             raise ManifestError(f"tasks.{name}.portfolio: must be true or false")
         if "network" in task:
             raise ManifestError(f"tasks.{name}.network: network is a tier key only")
+        if "review" in task:
+            raise ManifestError(f"tasks.{name}.review: set per repo, in a repos: entry")
         # build_entry's setting() would honour this silently; the runtime is
         # a property of the repository being worked on, not of the chore.
         if "runtime" in task:
@@ -609,6 +625,8 @@ def checked_ticket(where: str, ticket: dict) -> None:
     """
     if "network" in ticket:
         raise ManifestError(f"{where}.network: network is a tier key only")
+    if "review" in ticket:
+        raise ManifestError(f"{where}.review: set per repo, in a repos: entry")
     if "review_engine" in ticket:
         raise ManifestError(
             f"{where}.review_engine: not a field - the review engine is derived from engine")
@@ -651,6 +669,12 @@ def checked_container_fields(key: str, name: str, project: dict, defaults: dict)
         raise ManifestError(f"{where}.repo: {project['repo']!r} must be owner/name")
     if push and not project.get("repo"):
         raise ManifestError(f"{where}.repo: required (owner/name) when push is true")
+    # Opt-in to the review stage's state/stages row. Off unless a repo says so.
+    review = project.get("review", False)
+    if not isinstance(review, bool):
+        raise ManifestError(f"{where}.review: must be true or false")
+    if "review" in project and key != "repos":
+        raise ManifestError(f"{where}.review: only repos: entries may set review")
 
 
 def checked_image(where: str, name: str, image: dict, runtime: str) -> None:
@@ -797,6 +821,11 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
                  if image else None,
         "network": tier.get("network", ""),
         "push": bool(project.get("push", False)),
+        # Only for a tier-3 build -- a specced-ticket task on a tier that writes
+        # code, and not the review tier itself -- whose repo opted in, so every
+        # other entry reads exactly as before.
+        **({"review": True} if project.get("review") and task.get("requires_specced_ticket")
+           and tier.get("writes_code") and tier_name != REVIEW_TIER else {}),
         "stage_entry": False,
     }
 
@@ -806,6 +835,36 @@ def resolved_runtime(project: dict, tier: dict, defaults: dict) -> str:
     if tier.get("runtime") == "host":
         return "host"
     return project.get("runtime") or defaults["runtime"]
+
+
+def checked_review_optin(sections: dict, machine: dict, tiers: dict) -> None:
+    """What a repo with `review: true` needs before its first row can exist.
+
+    A build on such a repo writes a state/stages row, and every later queue
+    build reads it: anything the row would trip over is refused here, while
+    the manifest is still the only thing wrong. A manifest where no repo opts
+    in is not looked at, so it validates exactly as it did without the key.
+    """
+    opted = [project for project in sections["repos"] if project.get("review") is True]
+    if not opted:
+        return
+    # A review row expands onto this tier; without it the queue stops.
+    if REVIEW_TIER not in tiers:
+        raise ManifestError(f"tiers.{REVIEW_TIER}: required when a repos: entry sets review: true")
+    community = {project["name"] for project in sections["community"]}
+    for project in opted:
+        name = project["name"]
+        # Rows are keyed <name>/<ticket>, with no section in the key.
+        if name in community:
+            raise ManifestError(
+                f"repos.{name}.review: a community: entry is also named {name!r}, "
+                "and state/stages rows are keyed by name")
+        for ticket in with_machine_tickets(project, machine).get("tickets") or []:
+            ticket_id = str(ticket.get("id", ""))
+            if ROW_KEY_UNSAFE.search(ticket_id):
+                raise ManifestError(
+                    f"repos.{name}.tickets[{ticket_id!r}].id: no control character or "
+                    "backslash when review is true -- the id is a state/stages row key")
 
 
 def build_queue(data: dict, slot: str, root: str) -> list:
@@ -819,6 +878,7 @@ def build_queue(data: dict, slot: str, root: str) -> list:
     sections = {key: checked_projects(data, key, tasks, root)
                 for key in ("triage", "repos", "community")}
     checked_triage_names(sections)
+    checked_review_optin(sections, machine, tiers)
     # Triage first: the 80/20 ordering stays structural, and open issues and
     # PRs are the cheapest signal there is.
     for kind, key in (("personal", "triage"), ("personal", "repos"), ("community", "community")):
@@ -1011,6 +1071,7 @@ def cmd_list_images(args: list) -> int:
 # plain names.
 from plan_queue import cmd_plan_queue, plan_task_class  # noqa: E402
 from stages import (  # noqa: E402
+    REVIEW_TIER,
     cmd_list_stages,
     consumed_keys,
     expand_tickets,

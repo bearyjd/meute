@@ -50,6 +50,8 @@ DRAIN_STOPS = {
     17: "the staged plan failed validation",
     18: "a managed run is holding the fleet",
 }
+# Stable names for the stop classes the page acts on; the wording above is for people.
+DRAIN_STOP_CODES = {12: "weekly-budget"}
 NEXT_SLOT_STATUSES = (0, 14)  # finished, or nothing eligible: go on to the weekly slot
 RUN_OUTPUT = ".plan-web-run.log"  # under state/; matches the .gitignore'd state/.plan-*
 
@@ -281,6 +283,7 @@ class RunController:
         self._drain_pid: int | None = None
         self._current: dict | None = None
         self._stopped_reason: str | None = None
+        self._stopped_code: str | None = None
         self._enqueued_at: int | None = None
 
     # ------------------------------------------------------------ plan ---
@@ -502,7 +505,7 @@ class RunController:
         staged = max(len(rp.load_queue(self.state_dir)[0]) - before, 0)
         with self._lock:
             self._enqueued_at = started
-            self._stopped_reason = None
+            self._stopped_reason = self._stopped_code = None
         good = len(wanted) - len(rejected)
         message = (f"staged {staged} item(s) across {good} repositor"
                    f"{'y' if good == 1 else 'ies'}")
@@ -523,6 +526,7 @@ class RunController:
             if source == "plan" and not os.path.isfile(self.queue_path):
                 raise ValueError("nothing is staged: enqueue repositories first")
             self._state, self._current, self._stopped_reason = "running", None, None
+            self._stopped_code = None
             self._stopping.clear()
             self._thread = threading.Thread(target=self._loop, args=(source,),
                                             name="meute-run", daemon=True)
@@ -574,6 +578,8 @@ class RunController:
             if self._stopping.is_set():
                 return "stopped"
             if rc not in NEXT_SLOT_STATUSES:
+                with self._lock:
+                    self._stopped_code = DRAIN_STOP_CODES.get(rc)
                 return DRAIN_STOPS.get(rc, f"stopped: drain exited {rc}")
         return "drain finished"
 
@@ -600,6 +606,7 @@ class RunController:
         with self._lock:
             state, current = self._state, self._current
             reason, enqueued_at = self._stopped_reason, self._enqueued_at
+            code = self._stopped_code
         entries, archived, mtime = rp.load_queue(self.state_dir)
         if archived and enqueued_at is None:
             # An old finished plan from before this page was opened: not progress
@@ -612,4 +619,4 @@ class RunController:
         return {"state": state, "current": dict(current) if current else None,
                 "total": total, "done": done,
                 "remaining": 0 if archived else total - done,
-                "stopped_reason": reason, "recent": recent}
+                "stopped_reason": reason, "stopped_code": code, "recent": recent}

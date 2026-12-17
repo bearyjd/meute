@@ -101,7 +101,9 @@ readonly RATE_LIMIT_HOLD="24h"
 readonly WORKTREE_DIR="${MEUTE_ROOT}/.worktrees"
 readonly DATE="$(date +%F)"
 readonly STARTED_AT="$(date --iso-8601=seconds)"
-readonly THIS_WEEK="$(date +%G-%V)"
+source "${MEUTE_ROOT}/lib/week.sh"
+week_init "$MANIFEST" || { echo "meute: cannot determine the budget week (see above); refusing to run" >&2; exit 1; }
+readonly THIS_WEEK
 # $SECONDS is 0 at script start, so elapsed time is just $SECONDS.
 readonly START_EPOCH=0
 
@@ -685,18 +687,19 @@ run_entry() {
   # -- cwd or --cd -- is unverified (PRP-004 §8), and moving the process
   # would change the sandbox's shape on a guess.
   local -a engine_cd=()
-  # claude reads its prompt on stdin. codex takes it as an argument and would
-  # append anything on stdin to it, so it gets an empty one -- never the
-  # runner's, which from a terminal would hold the run until its timeout.
+  # Both engines read the prompt on stdin, never the runner's own, which from
+  # a terminal would hold the run until its timeout.
   local engine_stdin=/dev/null
-  # container_run's, which reads it by name: set for claude only.
+  # container_run's, which reads it by name: set for both engines.
   local CONTAINER_PROMPT_FILE=""
   if (( CONTAINER_MODE )); then
     # The paths the engine is told about are the container's, and podman
     # enforces the timeout, so neither cd nor `timeout` belongs here.
     case "$engine" in
       claude) engine_argv_claude; CONTAINER_PROMPT_FILE="$prompt_file" ;;
-      codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container ;;
+      codex)  engine_argv_codex  "$prompt_file" /work /out/codex-last container \
+                || abort_precondition "$entry" "empty prompt"
+              CONTAINER_PROMPT_FILE="$prompt_file" ;;
       *) die "unknown engine: $engine" ;;
     esac
     container_run "$entry" build "$engine" "$WORKTREE" "$OUT_DIR" -- \
@@ -704,7 +707,9 @@ run_entry() {
   else
     case "$engine" in
       claude) engine_argv_claude; engine_stdin="$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;
-      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host; engine_cd=( : ) ;;
+      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host \
+                || abort_precondition "$entry" "empty prompt"
+              engine_stdin="$prompt_file"; engine_cd=( : ) ;;
       *) die "unknown engine: $engine" ;;
     esac
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \
@@ -712,7 +717,7 @@ run_entry() {
   fi
   case "$engine" in
     claude) extract_claude "$out" || true ;;
-    codex)  extract_codex        || true ;;
+    codex)  extract_codex "$out" "$err" "$rc" || true ;;
   esac
   if (( rc != 0 )) && [[ "$ENGINE_STATUS" == "ok" ]]; then
     ENGINE_STATUS="error"; ENGINE_DETAIL="engine exited ${rc}"
@@ -797,10 +802,52 @@ run_entry() {
     fi
   fi
 
-  # A tier-3 ticket that produced a branch is delivered; retire it so the next
-  # weekly slot does not redo work already awaiting review.
+  # Opt-in (repos: `review: true`, set on the entry only for a tier-3 build):
+  # an ok build that committed leaves the row the review stage will read, and
+  # the ticket stays queued so the row is consumed. Nothing runs the stage yet.
+  # The row names a ref only if its tip is the commit just made -- in container
+  # mode the ref the import reached. If the handoff cannot be made (the ref is
+  # not the commit, or the row did not land as written) the entry fails and
+  # keeps its ticket: it must not fall through to retirement, which would drop
+  # a build that was meant for review. Without the key none of this runs.
   local ticket_id; ticket_id="$(jq -r '.ticket_id' <<< "$entry")"
-  if [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+  local row_written=0 review_failed=0
+  if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
+        && "$(jq -r '.stage_entry // false' <<< "$entry")" != "true" \
+        && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+    local row_branch="$BRANCH" row_at="" built_at="" row_key="${repo}/${ticket_id}" row_why=""
+    (( ! CONTAINER_MODE )) || row_branch="$SCRATCH_IMPORT_REF"
+    built_at="$(git -C "$WORKTREE" rev-parse --verify -q "HEAD^{commit}" 2>/dev/null)" || built_at=""
+    [[ -z "$row_branch" ]] \
+      || row_at="$(git -C "$REPO_PATH" rev-parse --verify -q "${row_branch}^{commit}" 2>/dev/null)" || row_at=""
+    if [[ -z "$built_at" || "$row_at" != "$built_at" ]]; then
+      row_why="review-row-skipped:branch-is-not-the-commit"
+    elif [[ "$row_key" =~ [[:cntrl:]] || "$row_key" == *\\* ]]; then
+      row_why="review-row-failed:unsafe-key"
+    else
+      local want_row got_row f
+      want_row="$row_key"
+      for f in review "$row_branch" "$BASE_SHA" "$report_rel" "$engine"; do want_row+=$'\t'"$f"; done
+      kv_set_row "${STATE_DIR}/stages" "$row_key" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine" 2>/dev/null \
+        || row_why="review-row-failed:write"
+      if [[ -z "$row_why" ]]; then
+        got_row="$(kv_row "${STATE_DIR}/stages" "$row_key" 2>/dev/null)" || got_row=""
+        [[ "$got_row" == "$want_row" ]] || row_why="review-row-failed:read-back"
+      fi
+    fi
+    if [[ -z "$row_why" ]]; then
+      row_written=1
+    else
+      review_failed=1
+      ENGINE_STATUS="error"
+      ENGINE_DETAIL="${ENGINE_DETAIL:+${ENGINE_DETAIL}; }${row_why}; ticket ${ticket_id} kept queued"
+    fi
+  fi
+
+  # A tier-3 ticket that produced a branch is delivered; retire it so the next
+  # weekly slot does not redo work already awaiting review. A review handoff
+  # that failed leaves it queued.
+  if (( ! row_written && ! review_failed )) && [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
     python3 "$MANIFEST_PY" mark-delivered "$MANIFEST" "$repo" "$ticket_id" "$BRANCH" >/dev/null \
       && note "ticket ${ticket_id} delivered on ${BRANCH}; retired from the queue"
   fi

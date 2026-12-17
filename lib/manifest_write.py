@@ -61,6 +61,29 @@ def refuse_tracked_manifest(command: str, manifest: str) -> None:
             "it's gitignored, so no PR is needed for what you add to it.")
 
 
+LOCAL_MANIFEST = "repos.local.yaml"
+
+
+def seed_missing_local(manifest: str) -> str | None:
+    """The text a repos.local.yaml that does not exist yet starts from, else None.
+
+    It starts as a copy of the tracked repos.yaml: the same file the refusal
+    above tells a person to `cp`. Only the one place such a file belongs
+    qualifies: `manifest` is named repos.local.yaml, nothing is there (not even
+    a dangling link), and it sits beside this checkout's repos.yaml. Anything
+    else returns None and the caller's own error stands.
+    """
+    root = repo_root(manifest)
+    tracked = os.path.join(root, "repos.yaml")
+    here = os.path.dirname(os.path.abspath(manifest))
+    if (os.path.basename(manifest) != LOCAL_MANIFEST or os.path.lexists(manifest)
+            or not os.path.isfile(tracked) or not os.path.isdir(here)
+            or not os.path.samefile(here, root)):
+        return None
+    with open(tracked, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
 def validate_merged(new_data: dict, root: str) -> None:
     """The *merged* document, the same way `validate` does, before touching disk.
 
@@ -301,5 +324,41 @@ def cmd_mark_delivered(args: list) -> int:
                      "# for hand-authored tickets instead; this file is rewritten wholesale.\n")
         yaml.safe_dump({**stored, "tickets": {**tickets, repo_name: updated}},
                        handle, sort_keys=False, default_flow_style=False)
+    finish_stage_row(root, f"{repo_name}/{ticket_id}")
     print(ticket_id)
     return 0
+
+
+def finish_stage_row(root: str, key: str) -> None:
+    """A retired ticket's live state/stages row becomes `done`.
+
+    Otherwise the row names a ticket that is no longer specced, and no queue
+    will ever consume it. Writes under the same flock and by the same
+    temp-and-rename as lib/state.sh, so a runner writing another row at the
+    same moment loses nothing. No stages file, no such row, or a row already
+    `done`: nothing to do. A row that is not readable is left for the queue
+    builder to refuse.
+    """
+    path = os.path.join(root, "state", "stages")
+    if not os.path.isfile(path):
+        return
+    import fcntl
+    import tempfile
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().split("\n")
+        changed = False
+        for index, line in enumerate(lines):
+            fields = line.split("\t")
+            if fields[0] == key and len(fields) > 1 and fields[1] not in ("done", ""):
+                fields[1] = "done"
+                lines[index] = "\t".join(fields)
+                changed = True
+        if not changed:
+            return
+        handle_fd, tmp = tempfile.mkstemp(prefix=".kv.", dir=os.path.dirname(path))
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as out:
+            out.write("\n".join(lines))
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        os.replace(tmp, path)

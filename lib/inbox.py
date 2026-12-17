@@ -378,7 +378,11 @@ def finding_body(rid: str, n: int, *, bounded=False) -> str:
 # ---------------------------------------------------------------- status ---
 
 def _week() -> str:
-    return subprocess.run(["date", "+%G-%V"], capture_output=True, text=True).stdout.strip()
+    # The label a run stamps on its log rows; lib/week.py is the one definition.
+    out = subprocess.run([SYSTEM_PYTHON, os.path.join(HERE, "week.py"), "label",
+                          os.environ.get("MEUTE_MANIFEST") or _manifest()],
+                         capture_output=True, text=True).stdout.strip()
+    return out or subprocess.run(["date", "+%G-%V"], capture_output=True, text=True).stdout.strip()
 
 
 def load_status() -> dict:

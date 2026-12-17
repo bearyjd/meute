@@ -54,7 +54,7 @@ timer_state() {
 # reporting it as one sends you to a remedy that errors out.
 linger_state() {
   local v
-  v="$(loginctl show-user "$USER" --property=Linger --value 2>/dev/null)" || { printf 'unknown\n'; return 0; }
+  v="$(loginctl show-user "${USER:-$(id -un 2>/dev/null || echo unknown)}" --property=Linger --value 2>/dev/null)" || { printf 'unknown\n'; return 0; }
   case "$v" in yes|no) printf '%s\n' "$v" ;; *) printf 'unknown\n' ;; esac
 }
 
@@ -309,9 +309,9 @@ UNIT
 
   case "$(linger_state)" in
     yes) : ;;
-    no)  note "WARNING: lingering is off - run 'loginctl enable-linger $USER' or timers only fire while you are logged in" ;;
+    no)  note "WARNING: lingering is off - run 'loginctl enable-linger ${USER:-$(id -un 2>/dev/null || echo unknown)}' or timers only fire while you are logged in" ;;
     *)   note "WARNING: cannot tell whether lingering is on - no system bus reachable from here (a container?)"
-         note "         check on the host with:  loginctl show-user $USER --property=Linger" ;;
+         note "         check on the host with:  loginctl show-user ${USER:-$(id -un 2>/dev/null || echo unknown)} --property=Linger" ;;
   esac
 
   (( ${#inert[@]} == 0 )) || \

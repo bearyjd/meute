@@ -96,7 +96,9 @@ pulls `timers.target.wants` in. Until then the slot is dead.
 **Being told when it stops.** `./bin/meute health` prints one line per reason
 the fleet may have stopped and exits 1 if there is any: no `state/log` line
 within twice the daily cadence, no `status=ok` for 3 days, 3 errors in a row,
-an automatic (rate-limit) hold, the run lock held by a live run past the unit's
+an automatic (rate-limit) hold, a claude run refused with an `api 401` in the last 3 days
+(one line per runtime, naming the engine and the re-auth command, cleared by a later
+`status=ok` run), the run lock held by a live run past the unit's
 timeout, a timer not armed or lingering off, `state/` under `policy.min_free_mb`,
 leftovers of killed runs, a quota snapshot over a day old, a policy override in
 force, and, with a `scan:` section, the
@@ -146,7 +148,7 @@ every run with `the 'claude' CLI is not on PATH`. `doctor` prints a block you ca
 paste, along these lines:
 
 ```cron
-PATH=/home/you/.local/bin:/home/you/.npm-global/bin:/usr/bin:/bin
+PATH=/path/to/bin:/path/to/npm-global/bin:/usr/bin:/bin
 17 3 * * *   cd /path/to/meute && ./bin/run.sh daily  >> state/cron.log 2>&1
 41 4 * * 6   cd /path/to/meute && ./bin/run.sh weekly >> state/cron.log 2>&1
 ```
@@ -671,6 +673,7 @@ the inbox is the same thing with a cursor:
 ./bin/meute dismiss <id> -f <n> -r <reason> [-m why]
 ./bin/meute resolve <id> -f <n> -m "fixed in PR #12"
 
+./bin/meute pressure                 # PRP-002 section 0: is review or quota the constraint? (read-only, no model call)
 ./bin/meute tui                      # the inbox in the terminal
 ./bin/meute web                      # the web inbox + Run tab in a browser, loopback only
 ```
@@ -716,8 +719,18 @@ both commands behave exactly as before, except that `--expected-revision` or
 A run selection records that operator `O` wants manifest task `R/T` run in a
 slot. **Staging starts nothing**: it does not run, queue or schedule the task,
 it never touches `state/plan-queue.json`, the cursor, the log, the hold or any
-lock, and `bin/run.sh` never reads selections. Starting one is a later
-roadmap step.
+lock, and `bin/run.sh` never reads selections. Starting a staged
+selection is done by a managed run (see the web Run tab below), not by this
+command. **Start managed run** needs `meute web --managed-credentials FILE` and
+an operator token with the read and start scopes; without them the ordinary Go
+button runs the existing plan queue and leaves the selection unconsumed. A
+managed start also refuses a selection that:
+
+- was staged by a different operator than the token's;
+- was staged with `--product-task`;
+- is for a task whose runtime is not `host` (container tasks);
+- has expired or been cancelled, or whose manifest, policy or task template
+  changed since it was staged.
 
 `stage` is refused with `writes-disabled` unless `state/fleet-writes.enabled`
 is a passing owner record (the same default-off gate as the other receipt
@@ -774,6 +787,9 @@ work:
 3. **Enqueue** -- stages only the ticked repos, *adding* them to any staged
    queue (`--append`), so unattempted work and completion marks survive. A
    repo the CLI refuses is named in the notice; the others are still staged.
+   To list a GitHub account's repositories in the project selector, start the
+   server with `meute web --gh-account LOGIN`; a repository can be ticked only
+   when the last plan scan found a local checkout of it.
 4. **Start** (after a confirm click) -- Go runs the daily slot, then the weekly
    slot, for the staged items only (staged read-only tasks are mostly
    weekly-only; repos.yaml lists at least one read-only task for both slots), one
@@ -783,6 +799,12 @@ work:
    item finish.
 5. **Progress** -- the page polls the run status (current item, done/remaining,
    recent outcomes).
+   A read-only line above it shows the weekly ceiling, what is spent, what is left, the
+   reset day and whether an override is in force, labelled "own estimate, not an
+   invoice". After a run stopped on the weekly ceiling it reads "weekly budget spent,
+   resets DAY". The page cannot change the budget: there is no write route behind the
+   line (`GET /api/budget` only, behind the page token, cached for a few seconds, and
+   never logged). Change the ceiling with `meute budget set`.
 
 Resolve and Dismiss on the inbox tab are durable decisions: the page sends
 the same transaction as `meute resolve|dismiss --request-key` (above), under the
@@ -995,23 +1017,58 @@ Declare a ceiling in the manifest and it applies with no environment at all:
 
 ```yaml
 policy:
-  weekly_cost_usd: 15.0     # or weekly_runs: 20 — one or the other
+  weekly_cost_usd: AMOUNT  # or weekly_runs: COUNT — one or the other
 ```
 
-Observed cost per run, so you can calibrate rather than guess — it scales with
-repo size far more than with task type:
+`AMOUNT` and `COUNT` are placeholders: put your own number there.
 
-| Repo | Files | Task | Cost | Turns |
-|---|---|---|---|---|
-| veille-finance | 124 | lint-sweep | $0.17 | 12 |
-| immich-journal | 79 | audit-security | $0.36 | 18 |
-| bascule-bluetooth | 201 | audit-security | $1.29 | 47 |
-| immich-journal | 79 | draft-ticket (opus) | $2.60 | 56 |
-
-Seven daily audits across mid-sized repos is comfortably $6–9, so a ceiling
+Cost per run scales with repo size far more than with task type, so a ceiling
 calibrated on your smallest repo will trip mid-week. `meute status` shows the
 week's burn against the ceiling. The floor does not apply here: the ceiling is
 already meute's allocation, so exhausted means 0 and 0 is what stops it.
+
+`meute budget set --weekly-cost AMOUNT` (or `--weekly-runs COUNT`) writes the ceiling
+for you. With no `repos.local.yaml` yet it creates one as a copy of `repos.yaml`
+(owner-only, gitignored) and puts the ceiling in it; `repos.yaml` is never written. An
+existing `repos.local.yaml` is edited in place and the old one is kept as
+`repos.local.yaml.bak`. `MEUTE_MANIFEST` pointing at `repos.yaml` is still refused.
+
+#### When the budget week resets
+
+By default the "week" is the ISO week (`%G-%V`) of the host's local date: it
+turns over Monday 00:00. To reset at another moment, name it in the manifest:
+
+```yaml
+policy:
+  week_reset: "mon 15:00 America/New_York"   # <weekday> <24h HH:MM> <IANA zone>
+```
+
+The window starts at that wall-clock moment in that zone and lasts to the same
+moment a week later, so a DST change makes one window an hour shorter or longer
+and never moves the reset. A reset time that a spring-forward skips happens at
+the first instant after the gap. Anything that is not a weekday, a 24-hour time
+and a known zone is refused with a `policy.week_reset` error, by every command
+and by the self-budget adapter (which exits non-zero rather than read a full budget). With the key absent
+nothing changes: ISO week, host-local, byte-for-byte.
+
+Every reader (`meute pressure`, `meute status`, `meute budget show`, the weekly runs count, the
+self-budget gate, `contrib/quota-self-budget.sh`) takes the label from
+`lib/week.py`. The label keeps the `%G-%V` shape; under a rule it is the ISO week
+of the local date the window *started* on, so one window has one label.
+
+Under a rule, a row is in the current window when its own timestamp lies
+between the window's start and end, whatever label it carries (a row whose
+timestamp cannot be read falls back to its label). Without a rule, a row counts
+when its label is this ISO week's or when the host-local date of its timestamp
+falls in this ISO week, so removing the rule mid-week keeps the spend stamped under
+it visible. Changing the rule mid-week therefore neither hides nor double-counts
+spend: rows written earlier in the window under the ISO default still count in
+it, and rows from before the window start are never pulled in by a coinciding
+label. A run takes its label when it starts, so a run that
+crosses the reset belongs to the window it began in. `meute budget show [--json]`
+prints `window started` and `resets` (`window_start`, `resets_at`, `week_reset`
+in JSON). The reset is a manifest-only setting; `meute budget set` changes
+the ceiling alone.
 
 ### `meute policy` — an override that cannot be forgotten
 
@@ -1019,7 +1076,7 @@ To lower the floor or cap for a night without editing the manifest (and
 remembering to put it back):
 
 ```sh
-./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=50 --for 8h -r "night run"
+./bin/meute policy set quota_floor_percent=1 weekly_cost_usd=AMOUNT --for 8h -r "night run"
 ./bin/meute policy show
 ./bin/meute policy clear          # lift it early
 MEUTE_QUOTA_FLOOR=1 ./bin/run.sh daily   # one invocation, nothing written
@@ -1076,7 +1133,7 @@ what happens to it.
 
 `meute plan` takes a read-only inventory of every git checkout under a directory
 (default: this checkout's parent), compared to the manifest. Repo identity is
-`device:inode`, so `/home/<you>` and `/var/home/<you>` spellings of the same tree
+`device:inode`, so a symlinked and a real-path spelling of the same tree
 agree. Linked worktrees, submodules, repos with no commits yet, and repos whose
 git dir lives outside the scan root are skipped. The depth limit is
 `MEUTE_PLAN_MAX_DEPTH` (default 4, max 16).
@@ -1601,6 +1658,26 @@ podman secret; if it is missing the run is refused, with no fallback. Design,
 contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
 `push:` and `auto_merge:` are accepted by the manifest schema but nothing acts
 on them yet: publishing is PRP-004 phase 5, not built.
+`review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
+default, and a manifest that never sets it true behaves as before. When true, a
+tier-3 build (a `requires_specced_ticket` task on a tier that writes code) that finished ok and committed
+writes one `state/stages` row (`stage=review`, branch, base, build report,
+engine) and leaves the ticket queued instead of retiring it. No row is written
+when the build committed nothing, when its engine did not finish ok (the ticket
+is rebuilt). When the branch tip is not the commit the run made, or the row
+does not read back as written, the entry is logged as an error
+(`review-row-skipped:` or `review-row-failed:`) and the ticket stays queued;
+it is not retired. `mark-delivered` moves a retired machine ticket's row to
+`done`. Nothing reads these rows yet: the review stage is not built, and the
+runner still aborts a stage entry. So once a row exists, that ticket is not
+built again; each time the rotation reaches its stage entry the runner logs an
+aborted error for it, unless the reviewing engine (the one that did not build)
+has no readable quota or is under the floor, in which case the entry is not
+run and no abort is logged. To undo, set `review: false` and delete the
+ticket's line from `state/stages`. `review: true` is refused at validation
+unless a `tier3-review` tier exists, no `community:` entry shares the repo's
+name (rows are keyed `<name>/<ticket>`), and none of the repo's ticket ids
+contains a control character or a backslash.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are
@@ -1616,16 +1693,80 @@ the host and `-s danger-full-access` inside a container, where the container is
 the boundary, and the final message is read from `-o` rather than a JSON envelope. Set
 `MEUTE_CODEX_MODEL` to pin a model.
 
-The two differ in who can read the prompt. `claude` gets it on stdin, on the
-host and in a container (`podman run -i`), so it is not on the engine's or
-podman's command line. If `MEUTE_PODMAN` names a wrapper, it must pass stdin
-through to `podman run` unchanged: one that closes it fails the run, and one
-that reads part of it hands claude a cut-off prompt that can still look like a
-successful run. Neither that nor the default `distrobox-host-exec` route has been
-tried. `codex` still gets the prompt as an argument: while a codex run is live,
-anyone who can see that process's arguments (by default every local user; not
-one in a separate PID namespace, or under `hidepid`) can read the whole prompt,
-including the repository's `spec`, ticket notes and issue text, in `ps` or
-`/proc/<pid>/cmdline`. Under `runtime: container` it is on the
-`podman run` command line too. For either engine, the short-lived step that
+Both engines get the prompt on stdin, on the host and in a container
+(`podman run -i`), so it is not on the engine's or podman's command line. If
+`MEUTE_PODMAN` names a wrapper, it must pass stdin through to `podman run`
+unchanged: one that closes it fails the run, and one that reads part of it
+hands the engine a cut-off prompt that can still look like a successful run.
+Neither that nor the default `distrobox-host-exec` route has been tried; the
+next section is how to try it. An
+empty rendered prompt is refused rather than run. For either engine, the short-lived step that
 renders the template still takes those values as arguments.
+
+### Checking the stdin route (refs #51)
+
+Two steps, the first needs no credential. Both are the owner's to run and to
+judge: nothing here reopens or closes #51, writes a state marker, or adds a
+command.
+
+**Step 1: does the wrapper pass the prompt through?** Run from the repo root,
+with `IMAGE` exported as the `image.tag` of any pinned image on this host (the
+command stops at once if it is unset, and never overwrites it). It sends a
+fixed, synthetic prompt of about 70 KB (awkward first line, no real content)
+through the same podman the runner resolves (`MEUTE_PODMAN`, else
+`distrobox-host-exec podman` inside a container, else `podman`) with the
+runner's `run -i` flags and no network, and has the image count and hash what
+arrives. It runs `sh`, `cat`, `wc` and `sha256sum` in the image, not an engine,
+so it holds no credential.
+
+<!-- stdin-passthrough:begin -->
+```sh
+( . lib/container.sh; read -ra P <<< "$(podman_cmd)"
+  : "${IMAGE:?export IMAGE as the image.tag of a pinned image}"
+  f="$(mktemp)"; trap 'rm -f "$f"' EXIT
+  { printf -- '--not-a-flag "quoted" $(not run) `nor this`\n\n'
+    head -c 70000 /dev/zero | tr '\0' 'x'; printf '\nLAST-LINE-OF-PROMPT\n'; } > "$f"
+  want="$(wc -c < "$f") bytes sha256 $(sha256sum < "$f" | cut -d' ' -f1)"
+  rc=0
+  got="$(timeout 120 "${P[@]}" run --rm -i --detach-keys= --init --pull=never --network=none \
+    --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+    --userns=keep-id:uid=1000,gid=1000 --entrypoint sh "$IMAGE" \
+    -c 'cd /tmp && cat > p && echo "$(wc -c < p) bytes sha256 $(sha256sum < p | cut -d" " -f1)"' < "$f")" || rc=$?
+  [ "$rc" = 0 ] || { echo "podman run failed (exit $rc): no passthrough result, check IMAGE and podman"; exit 1; }
+  echo "local: $want"; echo "image: $got"
+  [ "$got" = "$want" ] && echo "wrapper passthrough ok" || { echo "wrapper passthrough FAILED"; false; } )
+```
+<!-- stdin-passthrough:end -->
+
+The two lines carry the same count and hash, and the last line printed is
+`wrapper passthrough ok`. That proves the wrapper hands the bytes through
+unchanged, at a size above a 64 KiB pipe buffer. It does not prove that
+`claude` or `codex` reads stdin to the end: it is not "stdin verified". A
+wrapper that closes stdin, or reads part of it, shows a different count or
+hash and ends in `wrapper passthrough FAILED`. If podman itself fails (for
+example the image is not on this host), it says `podman run failed` instead: that
+is not a passthrough result either way.
+
+**Step 2: does a real engine read all of it?** One real run in the pinned
+image, with the engine's credential (the claude podman secret or the codex
+volume), over a prompt of the same size whose last line is a canary the engine
+can only know by reading to the end. For example, with a throwaway read-only
+task: a template under `tasks/` that is about 70 KB of filler (a long
+HTML comment) and ends with a line that asks the engine to quote the line
+`CANARY-` followed by a random string. Enroll it in `repos.local.yaml` in both
+places ("Adding a task" above): define it under the top-level `tasks:` mapping
+(`tier: tier2`, `template: tasks/YOUR_CANARY_TASK.md`, `slots: [daily]`), and
+add its name to `YOUR_REPO`'s own `tasks:` list. A task that is defined but not
+listed under the repo is never queued, so the run below finds nothing to do.
+Then run:
+
+```sh
+./bin/run.sh daily --source manifest --repo YOUR_REPO --task YOUR_CANARY_TASK --runtime container
+```
+
+If the report quotes the canary line, the engine got the whole prompt through
+the real route. Delete the template and both entries afterwards; none belongs
+in a commit. The run itself is not scripted and is not exercised by any test.
+
+Closing #51 is a judgment you make by hand once step 2 has been run for each
+engine you rely on. Nothing in meute does it for you or reopens it.

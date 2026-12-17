@@ -213,9 +213,9 @@ def web_file(name):
         return f.read()
 
 
-def node_pure(body):
-    """Run run.js's PURE-BEGIN..PURE-END block plus `body` under node; parse stdout."""
-    js = web_file("run.js")
+def node_pure(body, name="run.js"):
+    """Run a page script's PURE-BEGIN..PURE-END block (run.js unless `name`) plus `body` under node; parse stdout."""
+    js = web_file(name)
     script = js[js.index("// PURE-BEGIN"):js.index("// PURE-END")] + body
     out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
     return json.loads(out)

@@ -7,8 +7,13 @@
 #   ENGINE_STATUS  ok | error
 #   ENGINE_DETAIL  short reason when status is error
 #   COST, TURNS    accounting for state/log, or "-" when unavailable
-#   RATE_LIMITED   1 when the provider itself declined with HTTP 429 (claude
-#                  only for now -- codex's failure shape is not yet observed)
+#   RATE_LIMITED   1 when the provider itself declined with a rate or usage
+#                  limit. claude reports an HTTP status; codex gives only
+#                  message text, matched narrowly (see extract_codex). The
+#                  codex 429 shape has NOT been observed on a live run: the
+#                  match is built from the wording in the installed binary
+#                  and the documented event stream, and awaits PRP-004's
+#                  observation week.
 #
 # Add an engine by adding a pair here and a case arm in run_entry.
 #
@@ -189,26 +194,167 @@ codex_sandbox() {
 # `git add -A`). The runtime is a parameter for the same reason -- it decides
 # the sandbox above, and it comes from the entry, never from the environment.
 #
-# The prompt is still an argument here, so it is readable in
-# /proc/<pid>/cmdline. codex appends whatever is on stdin to a prompt given
-# this way, so the caller must give it an empty one.
+# The prompt is not an argument: `codex exec` reads its instructions from
+# stdin when none is given, so (as with claude) it stays out of
+# /proc/<pid>/cmdline. The caller feeds $prompt_file on stdin. An empty prompt
+# file is refused here (return 1, empty argv) rather than run: codex would
+# wait on, or act on, an empty stdin.
 engine_argv_codex() {
   local prompt_file="$1" workdir="$2" last_message="$3" runtime="${4:-host}"
-  ENGINE_ARGV_ENGINE="codex"
+  ENGINE_ARGV_ENGINE="codex"; ENGINE_ARGV=()
+  [[ -s "$prompt_file" ]] || return 1
   local sandbox; sandbox="$(codex_sandbox "$runtime" "${WRITES_CODE:-0}")"
   ENGINE_ARGV=( codex exec --json -o "$last_message" -s "$sandbox"
                 -c approval_policy="never" --cd "$workdir" --skip-git-repo-check )
   [[ -n "${MEUTE_CODEX_MODEL:-}" ]] && ENGINE_ARGV+=( -m "${MEUTE_CODEX_MODEL}" )
-  ENGINE_ARGV+=( "$(cat "$prompt_file")" )
   return 0
 }
 
+# Whether one message is codex's usage-limit error: the provider declining
+# for a spent pool. A false positive stands the WHOLE fleet down for
+# RATE_LIMIT_HOLD, a false negative only wastes slots, so this is deliberately
+# exact: the WHOLE message, after trimming surrounding whitespace, must be one
+# of two signatures of codex-cli 0.177.0's usage-limit error (wording read out
+# of its binary, not seen on a live failure), the first optionally ending in
+# its own full stop:
+#   "You've hit your usage limit"   the error's text. The binary writes the
+#                                   apostrophe as U+2019; ASCII ' is accepted
+#                                   too.
+#   usage_limit_reached             the same error's code
+# Anything after the signature -- "; HTTP 503 ...", " - upstream 503", a
+# plan-upgrade sentence -- makes it no match: free text that merely begins
+# with the signature may say anything after it, and earlier rounds showed that
+# every prefix rule leaks. The cost is that codex's longer real wording (it
+# appends a plan and reset-time sentence) is a MISS until a live failure has
+# been captured and its full text, or a structured code, can be matched here.
+# The match is on bytes under the C locale, whatever locale the caller runs
+# in: the timer runs under C, where a bracket expression cannot hold the
+# three-byte U+2019, so the apostrophe is an alternation of byte strings.
+# Not matched on purpose: "exceeded retry limit, last status: 429" and any
+# other 429 wording (codex retries short-lived per-minute limits and overload
+# before giving up with that text, so it is not proof of a spent pool; it is
+# logged as a plain error with its detail), a bare "429", "rate limit" alone,
+# 401 and 5xx -- the same decision as extract_claude: only a spent pool stays
+# spent for hours.
+codex_is_rate_limit() {
+  local LC_ALL=C
+  local m="$1" q=$'\xe2\x80\x99'
+  m="${m#"${m%%[![:space:]]*}"}"
+  m="${m%"${m##*[![:space:]]}"}"
+  local re="^(You('|${q})ve hit your usage limit\.?|usage_limit_reached)\$"
+  [[ "$m" =~ $re ]]
+}
+
+# codex exec --json writes one JSONL event per line to stdout. Used here:
+#   turn.completed            one per turn; counted into TURNS. Its usage
+#                             (tokens) is NOT logged: codex reports no USD
+#                             figure, COST stays "-" and nothing is invented,
+#                             since the weekly budget sums cost=.
+#   turn.failed  .error.message, .message, .error (a string)   the run failed
+#   error        .message, .error.message, .error (a string)   a stream error.
+#                             Also emitted for retried, survivable failures.
+# $1 the stdout capture, $2 the stderr capture, $3 the engine's exit status.
+#
+# Status. ok needs a final message, no turn.failed, and exit status 0. With a
+# nonzero status and a final message the detail is "engine exited N" plus the
+# message of the last failure event, else the last stderr line; if the stream also ENDS on an error event, that event is
+# the failure. An error event that is not the last event, on a run that
+# exited 0 with a final message, was survived and changes nothing.
+#
+# Detail. The message of the last turn.failed/error event that has one, else
+# the last stderr line, else the fixed text. It goes through
+# engine_detail_clean like claude's.
+#
+# Hold (RATE_LIMITED). Decided on ONE event: the last of the stream's
+# turn.started/turn.completed/turn.failed/error events. All of these hold:
+#   - it is a turn.failed, or it is an error event that is the very last
+#     event of the stream on a run that exited nonzero and was not killed by
+#     the runner (timeout 124, kill 137, TERM 143: a run cut off mid-backoff
+#     proves nothing about the pool);
+#   - EVERY message field it carries passes codex_is_rate_limit, so an event
+#     whose fields disagree (a 503 on top, a quota phrase nested) is no hold.
+# So an older failure never holds once a later failure, or a later turn,
+# follows it; and stderr never holds. Lines that are not JSON are skipped.
 extract_codex() {
-  COST="-"; TURNS="-"
-  if [[ -s "$CODEX_LAST" ]]; then
-    REPORT="$(cat "$CODEX_LAST")"; ENGINE_STATUS="ok"; ENGINE_DETAIL=""; return 0
+  local out="${1:-}" err="${2:-}" rc="${3:-0}"
+  COST="-"; TURNS="-"; RATE_LIMITED=0
+  local events="" turns=0 failed_n=0 term="" detail="" hold_lines="" tail_err=""
+  local defs='
+    def fields: (if .type == "turn.failed"
+        then [(.error | objects | .message), .message, (.error | strings)]
+        else [.message, (.error | objects | .message), (.error | strings)] end)
+      | map(select(type == "string" and length > 0));
+    def fail: .type == "turn.failed" or .type == "error";'
+  if [[ -n "$out" && -r "$out" ]]; then
+    events="$(jq -R -c 'fromjson? | select(type == "object")' "$out" 2>/dev/null)" || events=""
   fi
-  REPORT=""; ENGINE_STATUS="error"; ENGINE_DETAIL="codex produced no final message"
+  if [[ -n "$events" ]]; then
+    turns="$(jq -s '[.[] | select(.type == "turn.completed")] | length' <<<"$events" 2>/dev/null)" || turns=0
+    failed_n="$(jq -s '[.[] | select(.type == "turn.failed")] | length' <<<"$events" 2>/dev/null)" || failed_n=0
+    term="$(jq -s 'last | .type == "error"' <<<"$events" 2>/dev/null)" || term=""
+    detail="$(jq -rs "$defs"' [.[] | select(fail) | fields | .[0] // empty] | last // empty' <<<"$events" 2>/dev/null)" || detail=""
+    # Line 1: the deciding event's type. Then one line per message field.
+    hold_lines="$(jq -rs "$defs"'
+      ([.[] | select(.type == "turn.started" or .type == "turn.completed" or fail)] | last) as $c
+      | if $c == null or ($c | fail | not) then empty
+        else $c.type, ($c | fields | .[] | (if test("[\u0000-\u0008\u000b-\u001f\u007f]") then "?control" else . end) | split("\n") | join(" ")) end' <<<"$events" 2>/dev/null)" || hold_lines=""
+  fi
+  # Untrusted and unbounded: cap before the redaction/cleaning path (quadratic).
+  detail="${detail:0:2048}"
+  [[ "$turns" =~ ^[0-9]+$ ]] || turns=0
+  [[ "$failed_n" =~ ^[0-9]+$ ]] || failed_n=0
+  [[ "$rc" =~ ^[0-9]+$ ]] || rc=0
+  if (( turns > 0 )); then TURNS="$turns"; fi
+  local killed=0 terminal=0
+  case "$rc" in 124|137|143) killed=1 ;; esac
+  if (( rc != 0 )) && [[ "$term" == "true" ]]; then terminal=1; fi
+  if [[ -n "$err" && -r "$err" ]]; then
+    tail_err="$(grep -v '^[[:space:]]*$' "$err" 2>/dev/null | tail -n 1)" || tail_err=""
+    tail_err="${tail_err:0:2048}"
+  fi
+
+  if [[ -s "${CODEX_LAST:-}" ]] && (( failed_n == 0 && terminal == 0 )); then
+    REPORT="$(cat "$CODEX_LAST")"
+    if (( rc == 0 )); then
+      ENGINE_STATUS="ok"; ENGINE_DETAIL=""
+      return 0
+    fi
+    ENGINE_STATUS="error"
+    # The stream's own error message, when it said one, is the better detail
+    # (a 401 the CLI reported as an event); the last stderr line is the
+    # fallback. Neither sets a hold: the run wrote its answer.
+    local why="${detail:-$tail_err}"
+    ENGINE_DETAIL="$(engine_detail_clean "engine exited ${rc}${why:+: $why}")"
+    return 1
+  fi
+
+  REPORT=""; ENGINE_STATUS="error"
+  local hold_type="" hold=0 n=0 line
+  while IFS= read -r line; do
+    if (( n == 0 )); then
+      hold_type="$line"
+    elif codex_is_rate_limit "$line"; then
+      hold=1
+    else
+      hold=0; break
+    fi
+    n=$(( n + 1 ))
+  done <<<"$hold_lines"
+  if [[ "$hold_type" == "error" ]] && (( terminal == 0 || killed == 1 )); then hold=0; fi
+  if [[ "$hold_type" != "error" && "$hold_type" != "turn.failed" ]]; then hold=0; fi
+
+  if [[ -n "$detail" ]]; then
+    if (( hold )); then
+      RATE_LIMITED=1
+      ENGINE_DETAIL="$(engine_detail_clean "rate-limited: ${detail}")"
+    else
+      ENGINE_DETAIL="$(engine_detail_clean "$detail")"
+    fi
+  elif [[ -n "$tail_err" ]]; then
+    ENGINE_DETAIL="$(engine_detail_clean "$tail_err")"
+  else
+    ENGINE_DETAIL="codex produced no final message"
+  fi
   return 1
 }
 
