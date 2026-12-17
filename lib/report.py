@@ -192,16 +192,42 @@ def one_line(text: str, limit: int) -> str:
     return cleaned
 
 
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _cut_at_heading(block: str) -> str:
+    """`block` up to the first `## ` heading line that is not inside a code fence.
+
+    A fenced snippet may hold a `## ` line (a shell comment, a markdown example)
+    that is part of the finding. If a fence never closes, nothing after it can
+    be told apart from the next section, so the plain first-heading cut applies."""
+    lines = block.split("\n")
+    fence = ""
+    for index, line in enumerate(lines):
+        opened = FENCE_RE.match(line)
+        if fence:
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
+                    and not line.strip().strip(fence[0]):
+                fence = ""
+        elif opened:
+            fence = opened.group(1)
+        elif re.match(r"##\s", line):
+            return "\n".join(lines[:index])
+    if not fence:
+        return block
+    return re.split(r"^##\s", block, maxsplit=1, flags=re.M)[0]
+
+
 def ticket_fields(finding: dict, source: str) -> dict:
     """Title and notes for a ticket promoted from `finding` of report `source`.
 
-    The body is the finding's own block, cut at the next `##` heading: the last
-    finding's block otherwise runs on into whatever section follows it, which is
-    not part of the finding. Every quoted line is prefixed with `> `, so a body
+    The body is the finding's own block, cut at the next `##` heading outside a
+    code fence: the last finding's block otherwise runs on into whatever section
+    follows it, which is not part of the finding. Every quoted line is prefixed with `> `, so a body
     that contains the closing line, or a header that looks like ours, cannot
     pass for text outside the quote.
     """
-    block = re.split(r"^##\s", finding["block"], maxsplit=1, flags=re.M)[0].strip()
+    block = _cut_at_heading(finding["block"]).strip()
     body = clean_text(block, BODY_LOOK_AHEAD).strip()
     shown = min(len(body), NOTES_BODY_CAP)
     marker = ""

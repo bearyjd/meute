@@ -49,6 +49,28 @@ class TicketNotesTest(unittest.TestCase):
     def test_following_section_is_not_copied(self):
         self.assertNotIn("private trailing section", notes_for("body"))
 
+    def test_heading_line_inside_a_code_fence_is_kept(self):
+        notes = notes_for("Exploit:\n```sh\n## step one\ncurl x\n```\nFix: do X")
+        self.assertIn("> ## step one", notes)
+        self.assertIn("> Fix: do X", notes)
+        self.assertNotIn("private trailing section", notes)
+
+    def test_tilde_and_longer_fences_and_inner_shorter_fence(self):
+        notes = notes_for("~~~\n## a\n~~~\n````md\n```\n## b\n```\n## c\n````\nafter")
+        for kept in ("> ## a", "> ## b", "> ## c", "> after"):
+            self.assertIn(kept, notes)
+        self.assertNotIn("private trailing section", notes)
+
+    def test_heading_after_a_closed_fence_still_ends_the_body(self):
+        notes = notes_for("```\ncode\n```\nafter fence")
+        self.assertIn("> after fence", notes)
+        self.assertNotIn("private trailing section", notes)
+
+    def test_unclosed_fence_still_stops_at_the_next_heading(self):
+        notes = notes_for("```sh\ncurl x")
+        self.assertIn("> curl x", notes)
+        self.assertNotIn("private trailing section", notes)
+
     def test_short_body_has_no_truncation_marker(self):
         self.assertNotIn("[truncated", notes_for("x" * (report.NOTES_BODY_CAP - 100)))
 
