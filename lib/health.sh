@@ -110,6 +110,42 @@ health_check_log() {
     || printf '%s consecutive runs ended in error (see: tail state/log)\n' "$errors"
 }
 
+# A claude run the provider refused as unauthenticated: the adapter writes
+# `detail=api 401: ...` on a status=error row (extract_claude, lib/engines.sh),
+# with engine= and runtime= beside it. One line per engine and runtime, never
+# per repository, and no repository name in it. Only rows inside the window
+# health_check_log already uses for "no successful run" count, and a later
+# status=ok row of the same engine and runtime clears it. Claude only: codex's
+# wording for a refused credential is not verified, so it has no line.
+health_check_auth() {
+  [[ -s "$LOG_FILE" ]] || return 0
+  local now t engine runtime fix
+  now="$(now_epoch)"
+  while IFS=$'\t' read -r t engine runtime; do
+    t="$(_health_epoch "$t")"
+    [[ -n "$t" ]] && (( now - t <= HEALTH_OK_MAX_SECONDS )) || continue
+    case "$runtime" in
+      host) fix="claude auth login" ;;
+      container) fix="just auth-login claude (in Atelier)" ;;
+      *) continue ;;
+    esac
+    printf '%s runs on the %s runtime were refused with an api 401 (authentication failed); re-authenticate with: %s\n' \
+      "$engine" "$runtime" "$fix"
+  done < <(awk -F'\t' '
+      { st = ""; en = ""; rt = ""; hit = 0
+        for (i = 1; i <= NF; i++) {
+          if ($i == "status=ok") st = "ok"
+          else if ($i == "status=error") st = "error"
+          else if ($i == "engine=claude") en = "claude"
+          else if (index($i, "runtime=") == 1) rt = substr($i, 9)
+          else if (index($i, "detail=api 401:") == 1) hit = 1
+        }
+        if (en == "") next
+        if (st == "ok") delete seen[en "\t" rt]
+        else if (st == "error" && hit) seen[en "\t" rt] = $1 }
+      END { for (k in seen) printf "%s\t%s\n", seen[k], k }' "$LOG_FILE" | sort -k2,3)
+}
+
 health_check_hold() {
   hold_active || return 0
   [[ "$HOLD_REASON" == auto:* ]] || return 0   # a pause the owner set is not news
@@ -220,6 +256,7 @@ health_problems() {
   fleet_load_policy >/dev/null 2>&1 || true
   health_check_log
   health_check_hold
+  health_check_auth
   health_check_lock
   health_check_timers
   health_check_disk

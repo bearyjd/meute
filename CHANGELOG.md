@@ -12,6 +12,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## [Unreleased]
 
 ### Added
+- `meute health` (and its alert text) names a claude authentication failure: when a `status=error` row of the last 3 days carries `detail=api 401:`, one line per runtime says the engine, the runtime and the re-auth command (`claude auth login` on the host, `just auth-login claude` in Atelier for a container), with no repository name. A later `status=ok` row of the same engine and runtime clears it. Claude only; codex has no line. Exit codes and other alerts are unchanged.
 - `lib/publish.sh` (PRP-004 phase 5, #109; sourced, called from nowhere, inert): pushes a finished branch to its own repo and opens a DRAFT PR, then records a `state/prs` row. Create-only push from a scratch repo with every caller `GIT_*` variable dropped, `gh` pinned to github.com, the PR read back (repo, draft, branch, base, commit, url) both before and after the one checks snapshot so the recorded snapshot belongs to the recorded commit, one publish at a time per ledger, and no row on any failure. Never merges. Also makes `_kv_set_row` fail instead of installing a partial ledger. Not exercised against real GitHub.
 - `meute web --gh-account LOGIN`: a project selector in the Run tab that lists that
   account's repositories (own and organisation, no forks or archived) and stages the

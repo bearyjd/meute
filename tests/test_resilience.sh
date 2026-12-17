@@ -2819,6 +2819,60 @@ PY
   [[ "$rc" != 0 ]] && ok "health: alert_cmd cannot be set by a policy override" || bad "health: alert_cmd cannot be set by a policy override" "exit 0"
   rm -f "$state/policy-override"
 
+  # An api 401 in the log: one line per engine and runtime, naming the engine,
+  # the runtime and the re-auth command, never a repository.
+  _h401() {   # <epoch> <status> <engine> <runtime> <detail>
+    printf '%s\tweek=x\tslot=daily\tstatus=%s\tkind=run\trepo=zorblax-secret\ttask=t\tengine=%s\tcode=failed\tdur=1s\truntime=%s\timage=-\tstage=-\tpr=-\tdetail=%s\n' \
+      "$(date -d "@$1" --iso-8601=seconds)" "$2" "$3" "$4" "$5" >> "$state/log"
+  }
+  _hreset; _h401 $(( now - 7200 )) error claude host "api 401: invalid credentials"
+  _hcase "an api 401 from claude on the host" "claude runs on the host runtime were refused with an api 401" 
+  has "health: ...names the re-auth command" "$out" "re-authenticate with: claude auth login"
+  hasnt "health: ...and no repository" "$out" "zorblax"
+  _hreset; _h401 $(( now - 7200 )) error claude container "api 401: invalid credentials"
+  _hcase "an api 401 from claude in a container" "claude runs on the container runtime were refused" 
+  has "health: ...names the container re-auth command" "$out" "just auth-login claude"
+  _hreset
+  for v in 7200 5400 3900; do _h401 $(( now - v )) error claude host "api 401: invalid credentials"; done
+  _h401 $(( now - 3000 )) error claude container "api 401: invalid credentials"
+  out="$("${H[@]}" "$root/bin/meute" health 2>/dev/null)"
+  is "health: three 401s on one runtime are one line (not per run or repo)" "$(grep -c 'api 401' <<< "$out")" "2"
+  # Negatives: wording, engine, status, age, and a later success.
+  for v in "api 4010: x" "api 429: rate-limited" "api 500: x" "cli error: api 401: x" "rate-limited: api 401"; do
+    _hreset; _h401 $(( now - 7200 )) error claude host "$v"
+    out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+    is "health: a claude error reading '$v' is no auth line" "$rc:$out" "0:"
+  done
+  _hreset; _h401 $(( now - 7200 )) error codex host "api 401: x"
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health: a codex row gets no auth line" "$rc:$out" "0:"
+  _hreset; _h401 $(( now - 7200 )) skipped claude host "api 401: x"
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health: a row that is not status=error gets none" "$rc:$out" "0:"
+  _hreset; _h401 $(( now - 7200 )) error claude - "api 401: x"
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health: a row with no runtime gets none" "$rc:$out" "0:"
+  _hreset; : > "$state/log"; _h401 $(( now - 3 * 86400 - 600 )) error claude host "api 401: x"; _health_log "$state/log" $(( now - 3600 )) ok
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health: a 401 older than the 3-day window gets none" "$rc:$out" "0:"
+  _hreset; _h401 $(( now - 7200 )) error claude host "api 401: x"; _h401 $(( now - 1800 )) ok claude host ""
+  out="$("${H[@]}" "$root/bin/meute" health 2>&1)"; rc=$?
+  is "health: a later success of that engine and runtime clears it" "$rc:$out" "0:"
+  _hreset; _h401 $(( now - 7200 )) error claude host "api 401: x"; _h401 $(( now - 1800 )) ok claude container ""
+  has "health: ...a success on another runtime does not" "$("${H[@]}" "$root/bin/meute" health 2>&1)" "claude auth login"
+  # Alert: the same text goes to alert_cmd, once, and names no repository.
+  _hreset; rm -f "$root/alert.txt"; _h401 $(( now - 7200 )) error claude host "api 401: x"
+  "${H[@]}" "$root/bin/meute" health --alert >/dev/null 2>&1; rc=$?
+  has   "health --alert: an api 401 is sent" "$(cat "$root/alert.txt" 2>/dev/null)" "claude auth login"
+  hasnt "health --alert: ...without a repository" "$(cat "$root/alert.txt" 2>/dev/null)" "zorblax"
+  is    "health --alert: ...and still exits 1" "$rc" "1"
+  rm -f "$root/alert.txt"
+  _h401 $(( now - 600 )) error claude host "api 401: x"
+  "${H[@]}" MEUTE_NOW=$(( now + 3600 )) "$root/bin/meute" health --alert >/dev/null 2>&1
+  [[ ! -e "$root/alert.txt" ]] && ok "health --alert: another 401 an hour later is not sent again" \
+    || bad "health --alert: another 401 an hour later is not sent again" "$(cat "$root/alert.txt")"
+  rm -f "$root/alert.txt" "$state/health-alerted"
+
   # install-timers: the hourly health timer, the alert unit, OnFailure on both run units.
   local unit="$root/cfg/systemd/user"
   "${H[@]}" "$root/bin/meute" install-timers >/dev/null 2>&1

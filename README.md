@@ -96,7 +96,9 @@ pulls `timers.target.wants` in. Until then the slot is dead.
 **Being told when it stops.** `./bin/meute health` prints one line per reason
 the fleet may have stopped and exits 1 if there is any: no `state/log` line
 within twice the daily cadence, no `status=ok` for 3 days, 3 errors in a row,
-an automatic (rate-limit) hold, the run lock held by a live run past the unit's
+an automatic (rate-limit) hold, a claude run refused with an `api 401` in the last 3 days
+(one line per runtime, naming the engine and the re-auth command, cleared by a later
+`status=ok` run), the run lock held by a live run past the unit's
 timeout, a timer not armed or lingering off, `state/` under `policy.min_free_mb`,
 leftovers of killed runs, a quota snapshot over a day old, a policy override in
 force, and, with a `scan:` section, the
