@@ -59,6 +59,7 @@ source "$REPO/tests/test_stages_write.sh"
 source "$REPO/tests/test_publish.sh"
 source "$REPO/tests/test_engines_codex.sh"
 source "$REPO/tests/test_codex_stdin.sh"
+source "$REPO/tests/test_stdin_check.sh"
 
 meute() { "$FIXTURE/bin/meute" "$@"; }
 report() { python3 "$REPO/lib/report.py" "$@"; }
@@ -6868,6 +6869,8 @@ test_p4_doctor_containers
 test_p2_container_argv
 test_p2_engine_argv
 test_codex_prompt_stdin
+test_stdin_passthrough_check
+test_stdin_canary_enrollment
 test_p2_scratch_clone
 test_p2_scratch_import
 test_p2_fail_closed
