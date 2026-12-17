@@ -1354,21 +1354,30 @@ finds something, one command turns it into the `specced: true` ticket that tier 
 is allowed to fix. It refuses when the tier-3 in-flight cap is already reached.
 
 The ticket's `notes` carry the finding's own text (its block in the report, up to
-the next `##` heading), so the build agent gets what the report says and not a
-pointer to it. No model call is made. The copy is cleaned: control characters and
-invisible format characters (bidirectional overrides, zero-width characters, the
-tag block) are removed, credential shapes are redacted (the same filter as
-reports), and `{{` / `}}` are broken so the text cannot name a template variable.
-Every copied line is prefixed with `> ` and the notes end with a closing line of
-their own, so a finding cannot fake the end of the quote. The body is capped at
-4000 characters (`NOTES_BODY_CAP` in `lib/report.py`), and only its first 8000
-are read before cleaning, so one huge finding cannot stall the command; a longer
-finding is cut and ends with a `[truncated: ...]` line, and a run of more than
-8000 characters with no whitespace in it is dropped. The title, the location
-and the report name that head the notes are cut to 200, 300 and 200 characters
-and folded onto one line. Promoting a finding that is already promoted prints its
-ticket id and writes nothing. Tickets written before this change keep their old
-one-line notes.
+the first line that starts with `## `), so the build agent gets what the report
+says and not a pointer to it. The cut is plain on purpose: a `## ` line inside a
+fenced code block in a finding ends the copy early, because telling it from a real
+heading would need fence tracking, and an unclosed fence would then let the next
+report section into the ticket. It errs on the side of copying less. No model call
+is made. The copy is cleaned: control characters and invisible format characters
+(bidirectional overrides, zero-width characters, the tag block) are removed,
+credential shapes are redacted (the same filter as reports), and `{{` / `}}` are
+broken so the text cannot name a template variable. Every copied line is prefixed
+with `> ` and the notes end with a closing line of their own, so a finding cannot
+fake the end of the quote. The body is capped at 4000 characters (`NOTES_BODY_CAP`
+in `lib/report.py`), and only its first 8000 are read before cleaning, so one huge
+finding cannot stall the command; a longer finding is cut and ends with a
+`[truncated: ...]` line (it gives the full cleaned length when the body was short
+enough to clean whole, and says only how much was kept otherwise), and a run of
+more than 8000 characters with no whitespace in it is dropped. The title, the
+location and the report name that head the notes are cleaned, folded onto one
+line and cut to 200, 300 and 200 characters (a longer one ends in `...`; with no
+whitespace in it, it is cut hard). A `-t` title gets the same cleaning; when the
+title is empty after cleaning, the ticket is titled `Finding N`. Promoting a
+finding that is already promoted prints its ticket id and writes nothing; that
+check reads the finding's row in `state/reports`, so it holds only while that row
+exists (a dismissed or reset finding can be promoted again). Tickets written
+before this change keep their old one-line notes.
 
 ### Validate feature readiness
 

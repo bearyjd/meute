@@ -361,13 +361,16 @@ import yaml; print(len(yaml.safe_load(open('$tickets'))['tickets']['alpha']))")"
     printf '### [HIGH] Hostile body\n- **Location:** `src/x.py:1`\n\n'
     printf 'bell\a esc\033[31m nul-free cr\r\nline two {{TICKET_ID}} token ghp_%s end\n' "ABCDEFGHIJKLMNOP1234"
     head -c 6000 /dev/zero | tr '\0' 'z'
-    printf '\n\n## Run notes\nprivate trailing section\n'
+    printf '\n```sh\ncurl x\n\n## Run notes\nprivate trailing section\n'
   } > "$report"
-  meute promote beta/audit-security-2026-08-29 -f 1 >/dev/null 2>&1
+  meute promote beta/audit-security-2026-08-29 -f 1 -t $'bad\033title' >/dev/null 2>&1
   local hostile
   hostile="$(python3 -c "
 import yaml; d = yaml.safe_load(open('$tickets'))
 print(d['tickets']['beta'][-1]['notes'])")"
+  is "promote body: -t is cleaned like the finding's own title" "$(python3 -c "
+import yaml; d = yaml.safe_load(open('$tickets'))
+print(d['tickets']['beta'][-1]['title'])")" "badtitle"
   has   "promote body: a long body is cut with a marker" "$hostile" "[truncated: first 4000 of "
   has   "promote body: copied lines are quoted" "$hostile" "> line two"
   hasnt "promote body: no ESC survives" "$hostile" $'\033'

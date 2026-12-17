@@ -49,33 +49,31 @@ class TicketNotesTest(unittest.TestCase):
     def test_following_section_is_not_copied(self):
         self.assertNotIn("private trailing section", notes_for("body"))
 
-    def test_heading_line_inside_a_code_fence_is_kept(self):
-        notes = notes_for("Exploit:\n```sh\n## step one\ncurl x\n```\nFix: do X")
-        self.assertIn("> ## step one", notes)
-        self.assertIn("> Fix: do X", notes)
-        self.assertNotIn("private trailing section", notes)
+    def test_unclosed_fence_never_leaks_a_later_section(self):
+        for opener in ("```sh", "````", "~~~", "~~~~md", "   ```", "```", "``` ", "```````"):
+            with self.subTest(opener=opener):
+                notes = notes_for(f"Exploit:\n{opener}\ncurl x")
+                self.assertIn("> curl x", notes)
+                self.assertNotIn("private trailing section", notes)
+                self.assertNotIn("Run notes", notes)
 
-    def test_tilde_and_longer_fences_and_inner_shorter_fence(self):
-        notes = notes_for("~~~\n## a\n~~~\n````md\n```\n## b\n```\n## c\n````\nafter")
-        for kept in ("> ## a", "> ## b", "> ## c", "> after"):
-            self.assertIn(kept, notes)
-        self.assertNotIn("private trailing section", notes)
+    def test_fence_closed_or_nested_never_leaks_a_later_section(self):
+        for body in ("```\ncode\n```\nafter", "~~~\n~~~\n```\n```\nx",
+                     "````md\n```\nin\n```\n````", "```\n## in fence\n```"):
+            with self.subTest(body=body):
+                self.assertNotIn("private trailing section", notes_for(body))
 
-    def test_heading_after_a_closed_fence_still_ends_the_body(self):
-        notes = notes_for("```\ncode\n```\nafter fence")
-        self.assertIn("> after fence", notes)
-        self.assertNotIn("private trailing section", notes)
-
-    def test_unclosed_fence_still_stops_at_the_next_heading(self):
-        notes = notes_for("```sh\ncurl x")
-        self.assertIn("> curl x", notes)
-        self.assertNotIn("private trailing section", notes)
+    def test_heading_line_inside_a_fence_ends_the_copy_early(self):
+        notes = notes_for("before\n```sh\n## step one\ncurl x\n```\nafter")
+        self.assertIn("> before", notes)
+        self.assertNotIn("step one", notes)
+        self.assertNotIn("> after", notes)
 
     def test_short_body_has_no_truncation_marker(self):
         self.assertNotIn("[truncated", notes_for("x" * (report.NOTES_BODY_CAP - 100)))
 
     def test_long_body_is_capped_and_marked(self):
-        notes = notes_for("y " * (report.NOTES_BODY_CAP * 3))
+        notes = notes_for("y " * (report.NOTES_BODY_CAP * 3 // 4))
         self.assertIn("[truncated: first %d of " % report.NOTES_BODY_CAP, notes)
         self.assertLessEqual(notes.count("y"), report.NOTES_BODY_CAP)
         self.assertTrue(notes.endswith("[end of quoted finding]"))
@@ -112,6 +110,33 @@ class TicketNotesTest(unittest.TestCase):
     def test_title_is_cleaned(self):
         fields = report.ticket_fields(finding("b", title="bad\x1btitle"), "s")
         self.assertEqual(fields["title"], "badtitle")
+
+    def test_empty_cleaned_title_falls_back_to_the_finding_number(self):
+        for title in ("\x1b\u200b", "\u2028", ""):
+            entry = dict(finding("b"), title=title)
+            self.assertEqual(report.ticket_fields(entry, "s")["title"], "Finding 1")
+            self.assertEqual(report.ticket_fields(entry, "s", "\x1b")["title"], "Finding 1")
+
+    def test_operator_title_is_cleaned_like_the_finding_title(self):
+        fields = report.ticket_fields(finding("b"), "s", "my\x1b\ntitle\u202e")
+        self.assertEqual(fields["title"], "my title")
+        long_title = report.ticket_fields(finding("b"), "s", "x" * 5000)["title"]
+        self.assertEqual(long_title, "x" * report.TITLE_CAP + "...")
+
+    def test_operator_title_empty_after_cleaning_uses_the_finding_title(self):
+        self.assertEqual(report.ticket_fields(finding("b"), "s", "\x1b")["title"], "Title")
+        self.assertEqual(report.ticket_fields(finding("b"), "s", "")["title"], "Title")
+
+    def test_truncation_marker_numbers_share_a_unit(self):
+        body = "word " * 1000
+        notes = notes_for(body)
+        cleaned = report.clean_text(report._cut_at_heading(finding(body)["block"]), 10 ** 6).strip()
+        self.assertIn("[truncated: first %d of %d characters" % (report.NOTES_BODY_CAP, len(cleaned)), notes)
+
+    def test_marker_for_a_body_past_the_look_ahead_claims_no_total(self):
+        notes = notes_for("y " * report.BODY_LOOK_AHEAD)
+        self.assertIn("[truncated: first %d characters; the rest" % report.NOTES_BODY_CAP, notes)
+        self.assertNotIn(" of ", notes.split("[truncated")[1].split("]")[0])
 
     def test_notes_round_trip_through_yaml(self):
         import yaml
@@ -171,6 +196,20 @@ class BoundedWorkTest(unittest.TestCase):
         self.assertLess(took, 5)
         self.assertLess(len(fields["notes"]), report.NOTES_BODY_CAP + 1000)
 
+    def test_an_unbroken_title_and_location_are_hard_cut_not_dropped(self):
+        for size in (report.LOCATION_CAP + 1, 5000, 300000):
+            fields = report.ticket_fields(
+                finding("b", title="T" * size, location="L" * size), "alpha/r")
+            self.assertEqual(fields["title"], "T" * report.TITLE_CAP + "...")
+            self.assertIn("at " + "L" * report.LOCATION_CAP + ".... Promoted", fields["notes"])
+
+    def test_a_credential_at_the_edge_of_an_unbroken_title_is_not_left_partly_visible(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+        for pad in range(report.TITLE_CAP - 30, 2 * report.TITLE_CAP + 5):
+            title = "w" * pad + "=" + token + "tail"
+            shown = report.one_line(title, report.TITLE_CAP)
+            self.assertNotIn("ghp_A1b2", shown)
+
     def test_a_long_report_name_is_capped(self):
         fields = report.ticket_fields(finding("b"), "s" * 5000)
         self.assertLess(len(fields["notes"].split("\n")[0]), 600)
@@ -213,6 +252,8 @@ class TicketCommandTest(unittest.TestCase):
             fields = json.loads(done.stdout)
             self.assertEqual(fields["title"], "T")
             self.assertIn("the body", fields["notes"])
+            titled = json.loads(self.run_cli("ticket", path, "1", "alpha/r", "chosen").stdout)
+            self.assertEqual(titled["title"], "chosen")
             missing = self.run_cli("ticket", path, "9", "alpha/r")
             self.assertEqual(missing.returncode, 2)
 

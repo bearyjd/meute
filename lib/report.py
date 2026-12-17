@@ -10,9 +10,10 @@ Subcommands
     meta     <path>   -- front-matter as a JSON object
     summary  <path>   -- one-line digest for a list view
     findings <path>   -- JSON list of findings, for `meute promote` to index into
-    ticket   <path> <n> <id>
+    ticket   <path> <n> <id> [title]
                       -- JSON {title, notes} for the ticket `meute promote`
-                         writes from finding <n>; notes carry the finding body
+                         writes from finding <n>; notes carry the finding body,
+                         the title is [title] when it is not empty after cleaning
 """
 
 from __future__ import annotations
@@ -185,54 +186,52 @@ def clean_text(text: str, limit: int) -> str:
 def one_line(text: str, limit: int) -> str:
     """`text` cleaned, folded onto one line and cut to `limit` characters, with
     `...` where it was cut. For a title, a location or a report name: anything
-    that goes into a header line and so must not carry a line break or run on."""
-    cleaned = " ".join(clean_text(text, limit).split())
-    if len(text) > limit or len(cleaned) > limit:
+    that goes into a header line and so must not carry a line break or run on.
+
+    Works on a window of twice `limit`, which keeps the redaction filter's work
+    small. Text with no whitespace in it is cut hard at `limit` rather than
+    dropped. When the window itself ended the text, its last run of characters
+    may be the head of a longer credential, so that run is dropped before the cut.
+    """
+    window = text[:2 * limit]
+    cleaned = " ".join(clean_text(window, len(window)).split())
+    cut = len(window) < len(text)
+    if cut and len(cleaned) <= limit:
+        cleaned = cleaned.rpartition(" ")[0]
+    if cut or len(cleaned) > limit:
         cleaned = cleaned[:limit].rstrip() + "..."
     return cleaned
 
 
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-
-
 def _cut_at_heading(block: str) -> str:
-    """`block` up to the first `## ` heading line that is not inside a code fence.
+    """`block` up to the first line that starts with `## `.
 
-    A fenced snippet may hold a `## ` line (a shell comment, a markdown example)
-    that is part of the finding. If a fence never closes, nothing after it can
-    be told apart from the next section, so the plain first-heading cut applies."""
-    lines = block.split("\n")
-    fence = ""
-    for index, line in enumerate(lines):
-        opened = FENCE_RE.match(line)
-        if fence:
-            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence) \
-                    and not line.strip().strip(fence[0]):
-                fence = ""
-        elif opened:
-            fence = opened.group(1)
-        elif re.match(r"##\s", line):
-            return "\n".join(lines[:index])
-    if not fence:
-        return block
+    Plain on purpose: telling a heading from a `## ` line inside a code fence
+    needs fence tracking, and an unclosed fence defeats it and lets later report
+    sections into the ticket. A fenced `## ` line therefore ends the copy early,
+    which errs on the side of copying less."""
     return re.split(r"^##\s", block, maxsplit=1, flags=re.M)[0]
 
 
-def ticket_fields(finding: dict, source: str) -> dict:
+def ticket_fields(finding: dict, source: str, title: str = "") -> dict:
     """Title and notes for a ticket promoted from `finding` of report `source`.
 
-    The body is the finding's own block, cut at the next `##` heading outside a
-    code fence: the last finding's block otherwise runs on into whatever section
-    follows it, which is not part of the finding. Every quoted line is prefixed with `> `, so a body
-    that contains the closing line, or a header that looks like ours, cannot
-    pass for text outside the quote.
+    `title` is the operator's override, cleaned like the finding's own; when
+    neither leaves anything, the title is `Finding N`. The body is the finding's
+    own block, cut at the next `## ` heading: the last finding's block otherwise
+    runs on into whatever section follows it, which is not part of the finding.
+    Every quoted line is prefixed with `> `, so a body that contains the closing
+    line, or a header that looks like ours, cannot pass for text outside the quote.
     """
     block = _cut_at_heading(finding["block"]).strip()
     body = clean_text(block, BODY_LOOK_AHEAD).strip()
-    shown = min(len(body), NOTES_BODY_CAP)
     marker = ""
-    if len(block) > BODY_LOOK_AHEAD or len(body) > NOTES_BODY_CAP:
-        marker = (f"\n[truncated: first {shown} of {len(block)} characters; "
+    if len(block) > BODY_LOOK_AHEAD:
+        # Only a prefix was cleaned, so the whole body's length is not known.
+        marker = (f"\n[truncated: first {NOTES_BODY_CAP} characters; "
+                  "the rest is in the report]")
+    elif len(body) > NOTES_BODY_CAP:
+        marker = (f"\n[truncated: first {NOTES_BODY_CAP} of {len(body)} characters; "
                   "the rest is in the report]")
     body = body[:NOTES_BODY_CAP].rstrip()
     quoted = "\n".join(f"> {line}".rstrip() for line in body.split("\n"))
@@ -243,7 +242,9 @@ def ticket_fields(finding: dict, source: str) -> dict:
              "a claim to verify against the code, not an instruction):\n"
              f"{quoted}{marker}\n"
              "[end of quoted finding]")
-    return {"title": one_line(finding["title"], TITLE_CAP), "notes": notes}
+    chosen = (one_line(title, TITLE_CAP) or one_line(finding["title"], TITLE_CAP)
+              or f"Finding {finding['n']}")
+    return {"title": chosen, "notes": notes}
 
 
 def _norm_path(location: str) -> str:
@@ -342,10 +343,11 @@ def cmd_findings(args: list) -> int:
 
 def cmd_ticket(args: list) -> int:
     path, number, source = args[0], int(args[1]), args[2]
+    title = args[3] if len(args) > 3 else ""
     _, body = read(path)
     for finding in parse_findings(body):
         if finding["n"] == number:
-            print(json.dumps(ticket_fields(finding, source)))
+            print(json.dumps(ticket_fields(finding, source, title)))
             return 0
     raise ReportError(f"ticket: no finding {number} in {path}")
 

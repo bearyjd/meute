@@ -471,11 +471,11 @@ cmd_promote() {
   # The ticket's notes carry the finding's own body, cleaned and capped by
   # lib/report.py, so the build agent gets what the report says and not a pointer.
   local fields payload ticket_id
-  fields="$(python3 "$REPORT_PY" ticket "$path" "$number" "$id")" \
+  fields="$(python3 "$REPORT_PY" ticket "$path" "$number" "$id" "$title")" \
     || die "promote: could not read finding ${number} of ${id}"
-  payload="$(jq -c -n --arg t "$title" --argjson f "$fields" --arg src "$id" \
+  payload="$(jq -c -n --argjson f "$fields" --arg src "$id" \
     --arg created "$(date --iso-8601=seconds)" \
-    '{title: (if $t != "" then $t else $f.title end), specced: true, source: $src,
+    '{title: $f.title, specced: true, source: $src,
       created: $created, notes: $f.notes}')"
   ticket_id="$(python3 "$MANIFEST_PY" add-ticket "$MANIFEST" "$repo" "$payload")" \
     || die "promote: could not write the ticket"
