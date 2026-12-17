@@ -145,7 +145,7 @@ test_stages_write() {
   has "stages write: the build committed" "$(tail -1 "$root/state/log")" "status=ok"
   is  "stages write: one row" "$(wc -l < "$root/state/stages")" "1"
   row="$(cat "$root/state/stages")"
-  is  "stages write: six tab-separated fields" "$(awk -F'\t' '{print NF}' <<< "$row")" "6"
+  is  "stages write: seven tab-separated fields" "$(awk -F'\t' '{print NF}' <<< "$row")" "7"
   is  "stages write: key is repo/ticket" "$(cut -f1 <<< "$row")" "r/T-1"
   is  "stages write: stage" "$(cut -f2 <<< "$row")" "review"
   has "stages write: branch" "$(cut -f3 <<< "$row")" "meute/t-"
@@ -157,6 +157,12 @@ test_stages_write() {
   is  "stages write: the branch tip is the commit the log line names" \
       "$(git -C "$root/git-r" rev-parse --short "$(cut -f3 <<< "$row")")" \
       "$(tail -1 "$root/state/log" | sed -E 's/.*\tcommit=([0-9a-f]+)\t.*/\1/')"
+  is  "stages write: reviewed head is the branch tip" \
+      "$(cut -f7 <<< "$row")" "$(git -C "$root/git-r" rev-parse "$(cut -f3 <<< "$row")")"
+  is  "stages write: ...a full SHA, and the log line's commit is its prefix" \
+      "$(cut -c1-7 <<< "$(cut -f7 <<< "$row")")" "$(tail -1 "$root/state/log" | sed -E 's/.*\tcommit=([0-9a-f]{7}).*/\1/')"
+  is  "stages write: the row's reviewed_head loads" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/repos.yaml" | jq -r .reviewed_head)" "$(cut -f7 <<< "$row")"
   hasnt "stages write: a ticket with a row is not retired" "$out" "retired from the queue"
   is  "stages write: the row loads for the queue builder" \
       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/repos.yaml" | jq -r .stage)" "review"
@@ -265,7 +271,7 @@ test_stages_write() {
   root="$base/machine"
   MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" mark-delivered "$root/repos.yaml" r T-1 meute/x >/dev/null
   is  "stages write: mark-delivered moves the row to done" "$(cut -f2 "$root/state/stages")" "done"
-  is  "stages write: ...keeping its other columns" "$(cut -f1,3- "$root/state/stages" | awk -F'\t' '{print NF}')" "5"
+  is  "stages write: ...keeping its other columns" "$(cut -f1,3- "$root/state/stages" | awk -F'\t' '{print NF}')" "6"
   hasnt "stages write: ...so the retired ticket's row is not stranded" \
       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" validate "$root/repos.yaml" 2>&1)" "no task consumes"
   # A hand-written ticket is not retired, so its row is left as it is.
@@ -277,7 +283,7 @@ test_stages_write() {
   # a same-named community ticket still takes the row.
   root="$base/val"
   mkdir -p "$root/state"
-  printf 'netlens/NL-14\treview\tmeute/x\tabc\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   yaml_edit "$root/repos.yaml" "$root/same.yaml" \
     'c = d["community"][0]; c["name"] = "netlens"; c["tasks"] = ["draft-ticket"]; c["tickets"] = [{"id": "NL-14", "title": "t", "specced": True}]'
   is  "stages write: review absent: a community entry reads rows as on main" \

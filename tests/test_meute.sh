@@ -4494,7 +4494,7 @@ PYT
 test_p4_rule7_stage_entries() {
   local root="$FIXTURE/p4-rule7"; p4_fixture "$root"
   local q
-  printf 'netlens/NL-14\treview\tmeute/draft-ticket-2026-09-01\tabc123\treports/netlens/draft-ticket-2026-09-01.md\tcodex\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/draft-ticket-2026-09-01\tabc123\treports/netlens/draft-ticket-2026-09-01.md\tcodex\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly)"
   local stage; stage="$(jq -c 'select(.ticket_id=="NL-14")' <<< "$q")"
   is "rule 7: a review row yields one entry for the ticket" "$(wc -l <<< "$stage")" "1"
@@ -4517,17 +4517,17 @@ test_p4_rule7_stage_entries() {
   is "rule 7: the stage entry leads its repo" "$(jq -r '.key' <<< "$q" | head -1)" "netlens/draft-ticket/NL-14/review"
   is "rule 7: the other ticket still builds" "$(jq -r 'select(.ticket_id=="NL-15") | .stage_entry' <<< "$q")" "false"
 
-  printf 'netlens/NL-14\tresolve\tmeute/x\tabc123\treports/x.md\tcodex\n' > "$root/state/stages"
+  printf 'netlens/NL-14\tresolve\tmeute/x\tabc123\treports/x.md\tcodex\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -c 'select(.ticket_id=="NL-14")')"
   is "rule 7: resolve runs on tier3"        "$(jq -r '.tier' <<< "$q")"   "tier3"
   is "rule 7: resolve uses the build engine" "$(jq -r '.engine' <<< "$q")" "codex"
   is "rule 7: resolve has tier3's tools"    "$(jq -r '.tools' <<< "$q")"  "Read,Edit,Bash"
   is "rule 7: resolve writes code"          "$(jq -r '.writes_code' <<< "$q")" "true"
   has "rule 7: resolve keeps the build allowlist" "$(jq -r '.allowed_tools' <<< "$q")" "gradlew"
-  printf 'netlens/NL-14\treview-2\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview-2\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -c 'select(.ticket_id=="NL-14")')"
   is "rule 7: review-2 flips the engine too" "$(jq -r '.engine' <<< "$q")" "codex"
-  printf 'netlens/NL-14\tpublish\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\tpublish\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -c 'select(.ticket_id=="NL-14")')"
   is "rule 7: publish has no engine"        "$(jq -r '.engine' <<< "$q")" ""
   is "rule 7: publish keeps the task's tier" "$(jq -r '.tier' <<< "$q")"  "tier3"
@@ -4539,7 +4539,7 @@ test_p4_rule7_stage_entries() {
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/nonet.yaml" weekly | jq -c 'select(.ticket_id=="NL-14")')"
   is "rule 7: publish is proxied even under a network: none build tier" "$(jq -r '.network' <<< "$q")" "proxied"
 
-  printf 'netlens/NL-14\tdone\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\tdone\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   q="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -c 'select(.ticket_id=="NL-14")')"
   is "rule 7: a done row yields the build entry" "$(jq -r '.stage_entry' <<< "$q")" "false"
   is "rule 7: ...with the build key"             "$(jq -r '.key' <<< "$q")"         "netlens/draft-ticket/NL-14"
@@ -4548,19 +4548,27 @@ test_p4_rule7_stage_entries() {
   is "rule 7: no file, build entry"              "$(jq -r '.stage_entry' <<< "$q")" "false"
 
   # A row the builder cannot read must stop the queue, not invent a stage.
-  printf 'netlens/NL-14\tshipping\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\tshipping\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: an unknown stage is refused" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: unknown stage 'shipping'"
   printf 'netlens/NL-14\treview\tmeute/x\n' > "$root/state/stages"
-  has "rule 7: a short row is refused"      "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: expected stage, branch, base, build_report, engine"
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tgpt\n' > "$root/state/stages"
+  has "rule 7: a short row is refused"      "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: expected stage, branch, base, build_report, engine, reviewed_head"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  has "rule 7: a five-column row is refused, fail closed" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: five-column row from before reviewed_head; refused (fail closed)"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\tabc123\n' > "$root/state/stages"
+  has "rule 7: a short reviewed_head is refused" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: reviewed_head must be a full lowercase commit SHA"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t\n' > "$root/state/stages"
+  has "rule 7: an empty reviewed_head is refused" "$(validate "$root/repos.yaml" "$root")" "reviewed_head must be a full lowercase commit SHA"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
+  is  "rule 7: the stage entry carries reviewed_head" "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r 'select(.ticket_id=="NL-14").reviewed_head')" "1111111111111111111111111111111111111111"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tgpt\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: an unknown build engine is refused" "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: engine must be claude or codex"
-  printf 'netlens/NL-14\treview\tmeute/x\t\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\t\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: an empty column is refused"         "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: base is empty"
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\nnetlens/NL-14\tresolve\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\nnetlens/NL-14\tresolve\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: a duplicate key is refused"         "$(validate "$root/repos.yaml" "$root")" "state/stages: netlens/NL-14: duplicate row"
   # A review row needs the tier it runs on; without one the entry would have
   # no profile at all, which is not a safer profile.
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   yaml_edit "$root/repos.yaml" "$root/notier.yaml" 'del d["tiers"]["tier3-review"]'
   has "rule 7: a review row without tier3-review is refused" "$(validate "$root/notier.yaml" "$root")" \
       "tiers.tier3-review: required -- state/stages has a review row for netlens/NL-14"
@@ -4568,21 +4576,21 @@ test_p4_rule7_stage_entries() {
   # in a repo with no ticket-consuming task -- is a warning, not a wedge: the
   # queue still builds, and validate says so. queue itself stays silent: it
   # runs three times a fire and promote parses its output with stderr merged.
-  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: a row for a vanished ticket is reported by validate" "$(validate "$root/repos.yaml" "$root")" \
       "state/stages: 1 row(s) that no task consumes: netlens/NL-99"
   local err; err="$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly 2>&1 >/dev/null)"
   is  "rule 7: ...queue says nothing about it"      "$err" ""
   is  "rule 7: ...and the queue still builds"       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly 2>/dev/null | jq -r 'select(.ticket_id=="NL-14") | .stage_entry')" "false"
   yaml_edit "$root/repos.yaml" "$root/unspecced.yaml" 'd["repos"][0]["tickets"][0]["specced"] = False'
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: a row for an unspecced ticket is reported too" "$(validate "$root/unspecced.yaml" "$root")" \
       "state/stages: 1 row(s) that no task consumes: netlens/NL-14"
   has "rule 7: ...while the consumed one is not"    "$(validate "$root/repos.yaml" "$root")" "ok:"
-  printf 'netlens/NL-14\tdone\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\tdone\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   has "rule 7: a done row is finished, not unconsumed" "$(validate "$root/unspecced.yaml" "$root")" "ok:"
   is  "rule 7: list-stages flags the same rows"      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/unspecced.yaml" | jq -r '.unconsumed')" "false"
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   is  "rule 7: ...and the unspecced one as unconsumed" "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" list-stages "$root/unspecced.yaml" | jq -r '.unconsumed')" "true"
   rm -f "$root/state/stages"
 }
@@ -4634,11 +4642,12 @@ STUB
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly --dry-run 2>&1)"
   has "cap: the build entry is held at the cap" "$out" "tier-3 drafts already in flight"
 
-  printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly 2>&1 || true)"
   hasnt "cap: the stage entry passes the cap"        "$out" "already in flight"
   has   "stage: aborted before Phase 4 can run it"   "$out" "detail=stage entries are not runnable before Phase 4"
   has   "stage: ...logged as an error"               "$out" "status=error"
+  has   "stage: the log line names the stage (resolve)" "$out" "stage=resolve"
   [[ -f "$root/stub/invocations" ]] && bad "stage: no engine ran" "the stub was invoked" || ok "stage: no engine ran"
   is    "stage: the cursor moved past it"            "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/resolve"
   is    "stage: no worktree was cut"                 "$(ls "$root/.worktrees" 2>/dev/null | wc -l)" "0"
@@ -4649,16 +4658,17 @@ STUB
   is    "stage: ...and still advances the cursor"    "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/resolve"
   # One fire, one line: the runner validates once but builds the queue three
   # times (the slot's, then both slots for the tier-3 scope).
-  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' >> "$root/state/stages"
+  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' >> "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly --dry-run 2>&1 || true)"
   is    "stage: an unconsumed row is reported exactly once per fire" "$(grep -c 'that no task consumes' <<< "$out")" "1"
-  printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   # publish has no engine, so no pool to probe: it must reach the abort, not
   # stall the slot on a quota reading for an engine called "".
-  printf 'netlens/NL-15\tpublish\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-15\tpublish\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly 2>&1 || true)"
   has   "stage: a publish entry is aborted, not gated on an empty engine" "$out" "detail=stage entries are not runnable before Phase 4"
   is    "stage: ...and the cursor moved past it too" "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/publish"
+  has   "stage: the log line names the stage (publish)" "$out" "stage=publish"
   # status walks the same queue the runner does; an engine-less stage entry
   # must read as "next", not as a bash error about an empty array key.
   : > "$root/state/cursor"
@@ -4682,7 +4692,7 @@ STUB
   chmod +x "$root/stub/claude"
   yaml_edit "$root/repos.yaml" "$root/repos.yaml" 'd["repos"][0]["runtime"] = "host"; del d["repos"][0]["image"]'
   # Phase 2b fills runtime= on a line that selected an entry; image= only for
-  # a container run, and stage=/pr= wait for Phases 4 and 5.
+  # a container run, stage= is `-` on a host build, and pr= waits for Phase 5.
   local suffix=$'\truntime=host\timage=-\tstage=-\tpr=-'
   local unselected=$'\truntime=-\timage=-\tstage=-\tpr=-'
   local run; run() { PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB="$1" "$root/bin/run.sh" daily "${@:2}" >/dev/null 2>&1 || true; }
@@ -4695,10 +4705,12 @@ STUB
   line="$(grep 'status=skipped' "$root/state/log" | tail -1)"
   # A skip happens before an entry is selected, so there is no runtime to name.
   is  "log: a skipped line carries them too"        "${line: -${#unselected}}" "$unselected"
-  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tcodex\n' > "$root/state/stages"
+  printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tcodex\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly >/dev/null 2>&1 || true
   line="$(grep 'status=error' "$root/state/log" | tail -1)"
-  is  "log: an error line carries them too"         "${line: -${#unselected}}" "$unselected"
+  # ...but an aborted stage entry names the stage it was for.
+  local staged=$'	runtime=-	image=-	stage=review	pr=-'
+  is  "log: an error line carries them too"         "${line: -${#staged}}" "$staged"
   # Everything that reads the log still counts this week.
   local status_out
   status_out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/meute" status 2>&1)"
@@ -4861,7 +4873,7 @@ STUB
   has "doctor: an absent image is a FAIL"         "$out" "FAIL image agent-netlens:gdeadbeef not present"
   # A row for a ticket the manifest no longer has is reported here, where the
   # owner looks; the runner only mutters it on stderr under the timer.
-  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\n' > "$root/state/stages"
+  printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(doc)"
   has "doctor: unconsumed stage rows are a warning" "$out" "warn state/stages: 1 row(s) that no task consumes: netlens/NL-99"
   rm -f "$root/state/stages"

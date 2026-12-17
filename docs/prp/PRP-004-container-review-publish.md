@@ -761,10 +761,23 @@ What running it disclosed, in the order it changed the design:
   with `engine: gpt` validated, and `add-ticket` would write one that the
   next fire refused — a fleet halt with a wrong diagnosis. Reader and
   writer now both call `checked_ticket`. PRP-001 §10's rule, extended.
+- **`state/stages` rows carry the reviewed head (stage plumbing).** Publish
+  must assert the branch tip is still the commit that was reviewed, so a
+  sixth column `reviewed_head` (full lowercase SHA, written from the build's
+  HEAD and read back) is part of the row. A five-column row from before the
+  column is refused by validation with a message saying so (fail closed):
+  filling the SHA from the branch's current tip would bless whatever is
+  there. Delete the row (the specced ticket then builds afresh) or append
+  the commit by hand. `state/log`'s `stage=` now also carries `review`,
+  `resolve` and `publish` (`review-2` logs as `review`), on the line that
+  aborts a stage entry; nothing runs those stages yet. Result fields the
+  later stages add must not reuse the findings names `verdict` and `pr`:
+  `review_verdict` and `review_pr_url`. Built and tested with stub engines
+  only; not exercised against a live fleet, real engines or a real remote.
 - **`state/stages` rows carry the build engine.** §4.1 rule 7's field list
   (`stage`, `branch`, `base`, `build_report`) cannot derive the review
   engine without it. Column added; row order is `key, stage, branch, base,
-  build_report, engine`. Empty columns and duplicate keys are refused
+  build_report, engine, reviewed_head` (the last added for publish, below). Empty columns and duplicate keys are refused
   (Python's last-wins and `kv_row`'s first-wins had disagreed on a
   duplicate). A row that yields a stage entry in no slot — the ticket
   vanished, or was flipped back to `specced: false` — is reported once per

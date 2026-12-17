@@ -449,8 +449,12 @@ run_entry() {
   # retry to preserve. It also cannot retire a staged plan item -- a plan
   # stages repositories, never tickets, so build_plan_queue's entries carry
   # stage_entry: false and never reach this line (verified, not assumed).
-  [[ "$(jq -r '.stage_entry' <<< "$entry")" != "true" ]] \
-    || abort_entry "$entry" "stage entries are not runnable before Phase 4"
+  if [[ "$(jq -r '.stage_entry' <<< "$entry")" == "true" ]]; then
+    # The log names the stage the entry is FOR (review-2 is the review stage
+    # again), so the abort line is not indistinguishable from a build's.
+    LOG_STAGE="$(jq -r '.stage' <<< "$entry")"; LOG_STAGE="${LOG_STAGE%-2}"
+    abort_entry "$entry" "stage entries are not runnable before Phase 4"
+  fi
   # Rule 5, fail closed. A container run needs a pinned image to run in;
   # without one the answer is the validator's, not a fallback to the host.
   # And with one, Phase 2b has yet to put a credential inside it -- a repo that
@@ -827,8 +831,9 @@ run_entry() {
     else
       local want_row got_row f
       want_row="$row_key"
-      for f in review "$row_branch" "$BASE_SHA" "$report_rel" "$engine"; do want_row+=$'\t'"$f"; done
-      kv_set_row "${STATE_DIR}/stages" "$row_key" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine" 2>/dev/null \
+      # built_at is the reviewed head: the commit publish must still find at the tip.
+      for f in review "$row_branch" "$BASE_SHA" "$report_rel" "$engine" "$built_at"; do want_row+=$'\t'"$f"; done
+      kv_set_row "${STATE_DIR}/stages" "$row_key" review "$row_branch" "$BASE_SHA" "$report_rel" "$engine" "$built_at" 2>/dev/null \
         || row_why="review-row-failed:write"
       if [[ -z "$row_why" ]]; then
         got_row="$(kv_row "${STATE_DIR}/stages" "$row_key" 2>/dev/null)" || got_row=""

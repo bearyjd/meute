@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from manifest import (
@@ -31,10 +32,27 @@ from manifest import (
 )
 
 # state/stages rows (PRP-004 s4.3): a tier-3 ticket advances one stage per
-# fire. `preflight` and `build` appear in state/log's stage= column only; a
-# row exists once a build has committed, so its stage is one of these.
+# fire. A row exists once a build has committed, so its stage is one of these.
+# state/log's stage= column is wider: preflight and build (no row), plus
+# review, resolve and publish -- review-2 logs as `review`, it is the same
+# stage run again.
 ROW_STAGES = ("review", "resolve", "review-2", "publish", "done")
-STAGES_COLUMNS = ("stage", "branch", "base", "build_report", "engine")
+# reviewed_head is the commit the build left at the branch tip, the one a
+# review judges; publish asserts the branch is still there before it pushes
+# anything. Appended last, so the first five columns keep their meaning.
+#
+# A row of the older five columns (no reviewed_head) is REFUSED, not guessed:
+# without the SHA there is nothing to assert at publish, and filling it from
+# the branch's current tip would bless whatever is there. The remedy is the
+# owner's: delete that row from state/stages (the ticket, still specced, then
+# builds afresh) or append the reviewed commit by hand.
+#
+# Names for later stage results must stay distinct from the findings
+# columns (`verdict`, `pr`): review_verdict and review_pr_url, never the bare
+# words, so one reader can never mistake a stage row for a finding.
+STAGES_COLUMNS = ("stage", "branch", "base", "build_report", "engine", "reviewed_head")
+LEGACY_STAGES_COLUMNS = STAGES_COLUMNS[:-1]
+_HEAD_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 # A branch is reviewed by the engine that did not write it.
 OTHER_ENGINE = {"claude": "codex", "codex": "claude"}
 # The tier a review stage runs on (PRP-004 s4.4). Not a task's tier: no task
@@ -70,6 +88,11 @@ def load_stages(root: str) -> dict:
                 continue
             fields = line.split("\t")
             key = fields[0]
+            if len(fields) == 1 + len(LEGACY_STAGES_COLUMNS):
+                raise ManifestError(
+                    f"state/stages: {key}: five-column row from before reviewed_head; "
+                    f"refused (fail closed): delete the row, or append the reviewed commit "
+                    f"as a sixth column")
             if len(fields) != 1 + len(STAGES_COLUMNS):
                 raise ManifestError(
                     f"state/stages: {key}: expected {', '.join(STAGES_COLUMNS)}")
@@ -88,6 +111,9 @@ def checked_row(key: str, row: dict) -> dict:
     for column in ("branch", "base", "build_report"):
         if not row[column]:
             raise ManifestError(f"state/stages: {key}: {column} is empty")
+    if not _HEAD_RE.match(row["reviewed_head"]):
+        raise ManifestError(
+            f"state/stages: {key}: reviewed_head must be a full lowercase commit SHA")
     return row
 
 
@@ -198,6 +224,7 @@ def stage_entry(item: dict, row: dict, tiers: dict) -> dict:
             "branch": row["branch"],
             "base": row["base"],
             "build_report": row["build_report"],
+            "reviewed_head": row["reviewed_head"],
             "engine": engine,
             "tier": tier_name,
             "key": f"{item['key']}/{stage}"}
