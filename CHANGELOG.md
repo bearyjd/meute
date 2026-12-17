@@ -37,6 +37,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Changed
+- `meute promote` copies the finding's body into the ticket's notes (cleaned of control characters, credentials redacted, capped at 4000 characters with a truncation marker) instead of pointing at the report, and promoting an already-promoted finding names its ticket and writes nothing. No model call. Existing tickets are unchanged.
 - `codex` receives its prompt on stdin instead of as an argument, on the host and in a container (#110, refs #51).
 - The test suites no longer depend on `USER` or on a real `claude` on the host (#113).
 

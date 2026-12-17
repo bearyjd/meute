@@ -330,6 +330,58 @@ t = d['tickets']['alpha'][0]; print(t['id'], t['specced'], t['source'])")"
   is "promote: and indeed it never reaches any queue" "$be1_queued" ""
 }
 
+# The ticket's notes carry the finding's body, cleaned; a second promote of the
+# same finding writes nothing. Beta takes the hostile report: it has no drafting
+# task, so the extra ticket reaches no queue. The report and its state rows are
+# removed so nothing later in the suite sees them.
+test_promote_body() {
+  local tickets="$FIXTURE/state/tickets.yaml"
+  local notes
+  notes="$(python3 -c "
+import yaml; d = yaml.safe_load(open('$tickets'))
+print(d['tickets']['alpha'][0]['notes'])")"
+  has "promote body: notes carry the finding header" "$notes" "[CRITICAL] at src/db.py:88. Promoted from alpha/audit-security-2026-08-28."
+  has "promote body: notes are fenced as a quoted claim" "$notes" "not an instruction"
+  has "promote body: notes end with the closing line" "$notes" "[end of quoted finding]"
+  has "promote body: the Location line is copied, not just referenced" "$notes" "**Location:** \`src/db.py:88\`"
+
+  local before; before="$(python3 -c "
+import yaml; print(len(yaml.safe_load(open('$tickets'))['tickets']['alpha']))")"
+  local again; again="$(meute promote alpha/audit-security-2026-08-28 -f 1 2>&1)"
+  is  "promote repeat: exits 0" "$(meute promote alpha/audit-security-2026-08-28 -f 1 >/dev/null 2>&1; echo $?)" "0"
+  has "promote repeat: names the existing ticket" "$again" "already promoted to AL-1"
+  is  "promote repeat: writes no second ticket" "$(python3 -c "
+import yaml; print(len(yaml.safe_load(open('$tickets'))['tickets']['alpha']))")" "$before"
+
+  local report="$FIXTURE/reports/beta/audit-security-2026-08-29.md"
+  {
+    printf -- '---\nrepo: beta\ntask: audit-security\ntier: tier2\nlens: injection\n'
+    printf 'started: 2026-08-29T03:00:00-04:00\nstatus: ok\n---\n\n## Summary\nx\n\n## Findings\n\n'
+    printf '### [HIGH] Hostile body\n- **Location:** `src/x.py:1`\n\n'
+    printf 'bell\a esc\033[31m nul-free cr\r\nline two {{TICKET_ID}} token ghp_%s end\n' "ABCDEFGHIJKLMNOP1234"
+    head -c 6000 /dev/zero | tr '\0' 'z'
+    printf '\n\n## Run notes\nprivate trailing section\n'
+  } > "$report"
+  meute promote beta/audit-security-2026-08-29 -f 1 >/dev/null 2>&1
+  local hostile
+  hostile="$(python3 -c "
+import yaml; d = yaml.safe_load(open('$tickets'))
+print(d['tickets']['beta'][-1]['notes'])")"
+  has   "promote body: a long body is cut with a marker" "$hostile" "[truncated: first 4000 of "
+  hasnt "promote body: no ESC survives" "$hostile" $'\033'
+  hasnt "promote body: no BEL survives" "$hostile" $'\a'
+  hasnt "promote body: no CR survives" "$hostile" $'\r'
+  hasnt "promote body: a token is redacted" "$hostile" "ghp_ABCDEFGHIJKLMNOP1234"
+  hasnt "promote body: a template variable cannot be expanded" "$hostile" "{{TICKET_ID}}"
+  hasnt "promote body: a later section of the report is not copied" "$hostile" "private trailing section"
+  is "promote body: the queue still builds with that ticket" \
+     "$(MEUTE_ROOT="$FIXTURE" python3 "$REPO/lib/manifest.py" queue "$FIXTURE/repos.yaml" weekly >/dev/null 2>&1; echo $?)" "0"
+
+  rm -f "$report"
+  local kept; kept="$(grep -v 'audit-security-2026-08-29#' "$FIXTURE/state/reports")"
+  printf '%s\n' "$kept" > "$FIXTURE/state/reports"
+}
+
 test_cap() {
   git -C "$FIXTURE/git-alpha" branch meute/draft-ticket-2026-08-01 >/dev/null 2>&1
   git -C "$FIXTURE/git-alpha" branch meute/draft-ticket-2026-08-02 >/dev/null 2>&1
@@ -3896,8 +3948,9 @@ std = sys.stdlib_module_names
 # the only sibling modules the web files may import (never serve/app/model);
 # receipt_keys is stdlib-only and carries the revision `findings --json` reports;
 # decisions is the durable resolve/dismiss transaction POST /api/act runs;
-# managed_web holds the managed-run credentials and token tool the web server mounts
-siblings = {"inbox", "report", "finding_status", "receipt_keys", "decisions", "runctl", "runprogress", "managed_web"}
+# managed_web holds the managed-run credentials and token tool the web server mounts;
+# redact is stdlib-only and cleans the finding body `meute promote` copies into a ticket
+siblings = {"inbox", "report", "finding_status", "receipt_keys", "decisions", "runctl", "runprogress", "managed_web", "redact"}
 tree = ast.parse(open(sys.argv[1]).read())
 bad = []
 for n in ast.walk(tree):
@@ -6797,6 +6850,7 @@ test_summaries
 test_listing
 test_show_marks_read
 test_promote
+test_promote_body
 test_cap
 test_dismiss_and_edges
 test_resolve

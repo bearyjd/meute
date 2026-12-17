@@ -1353,6 +1353,16 @@ passed straight back in. `show` writes only the report to stdout, so
 finds something, one command turns it into the `specced: true` ticket that tier 3
 is allowed to fix. It refuses when the tier-3 in-flight cap is already reached.
 
+The ticket's `notes` carry the finding's own text (its block in the report, up to
+the next `##` heading), so the build agent gets what the report says and not a
+pointer to it. No model call is made. The copy is cleaned: control characters and
+bidirectional overrides are removed, credential shapes are redacted (the same
+filter as reports), and `{{` / `}}` are broken so the text cannot name a template
+variable. It is capped at 4000 characters (`NOTES_BODY_CAP` in `lib/report.py`);
+a longer finding is cut there and ends with a `[truncated: ...]` line. Promoting a
+finding that is already promoted prints its ticket id and writes nothing. Tickets
+written before this change keep their old one-line notes.
+
 ### Validate feature readiness
 
 ```sh

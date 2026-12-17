@@ -444,12 +444,6 @@ cmd_promote() {
     die "promote: ${id} is a GitHub triage report - its findings name issues and PRs, not a checkout, so no ticket can be drafted from them. Act on the item, then: meute resolve ${id} -f ${number} -m <what you did> (or meute dismiss)"
   fi
 
-  fleet_load_policy || die "could not read policy from ${MANIFEST}"
-  fleet_load_scope  || die "could not read the fleet from ${MANIFEST}"
-  local in_flight; in_flight="$(tier3_in_flight)"
-  (( in_flight < TIER3_CAP )) \
-    || die "promote: ${in_flight} tier-3 drafts already in flight (cap ${TIER3_CAP}); merge or drop one first"
-
   local repo finding
   repo="$(jq -r '.repo' <<< "$meta")"
   finding="$(python3 "$REPORT_PY" findings "$path" | jq -c --argjson n "$number" '.[] | select(.n == $n)')"
@@ -459,14 +453,30 @@ cmd_promote() {
   exec 9>"$LOCK_FILE"
   flock -w 10 9 || die "promote: a run holds the lock; try again shortly"
 
-  local payload ticket_id
-  payload="$(jq -c -n --arg t "${title:-$(jq -r '.title' <<< "$finding")}" \
-    --arg loc "$(jq -r '.location' <<< "$finding")" \
-    --arg sev "$(jq -r '.severity' <<< "$finding")" \
-    --arg src "$id" \
+  # Idempotent: a finding already promoted names its ticket in the state row,
+  # so a second promote reports it instead of writing a duplicate ticket.
+  local prior
+  prior="$(kv_row "$REPORT_STATE" "$(finding_key "$id" "$number")" | awk -F'\t' '$2 == "actioned" && $4 ~ /^promoted -> / { sub(/^promoted -> /, "", $4); print $4 }')"
+  if [[ -n "$prior" ]]; then
+    note "finding ${number} of ${id} is already promoted to ${prior}; nothing written"
+    return 0
+  fi
+
+  fleet_load_policy || die "could not read policy from ${MANIFEST}"
+  fleet_load_scope  || die "could not read the fleet from ${MANIFEST}"
+  local in_flight; in_flight="$(tier3_in_flight)"
+  (( in_flight < TIER3_CAP )) \
+    || die "promote: ${in_flight} tier-3 drafts already in flight (cap ${TIER3_CAP}); merge or drop one first"
+
+  # The ticket's notes carry the finding's own body, cleaned and capped by
+  # lib/report.py, so the build agent gets what the report says and not a pointer.
+  local fields payload ticket_id
+  fields="$(python3 "$REPORT_PY" ticket "$path" "$number" "$id")" \
+    || die "promote: could not read finding ${number} of ${id}"
+  payload="$(jq -c -n --arg t "$title" --argjson f "$fields" --arg src "$id" \
     --arg created "$(date --iso-8601=seconds)" \
-    '{title: $t, specced: true, source: $src, created: $created,
-      notes: ("[\($sev)] at \($loc). Promoted from \($src); read that report for the exploit path and consequence before fixing.")}')"
+    '{title: (if $t != "" then $t else $f.title end), specced: true, source: $src,
+      created: $created, notes: $f.notes}')"
   ticket_id="$(python3 "$MANIFEST_PY" add-ticket "$MANIFEST" "$repo" "$payload")" \
     || die "promote: could not write the ticket"
 
