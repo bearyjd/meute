@@ -368,6 +368,7 @@ import yaml; print(len(yaml.safe_load(open('$tickets'))['tickets']['alpha']))")"
 import yaml; d = yaml.safe_load(open('$tickets'))
 print(d['tickets']['beta'][-1]['notes'])")"
   has   "promote body: a long body is cut with a marker" "$hostile" "[truncated: first 4000 of "
+  has   "promote body: copied lines are quoted" "$hostile" "> line two"
   hasnt "promote body: no ESC survives" "$hostile" $'\033'
   hasnt "promote body: no BEL survives" "$hostile" $'\a'
   hasnt "promote body: no CR survives" "$hostile" $'\r'

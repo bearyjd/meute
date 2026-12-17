@@ -1356,12 +1356,19 @@ is allowed to fix. It refuses when the tier-3 in-flight cap is already reached.
 The ticket's `notes` carry the finding's own text (its block in the report, up to
 the next `##` heading), so the build agent gets what the report says and not a
 pointer to it. No model call is made. The copy is cleaned: control characters and
-bidirectional overrides are removed, credential shapes are redacted (the same
-filter as reports), and `{{` / `}}` are broken so the text cannot name a template
-variable. It is capped at 4000 characters (`NOTES_BODY_CAP` in `lib/report.py`);
-a longer finding is cut there and ends with a `[truncated: ...]` line. Promoting a
-finding that is already promoted prints its ticket id and writes nothing. Tickets
-written before this change keep their old one-line notes.
+invisible format characters (bidirectional overrides, zero-width characters, the
+tag block) are removed, credential shapes are redacted (the same filter as
+reports), and `{{` / `}}` are broken so the text cannot name a template variable.
+Every copied line is prefixed with `> ` and the notes end with a closing line of
+their own, so a finding cannot fake the end of the quote. The body is capped at
+4000 characters (`NOTES_BODY_CAP` in `lib/report.py`), and only its first 8000
+are read before cleaning, so one huge finding cannot stall the command; a longer
+finding is cut and ends with a `[truncated: ...]` line, and a run of more than
+8000 characters with no whitespace in it is dropped. The title, the location
+and the report name that head the notes are cut to 200, 300 and 200 characters
+and folded onto one line. Promoting a finding that is already promoted prints its
+ticket id and writes nothing. Tickets written before this change keep their old
+one-line notes.
 
 ### Validate feature readiness
 
