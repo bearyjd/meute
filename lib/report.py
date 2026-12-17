@@ -8,10 +8,10 @@ separately in state/reports.
 
 Subcommands
     meta     <path>   -- front-matter as a JSON object
-    summary  <path>   -- one-line digest for a list view
-    findings <path>   -- JSON list of findings, for `meute promote` to index into
     verdict  <path>   -- the review stage's verdict block as JSON; nonzero if absent,
                          malformed or duplicated (PRP-004 4.3)
+    summary  <path>   -- one-line digest for a list view
+    findings <path>   -- JSON list of findings, for `meute promote` to index into
 """
 
 from __future__ import annotations
@@ -190,29 +190,6 @@ def summarise(meta: dict, body: str) -> str:
     return (first[:57] + "...") if len(first) > 60 else (first or "-")
 
 
-def cmd_meta(args: list) -> int:
-    meta, _ = read(args[0])
-    print(json.dumps(meta))
-    return 0
-
-
-def cmd_summary(args: list) -> int:
-    meta, body = read(args[0])
-    print(summarise(meta, body))
-    return 0
-
-
-def cmd_findings(args: list) -> int:
-    meta, body = read(args[0])
-    if not has_findings_section(body):
-        raise ReportError("findings: this report has no Findings section")
-    repo = report_repo(meta, args[0])
-    triage = is_triage(meta)
-    print(json.dumps([{**f, "fingerprint": fingerprint(repo, f["location"], f["title"], triage)}
-                      for f in parse_findings(body)]))
-    return 0
-
-
 FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 VERDICTS = ("approve", "changes", "reject")
 VERDICT_LINE_RE = re.compile(r"^verdict:[ \t]*(.*?)[ \t]*$")
@@ -382,8 +359,33 @@ def cmd_verdict(args: list) -> int:
     return 0
 
 
-COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings,
-            "verdict": cmd_verdict}
+def cmd_meta(args: list) -> int:
+    meta, _ = read(args[0])
+    print(json.dumps(meta))
+    return 0
+
+
+def cmd_summary(args: list) -> int:
+    meta, body = read(args[0])
+    print(summarise(meta, body))
+    return 0
+
+
+def cmd_findings(args: list) -> int:
+    meta, body = read(args[0])
+    if not has_findings_section(body):
+        raise ReportError("findings: this report has no Findings section")
+    repo = report_repo(meta, args[0])
+    triage = is_triage(meta)
+    print(json.dumps([{**f, "fingerprint": fingerprint(repo, f["location"], f["title"], triage)}
+                      for f in parse_findings(body)]))
+    return 0
+
+
+COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings}
+
+
+COMMANDS["verdict"] = cmd_verdict
 
 
 def fail(message: str) -> int:
