@@ -16,12 +16,12 @@ Licence: AGPL-3.0. Spec: [`docs/prp/PRP-001-meute.md`](docs/prp/PRP-001-meute.md
 There are no tagged releases: `main` is the only line of development. What has
 changed and when is in [CHANGELOG.md](CHANGELOG.md); what is in progress and
 what is still open is in [docs/ROADMAP.md](docs/ROADMAP.md). The container path
-(`runtime: container`, PRP-004 phases 1 to 2b) is merged but has not run for
-real: it depends on an external image provider and egress proxy ("Atelier",
-see [Container runtime and run flags](#container-runtime-and-run-flags)) that
-this repository does not contain, and it has only been exercised against
-fixtures. Run on `host`, which is the default. The review stages
-(review, resolve, review-2) run on host repos, stub-tested only; publishing and
+(`runtime: container`, PRP-004 phases 1 to 2b) is merged. What it needs
+(an image provider, a token secret and an egress proxy, see
+[Container runtime and run flags](#container-runtime-and-run-flags)) is not in
+this repository, and none of it was present on the host last checked
+(2026-12-18), so it is unverified there. `runtime: host` is the default.
+The review stages (review, resolve, review-2) run on host repos, stub-tested only; publishing and
 the publish stage (a draft PR, `push: true` only, off by default) is wired and
 stub-tested only. Phases 3, 6 and 7 are not built.
 `docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
@@ -1673,16 +1673,17 @@ that clone.
 
 ## Container runtime and run flags
 
-> **Not built end to end.** Everything on this page about `runtime: container`
-> assumes pieces that are not in this repository and that no one has set up on
-> the reference host: a pinned `agent-<name>` image with its tag and digest, a
-> podman secret `atelier-claude-token`, a podman network `atelier-internal` and
-> an egress proxy container `atelier-egress` (a Claude run must use
-> `network: proxied`). Without them a container run is refused or cannot reach
-> the API. The code is tested with fixtures and a stand-in image, never a real
-> one, so treat the container path as unverified. `runtime: host` is the
-> supported path; the stdin check below was run on the host (the wrapper check
-> against a local image, the engine check with a host `claude -p`).
+> **Unverified on the host last checked (2026-12-18).** A `runtime: container`
+> dispatch needs pieces that are not in this repository: a pinned
+> `agent-<name>` image whose digest `meute image bump` has recorded, a podman
+> secret `atelier-claude-token` (Claude only), a podman network
+> `atelier-internal` and a running egress proxy container `atelier-egress`
+> (a Claude run must use `network: proxied`). None of them was present on that
+> host. Without them the runner refuses the run (no pin, digest mismatch,
+> missing secret, a Claude entry that is not proxied, no proxy address). The
+> last verified setup is recorded in PRP-004 (phases 2a and 2b); end to end,
+> no review or publish stage runs in a container. `runtime: container` is
+> opt-in and `host` is the default.
 
 A repo with `runtime: container` runs its tasks in an Atelier image pinned by
 tag and digest (see the commented example in `repos.yaml`). It is
