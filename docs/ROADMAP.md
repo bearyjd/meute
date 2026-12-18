@@ -41,12 +41,12 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 
 ## In progress / in review
 
-One open draft pull request. For PRP-004 (container review and publish),
+Open work. For PRP-004 (container review and publish),
 everything stays off by default, fails closed and never merges anything by
 itself.
 
-- #107: PRP-004 review verdict parser (`report.py verdict`). Draft, checks
-  pass, not merged; `lib/report.py` on `main` has no `verdict` command yet.
+- PRP-004 phase 4 dispatch (`feat/review-dispatch`): the review, resolve and
+  review-2 stages in `bin/run.sh`. Stub engines only.
 
 Managed runs have merged. The
 [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
@@ -101,14 +101,16 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 - Phase 3: Codex observed (an observation week). The week has not happened; it
   needs the credentials fixed and either a Codex quota probe or an explicitly
   stubbed reading under a self-budget cap (PRP-004 section 8).
-- Phase 4: review stage (and demotion). Merged: the opt-in `review:` key and
-  the `state/stages` row a committed tier-3 build leaves (#111). Not built: the
-  review stage itself, so nothing consumes that row (the runner still aborts a
-  stage entry, and `meute doctor` only warns about stranded rows), and the
-  verdict parser (#107, merged) is not wired in. Stage plumbing is built: the
-  row carries the reviewed head SHA (a five-column row holds only its own ticket, fail closed) and the
-  aborted stage entry logs `stage=review|resolve|publish`. Stubs and fixtures
-  only; no live fleet, real engine or remote. Demotion is not built.
+- Phase 4: review stage (and demotion). Built, stub-tested only: the opt-in
+  `review:` key and the `state/stages` row (#111), the stage plumbing (a sixth
+  `reviewed_head` column, `stage=` in the log), and the dispatch slice: the
+  runner now runs `review`, `resolve` and `review-2` on a host repo with the
+  merged verdict parser (#107), the other engine reviewing, a verdict that
+  needs cited test evidence, and a fresh-context review-2. `approve` ends in
+  `done` with no push and no PR whatever `push:` says; publish is not wired.
+  Not exercised against a live fleet, real engines or a real remote. Not
+  built: stages on `runtime: container` repos (aborted), and demotion. See
+  PRP-004 Phase 4 for the deliberate deviations from the PRP.
 - Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`
   keys, but nothing acts on them). `lib/publish.sh` is merged (#109) but inert:
   nothing calls it, and it has not been exercised against real GitHub.

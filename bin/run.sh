@@ -61,6 +61,7 @@ source "${MEUTE_ROOT}/lib/fleet.sh"
 source "${MEUTE_ROOT}/lib/engines.sh"
 source "${MEUTE_ROOT}/lib/container.sh"
 source "${MEUTE_ROOT}/lib/scratch.sh"
+source "${MEUTE_ROOT}/lib/stage_run.sh"
 source "${MEUTE_ROOT}/lib/preflight.sh"
 source "${MEUTE_ROOT}/lib/runlock.sh"; source "${MEUTE_ROOT}/lib/plan_queue_lock.sh"
 source "${MEUTE_ROOT}/lib/tmp.sh"; source "${MEUTE_ROOT}/lib/select.sh"; source "${MEUTE_ROOT}/lib/collect.sh"
@@ -137,6 +138,11 @@ DISCARD_BRANCH=0
 OUT_DIR=""
 BRANCH=""
 BASE_SHA=""
+# A review-pipeline stage entry (PRP-004 s4.3): the stage's name, and whether this
+# run is one. cleanup() reads STAGE_RUN: the branch a stage works is the ticket's
+# deliverable, never an empty scratch branch to delete.
+STAGE=""
+STAGE_RUN=0
 
 # --------------------------------------------------------------------------
 # state/cursor holds the round-robin cursors (one key per slot, a separate one
@@ -171,7 +177,7 @@ cleanup() {
       git -C "$REPO_PATH" worktree prune >/dev/null 2>&1 || true
     fi
   fi
-  if [[ -n "$BRANCH" && -n "$REPO_PATH" && -n "$BASE_SHA" ]] \
+  if (( ! STAGE_RUN )) && [[ -n "$BRANCH" && -n "$REPO_PATH" && -n "$BASE_SHA" ]] \
      && git -C "$REPO_PATH" rev-parse --verify -q "$BRANCH" >/dev/null 2>&1; then
     # A branch still at the base holds nothing; one marked for discard holds
     # what must not survive (lfs-branch-moved-without-git-lfs).
@@ -388,6 +394,8 @@ main() {
   # quota reading attributable.
   local engine remaining
   engine="${ENGINE_OVERRIDE:-$(jq -r '.engine' <<< "$entry")}"
+  # A review stage's engine is derived, never chosen: gate the pool it will run on.
+  [[ "$(jq -r '.stage_entry' <<< "$entry")" != "true" ]] || engine="$(jq -r '.engine' <<< "$entry")"
   if [[ -n "$engine" ]]; then
     quota_for_engine "$engine"
     [[ "$QUOTA_PROBE" != "fail" ]] || skip quota-unknown "${engine} quota probe failed or snapshot stale"
@@ -440,20 +448,31 @@ run_entry() {
   [[ -z "$collect" || "$engine" == "claude" ]] \
     || abort_precondition "$entry" "this task runs on claude only: codex ignores the tier's tool list"
 
-  # PRP-004 Phase 1 built the stage machine's schema and nothing that runs a
-  # stage -- Phase 4 does. Until then a state/stages row must never reach an
-  # engine: aborted here, cursor advanced, so a stray row cannot wedge the slot.
-  #
-  # abort_entry, not abort_precondition: Phase 4 is what unblocks this, and
-  # nothing an operator does today makes the entry runnable, so there is no
-  # retry to preserve. It also cannot retire a staged plan item -- a plan
-  # stages repositories, never tickets, so build_plan_queue's entries carry
-  # stage_entry: false and never reach this line (verified, not assumed).
-  if [[ "$(jq -r '.stage_entry' <<< "$entry")" == "true" ]]; then
-    # The log names the stage the entry is FOR (review-2 is the review stage
-    # again), so the abort line is not indistinguishable from a build's.
-    LOG_STAGE="$(jq -r '.stage' <<< "$entry")"; LOG_STAGE="${LOG_STAGE%-2}"
-    abort_entry "$entry" "stage entries are not runnable before Phase 4"
+  # A stage entry (PRP-004 s4.3) is a tier-3 ticket mid-pipeline: review,
+  # resolve or review-2 run below (host runtime). Publish runs no engine and is
+  # the next slice, so it stays aborted here -- abort_entry, cursor advanced, so
+  # a stray publish row cannot wedge the slot. The log names the stage the entry
+  # is FOR (review-2 is the review stage again).
+  local stage_entry stage_head=""
+  stage_entry="$(jq -r '.stage_entry' <<< "$entry")"
+  if [[ "$stage_entry" == "true" ]]; then
+    STAGE="$(jq -r '.stage' <<< "$entry")"; STAGE_RUN=1
+    LOG_STAGE="${STAGE%-2}"
+    case "$STAGE" in
+      review|review-2|resolve) ;;
+      *) abort_entry "$entry" "the ${STAGE} stage is not runnable yet (PRP-004 phase 5)" ;;
+    esac
+    stage_head="$(jq -r '.reviewed_head' <<< "$entry")"
+    # The entry's engine is derived from the row, never chosen: the other engine
+    # reviews, the builder resolves. --engine may not retarget it.
+    engine="$(jq -r '.engine' <<< "$entry")"
+    [[ -z "$ENGINE_OVERRIDE" || "$ENGINE_OVERRIDE" == "$engine" ]] \
+      || abort_precondition "$entry" "--engine ${ENGINE_OVERRIDE} cannot retarget the ${STAGE} stage, which runs on ${engine}"
+    case "$STAGE" in
+      resolve) template="${MEUTE_ROOT}/tasks/resolve.md" ;;
+      *)       template="${MEUTE_ROOT}/tasks/review.md" ;;
+    esac
+    [[ -f "$template" ]] || die "missing stage template: ${template}"
   fi
   # Rule 5, fail closed. A container run needs a pinned image to run in;
   # without one the answer is the validator's, not a fallback to the host.
@@ -473,6 +492,10 @@ run_entry() {
   if [[ "$runtime" != "host" ]]; then
     [[ -n "$(jq -r '.image.tag // ""' <<< "$entry")" ]] \
       || abort_precondition "$entry" "$(manifest_section "$kind").${repo}.image: tag and digest are required when runtime is container"
+    # A review stage on a container repo is not built: the stage clones the
+    # branch, and a branch a container build left only as an aside ref needs
+    # the import path of PRP-004 s4.2. Refused, not run on the host.
+    (( ! STAGE_RUN )) || abort_entry "$entry" "the ${STAGE} stage is not runnable on a runtime: container repo yet"
     # Phase 2b: the entry is dispatched into the container rather than
     # refused. eligible() has already asserted the pin and the proxy for it
     # -- everything 2a built to fail closed is load-bearing from here.
@@ -480,9 +503,10 @@ run_entry() {
   fi
 
   # Rotating lens: one narrow angle per run, advanced only on success.
+  local stage_preflight_msg=""
   local lenses lens="none" lens_index=0
   lenses="$(jq -r '.lenses | join(",")' <<< "$entry")"
-  if [[ -n "$lenses" ]]; then
+  if [[ -n "$lenses" ]] && (( ! STAGE_RUN )); then
     lens_index="$(state_get "lens.${repo}.${task}")"; lens_index="${lens_index:-0}"
     local -a lens_list; IFS=',' read -ra lens_list <<< "$lenses"
     lens="${lens_list[$(( lens_index % ${#lens_list[@]} ))]}"
@@ -497,21 +521,38 @@ run_entry() {
     preflight_container "$entry" "$engine" \
       || abort_precondition "$entry" "preflight: ${PREFLIGHT_DETAIL}"
     LOG_STAGE="build"
+  elif (( STAGE_RUN )); then
+    # A host login that fails is a Blocked ticket, not a died fire (PRP-004
+    # s4.3): the engine cannot judge, and nothing may stand in for it. preflight
+    # exits the shell it runs in, so it is asked in a subshell first.
+    LOG_RUNTIME="$runtime"
+    if stage_preflight_msg="$(preflight "$engine" 2>&1)"; then
+      preflight "$engine"
+    else
+      stage_preflight_msg="${stage_preflight_msg#meute: }"
+    fi
   else
     preflight "$engine"
     LOG_RUNTIME="$runtime"
   fi
 
-  # Unique branch and report path even if the slot fires twice in one day.
-  BRANCH="${BRANCH_PREFIX}/${task}-${DATE}"
-  local suffix=2
-  while git -C "$REPO_PATH" rev-parse --verify -q "$BRANCH" >/dev/null 2>&1; do
-    BRANCH="${BRANCH_PREFIX}/${task}-${DATE}.${suffix}"; suffix=$(( suffix + 1 ))
-  done
-  local report_rel="reports/${repo}/${task}-${DATE}.md"
+  # Unique branch and report path even if the slot fires twice in one day. A
+  # stage works the branch the row names and cuts no new one.
+  local suffix=2 report_rel
+  if (( STAGE_RUN )); then
+    BRANCH="$(jq -r '.branch' <<< "$entry")"
+    report_rel="reports/${repo}/${task}-${STAGE}-${DATE}.md"
+  else
+    BRANCH="${BRANCH_PREFIX}/${task}-${DATE}"
+    while git -C "$REPO_PATH" rev-parse --verify -q "$BRANCH" >/dev/null 2>&1; do
+      BRANCH="${BRANCH_PREFIX}/${task}-${DATE}.${suffix}"; suffix=$(( suffix + 1 ))
+    done
+    report_rel="reports/${repo}/${task}-${DATE}.md"
+  fi
   suffix=2
+  local report_stem="${report_rel%.md}"
   while [[ -e "${MEUTE_ROOT}/${report_rel}" ]]; do
-    report_rel="reports/${repo}/${task}-${DATE}.${suffix}.md"; suffix=$(( suffix + 1 ))
+    report_rel="${report_stem}.${suffix}.md"; suffix=$(( suffix + 1 ))
   done
 
   local base_ref="HEAD"
@@ -524,8 +565,38 @@ run_entry() {
   # here under set -e would pin the slot on it every fire, visible only in
   # the journal. Recorded on dry runs too: an unborn HEAD is a fact about the
   # repository, not an effect of running.
-  BASE_SHA="$(git -C "$REPO_PATH" rev-parse --verify -q "${base_ref}^{commit}")" \
-    || abort_entry "$entry" "no-head"
+  if (( STAGE_RUN )); then
+    # The base the build recorded, not the default branch's tip now: the review's
+    # diff is base...head, and the base is an ancestor of the branch.
+    base_ref="$(jq -r '.base' <<< "$entry")"
+    BASE_SHA="$(git -C "$REPO_PATH" rev-parse --verify -q "${base_ref}^{commit}")" || BASE_SHA=""
+  else
+    BASE_SHA="$(git -C "$REPO_PATH" rev-parse --verify -q "${base_ref}^{commit}")" \
+      || abort_entry "$entry" "no-head"
+  fi
+  # Everything a stage needs true before an engine is spent on it. Each failure
+  # ends the ticket Blocked: the branch is kept, nothing is published.
+  local stage_tip="" stage_why=""
+  if (( STAGE_RUN )); then
+    stage_tip="$(git -C "$REPO_PATH" rev-parse --verify -q "refs/heads/${BRANCH}^{commit}" 2>/dev/null)" || stage_tip=""
+    if [[ -n "$stage_preflight_msg" ]]; then
+      stage_why="preflight: ${stage_preflight_msg}"
+    elif [[ "$BRANCH" == refs/* || "$BRANCH" == -* ]]; then
+      stage_why="the row names ${BRANCH}, which is not a local branch a stage can work"
+    elif [[ -z "$BASE_SHA" ]]; then
+      stage_why="the recorded base commit is not in the repository"
+    elif [[ -z "$stage_tip" ]]; then
+      stage_why="branch missing: ${BRANCH} no longer exists"
+    elif [[ "$stage_tip" != "$stage_head" ]]; then
+      stage_why="the branch moved since it was reviewed: ${BRANCH} is at ${stage_tip:0:12}, the row recorded ${stage_head:0:12}"
+    fi
+    [[ -z "$stage_why" ]] || stage_block "$entry" "$stage_why"
+    # Not a verdict on the ticket: the owner has the branch open, which is how a
+    # draft is read. Stepped over and retried, the row untouched.
+    if [[ "$STAGE" == resolve ]] && scratch_branch_is_checked_out "$REPO_PATH" "$BRANCH"; then
+      abort_entry "$entry" "branch ${BRANCH} is checked out in the owner's repository"
+    fi
+  fi
   if [[ -n "$AUDIT_CLAIMS_FILE" ]]; then
     audit_claims="${RUN_TMP}/audit-claims.json"
     local claim_validation_error
@@ -565,7 +636,8 @@ run_entry() {
   # A dry run calls nothing outside this machine.
   local ticket_collect issue_content=""
   ticket_collect="$(jq -r '.ticket_collect // ""' <<< "$entry")"
-  if [[ -n "$ticket_collect" ]]; then
+  # A stage reads the ticket's own text; the issue fetch is the build's.
+  if [[ -n "$ticket_collect" ]] && (( ! STAGE_RUN )); then
     if (( DRY_RUN )); then
       issue_content="(the runner collects the issue here at run time)"
     else
@@ -580,13 +652,27 @@ run_entry() {
   # Said here, once, for every template that quotes the list: no rule names
   # these, and a model told "those prefixes exactly" would not try them.
   local allowed_note="${ALLOWED_TOOLS:-<none: no shell command is pre-approved>}"
+  # The resolve template carries the reviewer's findings; a missing sidecar is a
+  # Blocked ticket, not a resolve with nothing to resolve.
+  local stage_findings="" stage_appendix="" stage_report_path=""
+  # Not the real name: a review-2 must not learn from its own filename that it
+  # is a second look.
+  (( ! STAGE_RUN )) || stage_report_path="(the runner files it)"
+  if [[ "$STAGE" == resolve ]]; then
+    stage_findings="$(stage_findings_text "${repo}/$(jq -r '.ticket_id' <<< "$entry")")" \
+      || stage_block "$entry" "the review's findings were not recorded for this ticket"
+  elif (( STAGE_RUN )); then
+    stage_appendix="${RUN_TMP}/stage-appendix"
+    stage_review_appendix "$(jq -r '.build_report' <<< "$entry")" "$REPO_PATH" "$BASE_SHA" "$stage_head" \
+      > "$stage_appendix" || stage_block "$entry" "$STAGE_WHY"
+  fi
   if [[ ",${TOOLS}," == *,Bash,* ]]; then
     allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
   fi
   python3 "$MANIFEST_PY" render "$template" \
     "REPO_NAME=${repo}" "REPO_SPEC=${spec}" "REPO_PATH=${agent_path}" \
     "TASK=${task}" "TIER=${tier}" "DATE=${DATE}" "BRANCH=${BRANCH}" \
-    "FILE_BUDGET=${file_budget}" "LENS=${lens}" "REPORT_PATH=${report_rel}" \
+    "FILE_BUDGET=${file_budget}" "LENS=${lens}" "REPORT_PATH=${stage_report_path:-$report_rel}" \
     "ALLOWED_COMMANDS=${allowed_note}" \
     "DEFAULT_BRANCH=${base_ref}" "BASE_SHA=${BASE_SHA}" "UPSTREAM=$(jq -r '.upstream' <<< "$entry")" \
     "ETIQUETTE=$(jq -r '.etiquette' <<< "$entry")" \
@@ -594,8 +680,9 @@ run_entry() {
     "TICKET_ID=$(jq -r '.ticket_id' <<< "$entry")" \
     "TICKET_TITLE=$(jq -r '.ticket_title' <<< "$entry")" \
     "TICKET_NOTES=$(jq -r '.ticket_notes' <<< "$entry")" \
-    "ISSUE_CONTENT=${issue_content}" \
+    "ISSUE_CONTENT=${issue_content}" "FINDINGS=${stage_findings}" \
     > "$prompt_file" || die "prompt render failed for ${template}"
+  [[ -z "$stage_appendix" ]] || cat -- "$stage_appendix" >> "$prompt_file"
   if [[ -n "$audit_claims" ]]; then
     {
       printf '\n## Operator claim list\n\n```json\n'
@@ -646,7 +733,9 @@ run_entry() {
   # at. The check after the engine names a move; this closes the window
   # after that check, where a child the engine left running could still
   # commit before cleanup.
-  (( SCRATCH_LFS_OVERRIDE )) && DISCARD_BRANCH=1
+  # A stage's branch is the ticket's deliverable, never a scratch branch: it is
+  # not discarded (cleanup leaves it alone for a stage as well).
+  (( SCRATCH_LFS_OVERRIDE && ! STAGE_RUN )) && DISCARD_BRANCH=1
   trap 'outcome_on_exit cleanup' EXIT
   if (( CONTAINER_MODE )); then
     # A linked worktree's .git points at a host path that is not there on the
@@ -661,10 +750,22 @@ run_entry() {
     # command, never the run.
     local -a checkout_c=()
     if (( SCRATCH_LFS_OVERRIDE )); then checkout_c=( -c core.hooksPath=/dev/null ); fi
-    # From BASE_SHA, not $base_ref: the ref can move after it was resolved,
-    # and the tree checked out must be the one LFS detection was asked of.
-    git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q -b "$BRANCH" "$WORKTREE" "$BASE_SHA" 9>&- \
-      || abort_entry "$entry" "worktree-add-failed"
+    if [[ "$STAGE" == resolve ]]; then
+      # The branch itself, no -b: the resolve's commit lands on it. Its tip was
+      # asserted to be the reviewed head above.
+      git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q "$WORKTREE" "$BRANCH" 9>&- \
+        || abort_entry "$entry" "worktree-add-failed"
+    elif (( STAGE_RUN )); then
+      # A review reads the reviewed commit, detached: whatever its test runs
+      # write is lost with the checkout, and no ref of the ticket can move.
+      git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q --detach "$WORKTREE" "$stage_head" 9>&- \
+        || abort_entry "$entry" "worktree-add-failed"
+    else
+      # From BASE_SHA, not $base_ref: the ref can move after it was resolved,
+      # and the tree checked out must be the one LFS detection was asked of.
+      git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q -b "$BRANCH" "$WORKTREE" "$BASE_SHA" 9>&- \
+        || abort_entry "$entry" "worktree-add-failed"
+    fi
   fi
   if [[ -n "$collect" ]]; then collect_input "$entry" "$collect"; fi
   if [[ -z "$audit_claims" ]]; then
@@ -757,8 +858,9 @@ run_entry() {
     local branch_at head_at
     branch_at="$(git -C "$WORKTREE" rev-parse --verify -q "refs/heads/${BRANCH}^{commit}" 2>/dev/null)" || branch_at=""
     head_at="$(git -C "$WORKTREE" rev-parse --verify -q "HEAD^{commit}" 2>/dev/null)" || head_at=""
-    if [[ "$branch_at" != "$BASE_SHA" || "$head_at" != "$BASE_SHA" ]]; then
-      DISCARD_BRANCH=1
+    local expect_at="$BASE_SHA"; (( ! STAGE_RUN )) || expect_at="$stage_head"
+    if [[ "$branch_at" != "$expect_at" || "$head_at" != "$expect_at" ]]; then
+      (( STAGE_RUN )) || DISCARD_BRANCH=1
       abort_entry "$entry" "lfs-branch-moved-without-git-lfs"
     fi
   fi
@@ -783,7 +885,12 @@ run_entry() {
   fi
 
   local committed="-" imported=""
-  if (( WRITES_CODE )); then
+  # A stage run that did not finish -- a 429, a crash -- leaves its partial
+  # edits uncommitted: the branch must stay at the head the stage was given, or
+  # the retry would find it moved and end the ticket Blocked.
+  if (( STAGE_RUN )) && { (( RATE_LIMITED )) || [[ "$ENGINE_STATUS" != "ok" ]]; }; then
+    committed="none"
+  elif (( WRITES_CODE )); then
     local commit_rc=0
     committed="$(commit_worktree "$repo" "$task" "$lens")" || commit_rc=$?
     # 3: a refusal commit_worktree names on stdout (a commit git itself
@@ -815,6 +922,9 @@ run_entry() {
   # keeps its ticket: it must not fall through to retirement, which would drop
   # a build that was meant for review. Without the key none of this runs.
   local ticket_id; ticket_id="$(jq -r '.ticket_id' <<< "$entry")"
+  # A stage entry ends in its own transition (stage_conclude), never in a
+  # build's row write or its retirement of the ticket.
+  if (( STAGE_RUN )); then stage_conclude "$entry" "$report_rel" "$committed"; fi
   local row_written=0 review_failed=0
   if [[ -n "$ticket_id" && "$(jq -r '.review // false' <<< "$entry")" == "true" \
         && "$(jq -r '.stage_entry // false' <<< "$entry")" != "true" \
@@ -852,7 +962,7 @@ run_entry() {
   # A tier-3 ticket that produced a branch is delivered; retire it so the next
   # weekly slot does not redo work already awaiting review. A review handoff
   # that failed leaves it queued.
-  if (( ! row_written && ! review_failed )) && [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
+  if (( ! STAGE_RUN && ! row_written && ! review_failed )) && [[ -n "$ticket_id" && "$committed" != "-" && "$committed" != "none" && "$ENGINE_STATUS" == "ok" ]]; then
     python3 "$MANIFEST_PY" mark-delivered "$MANIFEST" "$repo" "$ticket_id" "$BRANCH" >/dev/null \
       && note "ticket ${ticket_id} delivered on ${BRANCH}; retired from the queue"
   fi
@@ -938,6 +1048,139 @@ abort_entry() {
           "task=$(jq -r '.task' <<< "$entry")" "detail=${detail}"
   advance_past "$(jq -r '.key' <<< "$entry")"
   exit 1
+}
+
+# --------------------------------------------------------------------------
+# The review pipeline's transitions (PRP-004 s4.3). They run inside run_entry's
+# dynamic scope and read its locals (report_rel, lens, base_ref, stage_head).
+#
+# Every way a ticket can fail here ends in `done`, Blocked, a report, no PR --
+# except a provider 429 and a spent pool, which WAIT: the row is left as it was.
+# --------------------------------------------------------------------------
+
+# Record the ticket's row as `done`, retire a machine-written ticket, and drop the
+# findings sidecar. $1 entry, $2 head the row should name. A row that will not
+# write is said in detail= and never passed over silently.
+stage_done() {
+  local entry="$1" head="$2" repo ticket
+  repo="$(jq -r '.repo' <<< "$entry")"; ticket="$(jq -r '.ticket_id' <<< "$entry")"
+  stage_row_put "$repo" "$ticket" done "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+      "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$head" \
+    || ENGINE_DETAIL="${ENGINE_DETAIL:+${ENGINE_DETAIL}; }stage-row-failed:done"
+  python3 "$MANIFEST_PY" mark-delivered "$MANIFEST" "$repo" "$ticket" "$BRANCH" >/dev/null || true
+  stage_findings_clear "${repo}/${ticket}"
+}
+
+# A Blocked ticket before an engine ran (or without one): a runner-written report
+# so the owner reads why, the row to done, one log line, and the fire ends. $1
+# entry, $2 reason (runner-worded or a report.py message; never model text).
+stage_block() {
+  local entry="$1" reason
+  reason="$(engine_detail_clean "$2")"
+  if (( DRY_RUN )); then
+    note "would block: key=$(jq -r '.key' <<< "$entry") ${reason}"
+    exit 0
+  fi
+  REPORT="## Summary
+
+**Blocked: ${reason}.** The ${STAGE} stage did not run to a verdict, so nothing advances: no pull request, and the branch \`${BRANCH}\` is kept for you."
+  ENGINE_STATUS="error"; ENGINE_DETAIL="blocked: ${reason}"; COST="-"; TURNS="-"
+  write_report "$report_rel" "$entry" "$engine" "none" "$base_ref" /dev/null ""
+  stage_done "$entry" "$stage_head"
+  advance_past "$(jq -r '.key' <<< "$entry")"
+  log_run "error" "kind=$(jq -r '.kind' <<< "$entry")" "repo=$(jq -r '.repo' <<< "$entry")" \
+          "task=$(jq -r '.task' <<< "$entry")" "tier=$(jq -r '.tier' <<< "$entry")" "engine=${engine}" \
+          "branch=${BRANCH}" "commit=-" "report=${report_rel}" "detail=${ENGINE_DETAIL}"
+  exit 1
+}
+
+# After the engine ran and the report is on disk: decide the transition. Sets
+# ENGINE_STATUS/ENGINE_DETAIL for the fire's one log line. $1 entry, $2 report
+# path (relative to MEUTE_ROOT), $3 what commit_worktree reported.
+stage_conclude() {
+  local entry="$1" rel="$2" committed="$3"
+  local repo ticket key file="${MEUTE_ROOT}/$2" result="" why="" tip="" new_tip=""
+  repo="$(jq -r '.repo' <<< "$entry")"; ticket="$(jq -r '.ticket_id' <<< "$entry")"
+  key="${repo}/${ticket}"
+  # The pool is spent, not the ticket: the hold was set above, the row stays.
+  if (( RATE_LIMITED )); then
+    ENGINE_DETAIL="${ENGINE_DETAIL:+${ENGINE_DETAIL}; }ticket ${ticket} stays at ${STAGE}"
+    return 0
+  fi
+  # Blocked with a verdict-less or failed run: an engine that failed, or one that
+  # said nothing a machine can read, is never read as approval.
+  stage_conclude_block() {
+    why="$(engine_detail_clean "$1")"
+    stage_report_note "$rel" "Blocked" "$(printf 'Blocked: %s. No pull request; the branch `%s` is kept.' "$why" "$BRANCH")"
+    stage_done "$entry" "$stage_head"
+    ENGINE_STATUS="error"; ENGINE_DETAIL="blocked: ${why}${ENGINE_DETAIL:+; ${ENGINE_DETAIL}}"
+    ENGINE_DETAIL="$(engine_detail_clean "$ENGINE_DETAIL")"
+  }
+  tip="$(git -C "$REPO_PATH" rev-parse --verify -q "refs/heads/${BRANCH}^{commit}" 2>/dev/null)" || tip=""
+  case "$STAGE" in
+    review|review-2)
+      if [[ "$ENGINE_STATUS" != "ok" ]]; then
+        stage_conclude_block "the ${STAGE} did not complete"; return 0
+      fi
+      if [[ "$tip" != "$stage_head" ]]; then
+        stage_conclude_block "the branch moved during the ${STAGE}"; return 0
+      fi
+      local verdict_json verdict
+      verdict_json="$(python3 "${MEUTE_ROOT}/lib/report.py" verdict "$file" 2>&1)" \
+        || { stage_conclude_block "no verdict: ${verdict_json#meute/report: }"; return 0; }
+      python3 "${MEUTE_ROOT}/lib/report.py" evidence "$file" "$ALLOWED_TOOLS" >/dev/null 2>"${RUN_TMP}/evidence-err" \
+        || { stage_conclude_block "no test evidence: $(sed 's/^meute\/report: //' "${RUN_TMP}/evidence-err" | head -n 1)"; return 0; }
+      verdict="$(jq -r '.verdict' <<< "$verdict_json")"
+      case "$verdict" in
+        approve)
+          # The publish slice wires the publisher in here. Until then an approve
+          # ends the ticket whatever `push:` says: no push, no PR, no token.
+          local push_note="push is off for this repo"
+          [[ "$(jq -r '.push // false' <<< "$entry")" != "true" ]] \
+            || push_note="push is on, but publishing is not built into this runner yet"
+          stage_report_note "$rel" "Outcome" "$(printf 'Verdict approve, with cited test evidence. Ticket done; %s, so no pull request was opened. The branch `%s` is yours to read.' "$push_note" "$BRANCH")"
+          stage_done "$entry" "$stage_head"
+          ENGINE_DETAIL="verdict=approve; ticket done (${push_note}), no PR" ;;
+        changes)
+          if [[ "$STAGE" == review ]]; then
+            if ! stage_findings_save "$key" "$verdict_json" \
+               || ! stage_row_put "$repo" "$ticket" resolve "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+                    "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$stage_head"; then
+              stage_conclude_block "the review asked for changes but the resolve row could not be written"; return 0
+            fi
+            ENGINE_DETAIL="verdict=changes; ticket moves to resolve"
+          else
+            stage_report_note "$rel" "Blocked" "$(printf 'Verdict changes after the resolve. No pull request; the branch `%s` is kept.' "$BRANCH")"
+            stage_done "$entry" "$stage_head"
+            ENGINE_DETAIL="verdict=changes after resolve; blocked, no PR"
+          fi ;;
+        reject)
+          stage_report_note "$rel" "Blocked" "$(printf 'Verdict reject. No pull request; the branch `%s` is kept.' "$BRANCH")"
+          stage_done "$entry" "$stage_head"
+          ENGINE_DETAIL="verdict=reject; blocked, no PR" ;;
+      esac
+      return 0 ;;
+    resolve)
+      if [[ "$ENGINE_STATUS" != "ok" ]]; then
+        stage_conclude_block "the resolve did not complete"; return 0
+      fi
+      # The resolve may add commits to the reviewed head and nothing else:
+      # history the reviewer judged is never rewritten under it.
+      new_tip="$tip"
+      if [[ -z "$new_tip" || "$new_tip" == "$stage_head" ]]; then
+        stage_conclude_block "the resolve changed nothing, so the findings stand"; return 0
+      fi
+      if ! git -C "$REPO_PATH" merge-base --is-ancestor "$stage_head" "$new_tip" 2>/dev/null; then
+        stage_conclude_block "the resolve did not build on the reviewed commit"; return 0
+      fi
+      if ! stage_row_put "$repo" "$ticket" review-2 "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+             "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$new_tip"; then
+        stage_conclude_block "the resolve committed but the review-2 row could not be written"; return 0
+      fi
+      stage_findings_clear "$key"
+      ENGINE_DETAIL="resolved; ticket moves to review-2 at ${new_tip:0:12}" ;;
+  esac
+  return 0
 }
 
 # A worktree holds only what git tracks. Build plumbing that is gitignored by

@@ -56,6 +56,7 @@ skip() { printf '  skip  %s\n        %s\n' "$1" "$2"; }
 
 source "$REPO/tests/test_resilience.sh"
 source "$REPO/tests/test_stages_write.sh"
+source "$REPO/tests/test_review_dispatch.sh"
 source "$REPO/tests/test_publish.sh"
 source "$REPO/tests/test_engines_codex.sh"
 source "$REPO/tests/test_codex_stdin.sh"
@@ -4716,17 +4717,20 @@ STUB
   printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly 2>&1 || true)"
   hasnt "cap: the stage entry passes the cap"        "$out" "already in flight"
-  has   "stage: aborted before Phase 4 can run it"   "$out" "detail=stage entries are not runnable before Phase 4"
+  has   "stage: a row on an unknown base is Blocked, no engine spent" "$out" "detail=blocked: the recorded base commit is not in the repository"
   has   "stage: ...logged as an error"               "$out" "status=error"
   has   "stage: the log line names the stage (resolve)" "$out" "stage=resolve"
   [[ -f "$root/stub/invocations" ]] && bad "stage: no engine ran" "the stub was invoked" || ok "stage: no engine ran"
   is    "stage: the cursor moved past it"            "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/resolve"
   is    "stage: no worktree was cut"                 "$(ls "$root/.worktrees" 2>/dev/null | wc -l)" "0"
-  # A dry run records the same abort and moves on.
+  is    "stage: the Blocked ticket's row is done"    "$(cut -f2 "$root/state/stages")" "done"
+  has   "stage: ...with a runner-written report"     "$(cat "$root"/reports/netlens/draft-ticket-resolve-*.md)" "Blocked: the recorded base commit is not in the repository"
+  # A dry run says what it would do and changes nothing.
+  printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   : > "$root/state/cursor"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly --dry-run 2>&1 || true)"
-  has   "stage: --dry-run still logs the abort"      "$out" "status=error"
-  is    "stage: ...and still advances the cursor"    "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/resolve"
+  has   "stage: --dry-run says it would block"       "$out" "would block: key=netlens/draft-ticket/NL-15/resolve"
+  is    "stage: ...and leaves the row alone"         "$(cut -f2 "$root/state/stages")" "resolve"
   # One fire, one line: the runner validates once but builds the queue three
   # times (the slot's, then both slots for the tier-3 scope).
   printf 'netlens/NL-99\treview\tmeute/x\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' >> "$root/state/stages"
@@ -4737,7 +4741,7 @@ STUB
   # stall the slot on a quota reading for an engine called "".
   printf 'netlens/NL-15\tpublish\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly 2>&1 || true)"
-  has   "stage: a publish entry is aborted, not gated on an empty engine" "$out" "detail=stage entries are not runnable before Phase 4"
+  has   "stage: a publish entry is aborted, not gated on an empty engine" "$out" "detail=the publish stage is not runnable yet"
   is    "stage: ...and the cursor moved past it too" "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/publish"
   has   "stage: the log line names the stage (publish)" "$out" "stage=publish"
   # status walks the same queue the runner does; an engine-less stage entry
@@ -4779,8 +4783,8 @@ STUB
   printf 'netlens/NL-14\treview\tmeute/x\tabc123\treports/x.md\tcodex\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly >/dev/null 2>&1 || true
   line="$(grep 'status=error' "$root/state/log" | tail -1)"
-  # ...but an aborted stage entry names the stage it was for.
-  local staged=$'	runtime=-	image=-	stage=review	pr=-'
+  # ...but a stage entry that could not run names the stage it was for.
+  local staged=$'	runtime=host	image=-	stage=review	pr=-'
   is  "log: an error line carries them too"         "${line: -${#staged}}" "$staged"
   # Everything that reads the log still counts this week.
   local status_out
@@ -7036,6 +7040,7 @@ test_p1_7b_rewritten_rename
 test_p26_unknown_policy_keys
 test_kv_writes_locked
 test_stages_write
+test_review_dispatch
 test_durable_decisions
 test_publish; test_publish_invariants
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"

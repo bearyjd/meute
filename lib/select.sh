@@ -116,7 +116,9 @@ eligible() {
   # snapshot. Checked per candidate rather than after selection: a fleet that
   # mixes engines must step over the one whose pool is spent or unmeasured,
   # not pin the rotation on it.
-  engine="${ENGINE_OVERRIDE:-$engine}"
+  # (A stage entry's engine is derived and cannot be retargeted; run_entry
+  # refuses the override, so its own pool is the one asked about.)
+  [[ "$stage_entry" == "true" ]] || engine="${ENGINE_OVERRIDE:-$engine}"
   quota_for_engine "$engine"
   if [[ "$QUOTA_PROBE" == "fail" ]]; then
     note "skipping ${key}: ${engine} quota unavailable"
