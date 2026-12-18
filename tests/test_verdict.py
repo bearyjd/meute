@@ -353,6 +353,10 @@ class VerdictCommand(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertEqual(done.stdout, "")
 
+    def test_a_rule_after_closed_front_matter_is_fine(self):
+        done = self.run_cli("---\nstatus: ok\n---\n---\n" + message(block("verdict: approve", "findings:")))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_numbered_list_lookalikes_are_no_verdict(self):
         for lead in ("1. verdict: changes", "1) verdict: reject", "> 12. verdict: reject"):
             done = self.run_cli(message(lead + "\n\n" + block("verdict: approve", "findings:")))
