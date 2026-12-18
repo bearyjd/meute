@@ -1,0 +1,7 @@
+2026-12-14T01:00:00+00:00	week=2026-50	slot=weekly	status=ok	repo=alpha	task=t	stage=build	detail=built
+2026-12-14T02:00:00+00:00	week=2026-50	slot=weekly	status=ok	repo=alpha	branch=meute/t-published	stage=review	detail=verdict=approve; ticket moves to publish
+2026-12-14T03:00:00+00:00	week=2026-50	slot=weekly	status=ok	repo=alpha	branch=meute/t-published	stage=publish	detail=published; checks=pass	pr=https://github.com/alpha/repo/pull/12
+2026-12-14T02:10:00+00:00	week=2026-50	slot=weekly	status=ok	repo=alpha	branch=meute/t-inflight	stage=review	detail=verdict=changes; ticket moves to resolve
+2026-12-14T02:20:00+00:00	week=2026-50	slot=weekly	status=ok	repo=beta	branch=meute/t-approved	stage=review	detail=verdict=approve; ticket done (push is off for this repo), no PR
+2026-12-14T02:30:00+00:00	week=2026-50	slot=weekly	status=error	repo=beta	branch=meute/t-blocked	stage=review	detail=blocked: no verdict: no verdict block
+2026-12-14T02:40:00+00:00	week=2026-50	slot=weekly	status=error	repo=delta	branch=meute/t-moved	stage=publish	detail=blocked: x

@@ -120,6 +120,12 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
   real engines or a live fleet; the publish token's real scope is untested (the
   PRP says the first publish is the test). Not built: publishing from
   `runtime: container` repos, a scheduled checks refresh, demotion.
+- Results surface (read-only; fixture-tested only): `meute results --json` and
+  the managed API `GET results` (capability `results` on `GET session`) report
+  each ticket's stage, review verdict, reviewed head, branch, draft PR and last
+  checks snapshot from `state/stages`, `state/prs` and `state/log`. It adds no
+  writes and no network calls. Not exercised against a live fleet, real engines
+  or a real remote; the plugin does not consume it yet.
 - Phase 6: GitHub MCP in the review stage. Not started.
 - Phase 7: spec and critique on Fable. Not started.
 - Open items in section 8, among them: the preflight cannot detect a revoked

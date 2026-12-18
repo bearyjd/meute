@@ -18,6 +18,9 @@ import receipt_keys
 
 
 API_VERSION = 1
+# Optional routes a client can detect on GET session; a Meute without the field
+# has none of them. Additions only, never removals.
+CAPABILITIES = ("results",)
 LIST_DEFAULT = 50
 LIST_MAX = 200
 # Stable error codes for responses that are not produced by a managed command.

@@ -139,7 +139,8 @@ class ManagedContractTests(ManagedFixture):
     def test_session_reports_api_version_and_scopes(self):
         status, body = self.get("session")
         self.assertEqual((status, body), (200, {"operator": "viewer", "scopes": ["read"],
-                                                 "api_version": 1}))
+                                                 "api_version": 1,
+                                                 "capabilities": ["results"]}))
 
     def test_list_limit_defaults_to_50_and_is_forwarded(self):
         self.controller.call.return_value = {"runs": [], "truncated": False}

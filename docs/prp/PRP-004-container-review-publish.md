@@ -1,6 +1,6 @@
 # PRP-004 — Container execution, a review stage, and publishing
 
-**Status:** Proposed; **Phase 1 built** (2026-09-22, §11); **Phase 4's dispatch slice and Phase 5's publish wiring built, stub-tested only** (see those sections) — hardened from the 2026-09-20 "Cross-Provider Agent
+**Status:** Proposed; **Phase 1 built** (2026-09-22, §11); **Phase 4's dispatch slice and Phase 5's publish wiring built, stub-tested only** (see those sections; a read-only results surface over them is built too, fixture-tested only) — hardened from the 2026-09-20 "Cross-Provider Agent
 Dispatch Fleet" PRP by `AUDIT.md`, then rewritten after an adversarial
 review of the first draft (§12). **Phase 2's remaining blocker is the
 owner's `just auth`** (§5 item 1, §8): Atelier's side is delivered —
@@ -638,6 +638,15 @@ GitHub would hold its slot forever. `meute prune` reads `state/prs`, asks
 `gh` (in the distrobox, or in-container) for each PR's state, and deletes
 local branches whose PR is merged. `meute status` shows the
 snapshot from `state/prs` and refreshes it the same way.
+
+**Results surface (built, fixture-tested only).** `meute results --json` and
+the managed API's `GET results` (capability `results`, see
+`docs/managed-api.md`) give one read-only, bounded, sanitized object per
+ticket: stage, review verdict, reviewed head, branch, PR url and the last
+checks snapshot, read from `state/stages`, `state/prs` and `state/log`. It
+writes nothing and calls no `gh`, git or model; the checks value is the
+publish-time snapshot, not live CI. Not exercised against a live fleet, real
+engines or a real remote.
 
 Amends PRP-001 §3 step 10 for these repos: the tier-3 branch is pushed.
 The invariant that replaces "never push": **nothing in `bin/` or `lib/`
