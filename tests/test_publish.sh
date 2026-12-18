@@ -175,6 +175,9 @@ test_publish() {
   [[ "$PUB_RC" != 0 ]] && ok "publish: push failure is nonzero" || bad "publish: push failure is nonzero" "rc=0"
   [[ ! -e "$d/state/prs" ]] && ok "publish: push failure writes no row" || bad "publish: push failure writes no row" "row exists"
   is "publish: push failure never reaches gh" "$(wc -c < "$d/gh-calls" | tr -d ' ')" "0"
+  hasnt "publish: an ordinary push failure does not claim a rerun resumes" "$(cat "$d/err")" "rerun resumes"
+  _pub_run "$d" STUB_GIT_RC=124
+  has "publish: a timed-out push says it may have landed" "$(cat "$d/err")" "rerun resumes"
 
   _pub_run "$d" STUB_GH_CREATE_RC=1 "STUB_GH_CHECKS_OUT=a${t}pass${t}1s${t}u"$'\n'
   has "publish: pr create status is checked even when a valid URL was printed" "$(cat "$d/err")" "pr create failed"
