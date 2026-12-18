@@ -348,6 +348,27 @@ class VerdictCommand(unittest.TestCase):
         self.assertEqual(len(done.stderr.strip().splitlines()), 1)
         self.assertIn("no verdict block", done.stderr)
 
+    def test_unclosed_front_matter_is_refused(self):
+        done = self.run_cli("---\nstatus: failed\n\nx\n\n" + block("verdict: approve", "findings:"))
+        self.assertEqual(done.returncode, 2)
+        self.assertEqual(done.stdout, "")
+
+    def test_numbered_list_lookalikes_are_no_verdict(self):
+        for lead in ("1. verdict: changes", "1) verdict: reject", "> 12. verdict: reject"):
+            done = self.run_cli(message(lead + "\n\n" + block("verdict: approve", "findings:")))
+            self.assertNotEqual(done.returncode, 0, lead)
+            self.assertEqual(done.stdout, "", lead)
+
+    def test_a_fifo_or_directory_is_refused_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "f")
+            os.mkfifo(fifo)
+            for path in (fifo, tmp):
+                done = subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", path],
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, 2)
+                self.assertEqual(done.stdout, "")
+
     def test_missing_file_is_nonzero(self):
         done = subprocess.run([sys.executable, os.path.join(REPO, "lib", "report.py"), "verdict", "/nonexistent/x.md"],
                               capture_output=True, text=True)
