@@ -16,8 +16,9 @@ Licence: AGPL-3.0. Spec: [`docs/prp/PRP-001-meute.md`](docs/prp/PRP-001-meute.md
 There are no tagged releases: `main` is the only line of development. What has
 changed and when is in [CHANGELOG.md](CHANGELOG.md); what is in progress and
 what is still open is in [docs/ROADMAP.md](docs/ROADMAP.md). The container path
-(`runtime: container`, PRP-004 phases 1 to 2b) is merged; the review stage and
-publishing (phases 3 to 7) are not built, so nothing here pushes or opens a PR.
+(`runtime: container`, PRP-004 phases 1 to 2b) is merged. The review stages
+(review, resolve, review-2) run on host repos, stub-tested only; publishing and
+the rest of phases 3 to 7 are not built, so nothing here pushes or opens a PR.
 `docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
 
 ## Requirements
@@ -1694,16 +1695,26 @@ is rebuilt). When the branch tip is not the commit the run made, or the row
 does not read back as written, the entry is logged as an error
 (`review-row-skipped:` or `review-row-failed:`) and the ticket stays queued;
 it is not retired. `mark-delivered` moves a retired machine ticket's row to
-`done`. Nothing reads these rows yet: the review stage is not built, and the
-runner still aborts a stage entry. So once a row exists, that ticket is not
-built again; each time the rotation reaches its stage entry the runner logs an
-aborted error for it, unless the reviewing engine (the one that did not build)
-has no readable quota or is under the floor, in which case the entry is not
-run and no abort is logged. To undo, set `review: false` and delete the
-ticket's line from `state/stages`. `review: true` is refused at validation
+`done`. The next fire runs the ticket's review (see below). To undo, set
+`review: false` and delete the ticket's line from `state/stages`. `review: true` is refused at validation
 unless a `tier3-review` tier exists, no `community:` entry shares the repo's
 name (rows are keyed `<name>/<ticket>`), and none of the repo's ticket ids
 contains a control character or a backslash.
+
+With `review: true` a ticket advances one stage per fire (PRP-004 section 4.3),
+on `runtime: host` repos: `review` by the engine that did NOT build it, then,
+on `changes`, `resolve` by the builder and a fresh-context `review-2`. The
+reviewer is told to try to break the change and to run the repo's tests; its
+verdict is read by `lib/report.py verdict` (strict: the message must end with
+the one verdict block), and it only stands if the report also cites a test run
+(a `## Test evidence` section, `lib/report.py evidence`). An `approve` ends the
+ticket in `done`; reject, no verdict, no evidence, a failed review or login, a
+moved branch and a second `changes` end it `done` with a Blocked note in the
+report and no PR. A review engine below the quota floor, or a 429 (which sets
+the 24 h hold), leaves the ticket waiting; `--engine` cannot change which
+engine reviews. Nothing pushes or opens a PR yet, whatever `push:` says, and a
+hand-written ticket stays `specced: true` after `done` until you flip it.
+A stage on a `runtime: container` repo is aborted; demotion is not built.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

@@ -1,6 +1,6 @@
 # PRP-004 — Container execution, a review stage, and publishing
 
-**Status:** Proposed; **Phase 1 built** (2026-09-22, §11) — hardened from the 2026-09-20 "Cross-Provider Agent
+**Status:** Proposed; **Phase 1 built** (2026-09-22, §11); **Phase 4's dispatch slice built, stub-tested only** (see the Phase 4 section) — hardened from the 2026-09-20 "Cross-Provider Agent
 Dispatch Fleet" PRP by `AUDIT.md`, then rewritten after an adversarial
 review of the first draft (§12). **Phase 2's remaining blocker is the
 owner's `just auth`** (§5 item 1, §8): Atelier's side is delivered —
@@ -545,6 +545,54 @@ the uniqueness rename, `mark-delivered` at `done`. The review-engine
 derivation and the cap exemption are already in `expand_tickets` from
 Phase 1; this phase is the first to exercise them. **Demotion** (§7) is built here, after Phase 3 has shown which
 errors exist to count.
+
+**Built, dispatch slice (stub engines only; NOT exercised against a live
+fleet, real engines or a real remote).** `bin/run.sh` runs `review`,
+`resolve` and `review-2` stage entries on `runtime: host` with the merged
+verdict parser (`report.py verdict`, strict rule) and `tasks/review.md`
+(`tasks/resolve.md` is new). The transitions are §4.3's: approve ends in
+`done`; changes goes to resolve, then review-2; reject, and anything but an
+approve from review-2, ends in `done`, *Blocked*, no PR; every `done` fires
+`mark-delivered`. What differs from the text above, on purpose:
+
+- **Stricter adversarial bar.** The review stage's reviewer is told to try
+  to break the change and to run the repo's tests (`tier3-review` now carries
+  the same verify allow-list as `tier3`). A verdict only stands if the report
+  cites a test run: a `## Test evidence` section with `Command:`,
+  `Exit status:` and quoted output, the command a test or lint run on the
+  stage's allow-list, and for an `approve` at least one run that exited 0
+  (`report.py evidence`). Without it the ticket is *Blocked — no test
+  evidence*, whatever the verdict, so a `changes` without evidence never
+  reaches resolve. This is a structural check on the final message, not
+  proof the command ran; a model set on fabricating a citation can, and the
+  human reading the draft is the backstop.
+- **review-2 is fresh.** Its prompt is the ticket, the original build report
+  and the diff (now with the resolve's commit in it); nothing the first review
+  said, and not its own stage name. The first review's findings travel to the
+  resolve through a sidecar file (`state/stage-findings/`) that is deleted as
+  soon as the resolve has run.
+- **A resolve that changes nothing is Blocked** rather than sent to review-2
+  (the findings would stand unanswered), and a resolve must build on the
+  reviewed commit (history the reviewer judged is never rewritten).
+- **Waiting is not Blocking.** A review engine below the quota floor, or a
+  429 (which sets the 24 h hold as for any run), leaves the row untouched and
+  the ticket waits; no report is written and nothing falls back to the build
+  engine. The gate sentence below asks for a *Blocked* report in that case;
+  this build follows §4.3 ("the ticket waits") and asserts no engine ran, no
+  PR, and the row unchanged. Blocked is for a ticket that cannot proceed:
+  no verdict, no evidence, a failed or non-zero review, a failed preflight,
+  a branch that moved or vanished, a diff over 200 kB (a partial diff is
+  not reviewed).
+- `--engine` cannot retarget a stage (refused, logged); the stage's engine is
+  derived from the row.
+- `approve` ends in `done` whatever `push:` says: **publish is not wired**
+  (`lib/publish.sh` stays uncalled; a `publish` row is still aborted). Nothing
+  here pushes, opens a PR or reads a token.
+- Not built: stages on `runtime: container` (a stage entry on a container repo
+  is aborted, logged), and **demotion**. A hand-written ticket stays
+  `specced: true` after `done`, as before this phase, so the next weekly slot
+  builds it again until the owner flips it; machine-written tickets are
+  retired.
 
 **Gate — three negative tests, each asserting no PR and a *Blocked*
 report:** a review report with no verdict block; a review stage that exits

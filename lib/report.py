@@ -10,6 +10,10 @@ Subcommands
     meta     <path>   -- front-matter as a JSON object
     verdict  <path>   -- the review stage's verdict block as JSON; nonzero if absent,
                          malformed or duplicated (PRP-004 4.3)
+    evidence <path> [allowed_tools]
+                      -- exit 0 when the review cites test evidence (PRP-004 4.3
+                         stricter bar: no verdict stands without it); nonzero
+                         with one line saying what is missing
     summary  <path>   -- one-line digest for a list view
     findings <path>   -- JSON list of findings, for `meute promote` to index into
     ticket   <path> <n> <id> [title]
@@ -491,6 +495,79 @@ def cmd_verdict(args: list) -> int:
     return 0
 
 
+# The stricter adversarial bar (a deliberate deviation from PRP-004 4.3): a
+# review that ran nothing proves nothing, so a verdict only stands when the
+# report cites the test run it rests on. The runner reads this, never the model:
+#
+#   ## Test evidence
+#   Command: <the command, exactly as run>
+#   Exit status: <integer>
+#   > <one or more quoted lines of its output>
+#
+# This is a structural check, NOT proof the command ran: the final message is
+# all the runner sees. It refuses the lazy cases (no section, no command, no
+# output, a command that is not a test run, and an approve with no passing run);
+# a model determined to fabricate a citation can still do so, and the human
+# reading the draft PR is the backstop for that.
+EVIDENCE_COMMAND_RE = re.compile(r"^Command:[ \t]*(\S.*?)[ \t]*$")
+EVIDENCE_EXIT_RE = re.compile(r"^Exit status:[ \t]*(-?[0-9]+)[ \t]*$")
+EVIDENCE_OUTPUT_RE = re.compile(r"^>[ \t]*\S")
+# Commands that read or print and so cannot be a test run, whatever they exit.
+NON_TEST_COMMANDS = ("ls", "cat", "echo", "printf", "true", "false", ":", "which", "command",
+                     "git", "head", "tail", "grep", "find", "sed", "awk", "pwd", "wc", "test", "[")
+ALLOWED_BASH_RE = re.compile(r"Bash\(([^()]*?)(?::\*)?\)")
+
+
+def _command_matches(command: str, allowed_tools: str) -> bool:
+    prefixes = [m.group(1).strip() for m in ALLOWED_BASH_RE.finditer(allowed_tools or "")]
+    if not prefixes:
+        return True
+    return any(command == p or command.startswith(p + " ") for p in prefixes if p)
+
+
+def parse_evidence(text: str, verdict: str = "", allowed_tools: str = "") -> dict:
+    """The cited test run in a review's final message, or ReportError saying what is missing.
+
+    No error message repeats text from the report.
+    """
+    body = section(text, "Test evidence")
+    if not body.strip():
+        raise ReportError("evidence: no Test evidence section")
+    commands, exits, outputs = [], [], 0
+    for line in body.splitlines():
+        match = EVIDENCE_COMMAND_RE.match(line)
+        if match:
+            commands.append(match.group(1))
+        match = EVIDENCE_EXIT_RE.match(line)
+        if match:
+            exits.append(int(match.group(1)))
+        if EVIDENCE_OUTPUT_RE.match(line):
+            outputs += 1
+    if not commands:
+        raise ReportError("evidence: no Command: line")
+    if not exits:
+        raise ReportError("evidence: no Exit status: line")
+    if not outputs:
+        raise ReportError("evidence: no quoted output")
+    tests = [c for c in commands if c.split()[0] not in NON_TEST_COMMANDS]
+    if not tests:
+        raise ReportError("evidence: the cited command is not a test run")
+    if not any(_command_matches(c, allowed_tools) for c in tests):
+        raise ReportError("evidence: the cited command is not one this stage may run")
+    if verdict == "approve" and 0 not in exits:
+        raise ReportError("evidence: approve with no passing test run cited")
+    return {"commands": commands, "exits": exits}
+
+
+def cmd_evidence(args: list) -> int:
+    meta, body = read(args[0])
+    if meta.get("status") not in (None, "ok") or body.lstrip().startswith(FAILED_MARKER):
+        raise ReportError("evidence: the run did not produce a report")
+    verdict = parse_verdict(body)["verdict"]
+    print(json.dumps(parse_evidence(body, verdict, args[1] if len(args) > 1 else "")))
+    return 0
+
+
 def cmd_meta(args: list) -> int:
     meta, _ = read(args[0])
     print(json.dumps(meta))
@@ -530,6 +607,7 @@ COMMANDS = {"meta": cmd_meta, "summary": cmd_summary, "findings": cmd_findings,
 
 
 COMMANDS["verdict"] = cmd_verdict
+COMMANDS["evidence"] = cmd_evidence
 
 
 def fail(message: str) -> int:

@@ -208,14 +208,19 @@ tiers:
     network: proxied
   # The review stage's blast radius (PRP-004 §4.3): the engine that did NOT
   # write a tier-3 branch reads it and renders a verdict. It can diff and
-  # read the log; it cannot edit, so a bad review costs a stage, not a branch.
+  # read the log, and run the repo's own test and lint commands -- the review
+  # must cite a test run or the runner discards its verdict. It cannot edit
+  # tracked files, and its checkout is thrown away after the run, so a bad
+  # review costs a stage, not a branch.
   # No task names this tier -- the queue builder puts a ticket here itself
   # when state/stages says its branch is awaiting review.
   tier3-review:
     description: Reads a tier-3 branch and renders a verdict. Never edits.
     tools: "Read,Grep,Glob,Bash"
     permission_mode: dontAsk
-    # No allow-list: claude runs read-only git diff, log and show by itself.
+    # The same list the builder verifies with: no installs, no network, no
+    # interpreters. claude also runs read-only git diff, log and show by itself.
+    allowed_tools: *verify_commands
     writes_code: false                            # codex gets -s read-only
     network: proxied
 

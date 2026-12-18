@@ -244,6 +244,9 @@ def stage_entry(item: dict, row: dict, tiers: dict) -> dict:
             "base": row["base"],
             "build_report": row["build_report"],
             "reviewed_head": row["reviewed_head"],
+            # The engine that built the branch, whatever stage this is: a row is
+            # rewritten with it, and a review's own engine is the other one.
+            "build_engine": row["engine"],
             "engine": engine,
             "tier": tier_name,
             "key": f"{item['key']}/{stage}"}
