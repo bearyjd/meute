@@ -1049,7 +1049,7 @@ main() {
     status)   cmd_status "$@" ;;
     doctor)   local arg
               for arg in "$@"; do
-                [[ "$arg" == --pilot* ]] && exec /usr/bin/python3 -B "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
+                [[ "$arg" == --pil* ]] && exec /usr/bin/python3 -B "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
               done
               cmd_doctor "$@" ;;
     health)   cmd_health "$@" ;;

@@ -117,6 +117,7 @@ class CheckTests(unittest.TestCase):
         level, _, detail = pilot.check_ledger(base.name, make_runner())
         self.assertEqual(level, pilot.OK)
         self.assertIn("no ledger yet", detail)
+        self.assertIn("this checkout's state/", detail)
 
     def test_ledger_with_a_marker_but_unreadable_store_fails(self):
         base = tree(store=False, marker=True)
@@ -159,6 +160,28 @@ class CheckTests(unittest.TestCase):
         level, _, detail = pilot.check_recovery_timer(ROOT, make_runner(table))
         self.assertEqual(level, pilot.FAIL)
         self.assertIn("cannot tell which checkout", detail)
+
+    def test_a_second_execstart_entry_is_a_failure(self):
+        two = units()
+        two[("meute-daily.service", "ExecStart")] = (
+            f"{{ path={ROOT}/bin/meute ; argv[]=a managed-run scheduled daily ; }}\n"
+            "{ path=/other/bin/meute ; argv[]=x ; }")
+        level, _, detail = pilot.check_slots(ROOT, make_runner(two))
+        self.assertEqual(level, pilot.FAIL)
+        self.assertIn("cannot tell which checkout", detail)
+        mirror = units()
+        mirror[("meute-managed-recover.service", "ExecStart")] = (
+            f"{{ path={ROOT}/bin/meute ; argv[]=a run ; }}\n"
+            "{ path=/other/bin/meute ; argv[]=x managed-run recover ; }")
+        self.assertEqual(pilot.check_recovery_timer(ROOT, make_runner(mirror))[0], pilot.FAIL)
+
+    def test_a_semicolon_in_a_path_never_leaks_unit_text_into_the_message(self):
+        odd = units()
+        odd[("meute-daily.service", "ExecStart")] = (
+            f"{{ path=/a b ; argv[]=x {ROOT}/bin/meute managed-run scheduled daily }}")
+        level, _, detail = pilot.check_slots(ROOT, make_runner(odd))
+        self.assertEqual(level, pilot.FAIL)
+        self.assertNotIn("argv[]", detail)
 
     def test_the_binary_name_and_subcommand_must_match_whole_words(self):
         evil = units()
@@ -345,6 +368,12 @@ class DispatchTests(unittest.TestCase):
 
     def test_pilot_with_a_value_or_prefix_is_not_the_legacy_doctor(self):
         for arg in ("--pilot=1", "--pilots"):
+            done = self.run_meute(arg)
+            self.assertEqual(done.returncode, 2, arg)
+            self.assertNotIn("binaries", done.stdout, arg)
+
+    def test_a_mistyped_pilot_flag_is_a_usage_error_not_the_legacy_doctor(self):
+        for arg in ("--pilo", "--pil"):
             done = self.run_meute(arg)
             self.assertEqual(done.returncode, 2, arg)
             self.assertNotIn("binaries", done.stdout, arg)
