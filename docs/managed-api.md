@@ -184,7 +184,7 @@ know: new fields can be added to any object without a version bump (the
 
 | Route | Scope | Request | Success |
 | --- | --- | --- | --- |
-| `GET session` | any valid token | none | 200 `{"operator", "scopes", "api_version": 1}` |
+| `GET session` | any valid token | none | 200 `{"operator", "scopes", "api_version": 1, "capabilities": [...]}` |
 | `GET runs?limit=N` | `read` | `limit`: 1 to 200, default 50 | 200 `{"runs": [...], "truncated": bool}` |
 | `GET run?id=<32 hex>` | `read` | `id` | 200 run |
 | `POST start` | `start` | `{"selection_id", "request_key"}` | 202 run (`launching`) or 200 run |
@@ -193,6 +193,7 @@ know: new fields can be added to any object without a version bump (the
 | `GET budget` | `read` | none | 200 `{"manifest", "effective", "override", "week", "spent", "remaining"}` |
 | `POST budget` | `budget` | `{"kind": "cost"\|"runs", "amount", "expect"?, "reason"?}` | 200 `{"ok", "changed", "old", "new"}` |
 | `GET inbox`, `GET finding` | `read` | as the browser inbox | 200 |
+| `GET results?limit=N` | `read` | `limit`: 1 to 200, default 50 | 200 results document (see [Results](#results)); needs the `results` capability |
 
 `runs` always contains every run that is `launching`, `running` or `stopping`,
 and every `unconfirmed` run that has not been reconciled (still holding the
@@ -212,6 +213,57 @@ A run object has: `id`, `origin`, `slot`, `phase` (`launching`, `running`,
 `scratch_cleanup_pending`, `retire_pending` and `can_stop`. `retire_pending`
 is true while Meute still owes a reset of the run's `failed` systemd unit
 after a stop, a failed finish or a reconcile (see Stopping); a client can show it as an unretired unit.
+
+### Capabilities
+
+`GET session` carries `capabilities`, an array of strings naming optional
+routes this Meute serves. A Meute that predates the field omits it, and a
+client treats a missing field as no capabilities. Capabilities are only ever
+added. Today: `results` (the `GET results` route). The v1 behaviour of every
+other route is unchanged, and `api_version` stays 1.
+
+### Results
+
+`GET results` (and `meute results --json`, the same document from the same code)
+says where each tier-3 ticket stands. It is read-only: it reads `state/stages`,
+`state/prs` and `state/log` and never writes them, never calls `gh` or git, never
+starts a model, and the socket and token rules are those of every other route
+(owner-only socket, `read` scope, Host/Origin checks).
+
+```json
+{"schema": 1, "truncated": false, "results": [{
+  "key": "alpha/t-published", "repo": "alpha", "ticket": "t-published",
+  "phase": "published", "stage": "done", "outcome": "published",
+  "verdict": "approve",
+  "reviewed_head": "1111111111111111111111111111111111111111",
+  "branch": "meute/t-published",
+  "pr_url": "https://github.com/alpha/repo/pull/12", "checks": "pass",
+  "updated": "2026-12-14T03:00:00+00:00"}]}
+```
+
+A ticket appears once its first build with `review: true` has committed (that
+is when its `state/stages` row is written); earlier work is not listed. Newest
+`updated` first (tickets with no log line last); `truncated` is true when more
+tickets than `limit` exist, so the response is bounded.
+
+| Field | Values |
+| --- | --- |
+| `phase` | `in-flight` (stage is not `done`), `published` (done, with a PR), `done` (done, no PR) |
+| `stage` | `review`, `resolve`, `review-2`, `publish`, `done` (the row's stage) |
+| `outcome` | `null` while in flight; then `published`, `approved` (approved, `push: false`, no PR) or `blocked` |
+| `verdict` | `approve`, `changes`, `reject` or `null`: the runner's own note of the latest review, taken from `state/log`, never parsed from model text here; `null` when none was logged or the review was Blocked without one |
+| `reviewed_head` | the commit the review judged (40 or 64 hex), `null` for a legacy five-column row |
+| `branch` | the scratch branch |
+| `pr_url` | the draft PR, only a `https://github.com/<owner>/<repo>/pull/<n>` url whose recorded head equals `reviewed_head` and is unambiguous; else `null` |
+| `checks` | `none`, `pending`, `pass` or `fail`: the snapshot publish took when it opened the PR (refresh with `meute prs --refresh`; not live CI). `none` is also no PR, no CI, and anything unrecognised: never green |
+| `updated` | timestamp of the ticket's latest review/resolve/publish log line, or `null` |
+
+`repo`, `ticket` and `branch` can come from a repository or a model, so each is
+stripped of control characters, redacted (lib/redact.py) and cut at 200
+characters. Clients must ignore unknown fields; `schema` changes only for a
+breaking change. Fixtures: `tests/fixtures/results/`; contract tests:
+`tests/test_results.py`. Errors are the table below (`bad-request` for a bad
+`limit`, `permission-denied` without `read`).
 
 ### Budget
 

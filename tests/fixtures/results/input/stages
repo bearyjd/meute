@@ -1,0 +1,7 @@
+alpha/t-published	done	meute/t-published	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/alpha/t-build.md	claude	1111111111111111111111111111111111111111
+alpha/t-inflight	resolve	meute/t-inflight	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/alpha/t-build.md	codex	2222222222222222222222222222222222222222
+beta/t-approved	done	meute/t-approved	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/beta/t-build.md	claude	3333333333333333333333333333333333333333
+beta/t-blocked	done	meute/t-blocked	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/beta/t-build.md	claude	4444444444444444444444444444444444444444
+gamma/t-legacy	review	meute/t-legacy	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/gamma/t-build.md	claude
+delta/t-odd	publish	meute/t-odd[31m	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/delta/t-build.md	claude	5555555555555555555555555555555555555555
+delta/t-moved	publish	meute/t-moved	bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	reports/delta/t-build.md	claude	6666666666666666666666666666666666666666
