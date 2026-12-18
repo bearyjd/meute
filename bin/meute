@@ -81,12 +81,13 @@
 #   managed-run <start|stop|list|status|reconcile|recover>
 #                                 local managed host-run prototype, with JSON results
 #   managed-token create --operator N --scopes read,start,stop,reconcile,budget --credentials FILE [--plaintext-file F]
-#   doctor --pilot [--browser FILE --paseo FILE] [--maintenance-ack]
-#                                 read-only checklist before the first managed pilot; starts nothing,
-#                                 prints no token; last line is the first failing step
 #   managed-token check --browser FILE --paseo FILE
 #                                 issue a managed API token (prints it once) / verify the
 #                                 browser and Paseo credential files share none
+#   doctor --pilot [--browser FILE --paseo FILE] [--maintenance-ack]
+#                                 read-only checklist for the first managed pilot (anywhere in the
+#                                 args); starts nothing, prints no token; exit 1 unless every step
+#                                 is ok or warn; the last line says what is left
 #   select show <id> [--json]     a selection and its status: staged, expired, cancelled, consumed
 #   select cancel <id> --operator O
 #                                 the selection's own operator withdraws it (idempotent)
@@ -1046,7 +1047,10 @@ main() {
   command -v jq >/dev/null || die "jq is required"
   case "$command" in
     status)   cmd_status "$@" ;;
-    doctor)   if [[ "${1:-}" == --pilot ]]; then exec python3 "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"; fi
+    doctor)   local arg
+              for arg in "$@"; do
+                [[ "$arg" == --pilot ]] && exec /usr/bin/python3 "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
+              done
               cmd_doctor "$@" ;;
     health)   cmd_health "$@" ;;
     install-timers) cmd_install_timers "$@" ;;
