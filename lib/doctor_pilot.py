@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True   # a read-only tool leaves no .pyc behind
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
@@ -47,8 +48,10 @@ sys.path.insert(0, os.path.join(ROOT, "tui"))
 RUNBOOK = "docs/MANAGED-RUN-OPERATIONS.md#prepare-a-maintenance-window"
 PLUGIN_SCOPES = {"read", "start", "stop"}   # what the pilot's plugin credential should hold
 INSTALL = "meute install-timers --managed-slot daily"
+INSTALLABLE = {"recovery timer", "managed slot"}   # the TODO steps install-timers fixes
 OK, WARN, TODO, FAIL, INFO = "ok", "warn", "TODO", "FAIL", "info"
 BUSY_PHASES = ("launching", "running", "stopping")
+LEDGER_LIMIT = 200   # managed_runs.LIST_MAX: every live or held run, plus the 200 newest others
 
 
 def sh(argv, timeout=8):
@@ -66,13 +69,31 @@ def unit_property(unit, prop, runner=sh):
 
 
 def exec_root(exec_start):
-    """The checkout a unit's ExecStart runs: `<root>/bin/meute`, else None."""
-    match = re.search(r"path=(\S+)/bin/meute\b", exec_start or "")
+    """The checkout a unit's ExecStart runs: the directory above `bin/meute` in
+    `path=<root>/bin/meute ;`, or None when that cannot be read (a wrapper, a
+    relative path, anything unexpected). None is never treated as a match."""
+    match = re.search(r"path=(/.+?)/bin/meute\s*;", exec_start or "")
     return os.path.realpath(match.group(1)) if match else None
 
 
+def runs_subcommand(exec_start, *words):
+    """True when ExecStart runs `managed-run <words...>` as whole words."""
+    return re.search(r"managed-run " + r"\s+".join(map(re.escape, words)) + r"(?=\s|;|\}|$)",
+                     exec_start or "") is not None
+
+
+def same_checkout(exec_start, root):
+    """(True, None) same checkout; (False, text) otherwise, including unreadable."""
+    other = exec_root(exec_start)
+    if other is None:
+        return False, "cannot tell which checkout it runs"
+    if other != os.path.realpath(root):
+        return False, f"it runs the checkout at {other}, not this one: run this command from that checkout"
+    return True, None
+
+
 def check_modules(root, runner=sh):
-    rc, _ = runner(["/usr/bin/python3", "-c", "import dbus, gi, yaml"])
+    rc, _ = runner(["/usr/bin/python3", "-B", "-c", "import dbus, gi, yaml"])
     if rc == 0:
         return OK, "python3 modules", "dbus, gi and yaml import under /usr/bin/python3"
     return FAIL, "python3 modules", ("/usr/bin/python3 cannot import dbus, gi and yaml "
@@ -131,29 +152,26 @@ def check_recovery_timer(root, runner=sh):
     if unit_property(unit, "ActiveState", runner) != "active":
         return FAIL, "recovery timer", f"{unit} is installed but not active"
     service = unit_property("meute-managed-recover.service", "ExecStart", runner)
-    if service is None or "managed-run recover" not in service:
+    if service is None or not runs_subcommand(service, "recover"):
         return FAIL, "recovery timer", "meute-managed-recover.service does not run `managed-run recover`"
-    other = exec_root(service)
-    if other and other != os.path.realpath(root):
-        return FAIL, "recovery timer", f"the recovery unit runs the checkout at {other}, not this one"
+    same, why = same_checkout(service, root)
+    if not same:
+        return FAIL, "recovery timer", f"the recovery unit: {why}"
     return OK, "recovery timer", f"{unit} is active and runs `managed-run recover` from this checkout"
 
 
 def check_slots(root, runner=sh):
-    managed, foreign = [], []
+    managed = []
     for slot in ("daily", "weekly"):
         exec_start = unit_property(f"meute-{slot}.service", "ExecStart", runner)
         if exec_start is None:
             return FAIL, "managed slot", "cannot ask the systemd user manager"
-        if f"managed-run scheduled {slot}" not in exec_start:
+        if not runs_subcommand(exec_start, "scheduled", slot):
             continue
-        other = exec_root(exec_start)
-        if other and other != os.path.realpath(root):
-            foreign.append((slot, other))
+        same, why = same_checkout(exec_start, root)
+        if not same:
+            return FAIL, "managed slot", f"the {slot} unit: {why}"
         managed.append(slot)
-    if foreign:
-        return FAIL, "managed slot", (f"the {foreign[0][0]} unit runs the checkout at {foreign[0][1]}, not this "
-                                      f"one: run this command from that checkout")
     if not managed:
         return TODO, "managed slot", "no slot uses the managed launcher yet"
     for slot in managed:
@@ -170,7 +188,7 @@ def check_ledger(root, runner=sh):
     store = os.path.join(state, "managed-runs", "runs.sqlite3")
     if not os.path.lexists(store) and not os.path.lexists(os.path.join(state, ".managed-runs-initialized")):
         return OK, "ledger", "no ledger yet in this checkout (the first managed run creates it)"
-    rc, out = runner(["/usr/bin/python3", os.path.join(HERE, "managed_runs.py"), "list", "--limit", "1"])
+    rc, out = runner(["/usr/bin/python3", "-B", os.path.join(HERE, "managed_runs.py"), "list", "--limit", str(LEDGER_LIMIT)])
     if rc is None or rc != 0:
         return FAIL, "ledger", "could not read it with `meute managed-run list`"
     try:
@@ -182,7 +200,8 @@ def check_ledger(root, runner=sh):
     if busy:
         return FAIL, "ledger", (f"{len(busy)} run(s) are active, held or have cleanup pending; "
                                 f"settle them before a maintenance window")
-    return OK, "ledger", "no active runs, holds or pending cleanup"
+    return OK, "ledger", (f"no active or held run and no pending cleanup among the live runs and the "
+                          f"{LEDGER_LIMIT} newest others")
 
 
 def run_checks(root, browser=None, paseo=None, runner=sh):
@@ -219,7 +238,11 @@ def report(results, maintenance_ack=False):
     elif todo:
         lines.append(f"  not ready, nothing wrong: still to do before live controls: {', '.join(todo)}. "
                      f"Before the window: back up, drain, inspect the generated units ({RUNBOOK}).")
-        if maintenance_ack:
+        installable = [n for n in todo if n in INSTALLABLE]
+        if "writes flag" in todo:
+            lines.append("  the writes flag is the owner's to set (state/fleet-writes.enabled); "
+                         "installing timers does not set it.")
+        if installable and maintenance_ack:
             lines.append(f"  inside the window the runbook installs the pilot slot with: {INSTALL}")
     else:
         note = f" ({len(warned)} warning(s): {', '.join(warned)})" if warned else ""
@@ -229,7 +252,7 @@ def report(results, maintenance_ack=False):
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(prog="meute doctor --pilot")
+    cli = argparse.ArgumentParser(prog="meute doctor --pilot", allow_abbrev=False)
     cli.add_argument("--pilot", action="store_true", required=True)
     cli.add_argument("--browser", metavar="FILE")
     cli.add_argument("--paseo", metavar="FILE")

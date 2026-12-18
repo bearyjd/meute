@@ -24,7 +24,7 @@ def make_runner(properties=None, python_rc=0, ledger=None, ledger_rc=0):
         if argv[:3] == ["systemctl", "--user", "show"]:
             value = properties.get((argv[3], argv[5]))
             return (None, "") if value is None else (0, value + "\n")
-        if argv[0] == "/usr/bin/python3" and argv[1] == "-c":
+        if argv[:3] == ["/usr/bin/python3", "-B", "-c"]:
             return python_rc, ""
         if argv[0] == "/usr/bin/python3" and argv[-3:-1] == ["list", "--limit"]:
             return ledger_rc, json.dumps({"runs": ledger or [], "truncated": False})
@@ -142,6 +142,43 @@ class CheckTests(unittest.TestCase):
         self.addCleanup(base.cleanup)
         self.assertEqual(pilot.check_ledger(base.name, lambda argv, timeout=8: (0, "not json"))[0], pilot.FAIL)
 
+    def test_an_unreadable_execstart_is_a_failure_never_the_same_checkout(self):
+        for odd in (f"{{ path=/usr/bin/env ; argv[]=/usr/bin/env {ROOT}/bin/meute managed-run scheduled daily }}",
+                    "{ path=/tmp/my dir/bin/meute ; argv[]=x managed-run scheduled daily }",
+                    "{ path=bin/meute ; argv[]=bin/meute managed-run scheduled daily }"):
+            table = units()
+            table[("meute-daily.service", "ExecStart")] = odd
+            level, _, detail = pilot.check_slots(ROOT, make_runner(table))
+            if "/tmp/my dir" in odd:   # spaces are readable; it is simply another checkout
+                self.assertEqual(level, pilot.FAIL, odd)
+            else:
+                self.assertEqual(level, pilot.FAIL, odd)
+                self.assertIn("cannot tell which checkout", detail)
+        table = units()
+        table[("meute-managed-recover.service", "ExecStart")] = f"{{ path=/usr/bin/env ; argv[]=env {ROOT}/bin/meute managed-run recover }}"
+        level, _, detail = pilot.check_recovery_timer(ROOT, make_runner(table))
+        self.assertEqual(level, pilot.FAIL)
+        self.assertIn("cannot tell which checkout", detail)
+
+    def test_the_binary_name_and_subcommand_must_match_whole_words(self):
+        evil = units()
+        evil[("meute-daily.service", "ExecStart")] = f"{{ path={ROOT}/bin/meute-evil ; argv[]=x managed-run scheduled daily }}"
+        self.assertEqual(pilot.check_slots(ROOT, make_runner(evil))[0], pilot.FAIL)
+        longer = units()
+        longer[("meute-managed-recover.service", "ExecStart")] = f"{{ path={ROOT}/bin/meute ; argv[]=x managed-run recover-x }}"
+        self.assertEqual(pilot.check_recovery_timer(ROOT, make_runner(longer))[0], pilot.FAIL)
+        daily_x = units()
+        daily_x[("meute-daily.service", "ExecStart")] = f"{{ path={ROOT}/bin/meute ; argv[]=x managed-run scheduled daily-x }}"
+        self.assertEqual(pilot.check_slots(ROOT, make_runner(daily_x))[0], pilot.TODO)
+
+    def test_the_ledger_is_listed_with_the_widest_limit(self):
+        base = tree()
+        self.addCleanup(base.cleanup)
+        runner = make_runner()
+        pilot.check_ledger(base.name, runner)
+        listing = [c for c in runner.calls if "list" in c][0]
+        self.assertEqual(listing[-2:], ["--limit", "200"])
+
     def test_writes_flag_is_read_from_the_given_checkout(self):
         base = tree()
         self.addCleanup(base.cleanup)
@@ -223,11 +260,26 @@ class ReportTests(unittest.TestCase):
         self.assertIn("back up, drain, inspect", text)
 
     def test_install_command_only_with_ack_and_only_when_nothing_failed(self):
-        todo = self.results(pilot.OK, pilot.OK, pilot.TODO)
+        todo = self.results(pilot.OK, pilot.OK, pilot.OK, pilot.OK, pilot.TODO)   # recovery timer missing
         self.assertNotIn("install-timers", pilot.report(todo)[0])
         self.assertIn("install-timers --managed-slot daily", pilot.report(todo, maintenance_ack=True)[0])
-        failed = self.results(pilot.FAIL, pilot.OK, pilot.TODO)
+        failed = self.results(pilot.FAIL, pilot.OK, pilot.OK, pilot.OK, pilot.TODO)
         self.assertNotIn("install-timers", pilot.report(failed, maintenance_ack=True)[0])
+
+    def test_a_writes_flag_todo_alone_never_prints_the_install_command(self):
+        only_flag = self.results(pilot.OK, pilot.OK, pilot.TODO, pilot.OK, pilot.OK, pilot.OK, pilot.OK)
+        text, code = pilot.report(only_flag, maintenance_ack=True)
+        self.assertEqual(code, 1)
+        self.assertNotIn("install-timers", text)
+        self.assertIn("the owner's to set", text)
+
+    def test_install_command_when_the_timer_or_slot_is_the_todo(self):
+        for idx in (4, 5):
+            levels = [pilot.OK] * 7
+            levels[idx] = pilot.TODO
+            names = self.NAMES
+            text, _ = pilot.report([(lvl, names[i], "d") for i, lvl in enumerate(levels)], maintenance_ack=True)
+            self.assertIn("install-timers --managed-slot daily", text)
 
     def test_all_ok_exits_0_and_never_prints_the_install_command(self):
         text, code = pilot.report(self.results(*[pilot.OK] * 7), maintenance_ack=True)
@@ -268,7 +320,8 @@ class ReportTests(unittest.TestCase):
             if argv[0] == "systemctl":
                 self.assertEqual(argv[1:3], ["--user", "show"])
             else:
-                self.assertTrue(argv[1] == "-c" or argv[-3:-1] == ["list", "--limit"], argv)
+                self.assertEqual(argv[1], "-B", argv)  # no bytecode written by a read-only tool
+                self.assertTrue(argv[2] == "-c" or argv[-3:-1] == ["list", "--limit"], argv)
 
 
 class DispatchTests(unittest.TestCase):
@@ -289,6 +342,17 @@ class DispatchTests(unittest.TestCase):
         done = self.run_meute("--pilot")
         self.assertEqual(done.returncode, 1)
         self.assertIn("FAIL credentials: not checked", done.stdout)
+
+    def test_pilot_with_a_value_or_prefix_is_not_the_legacy_doctor(self):
+        for arg in ("--pilot=1", "--pilots"):
+            done = self.run_meute(arg)
+            self.assertEqual(done.returncode, 2, arg)
+            self.assertNotIn("binaries", done.stdout, arg)
+
+    def test_no_bytecode_is_written(self):
+        before = set(Path(ROOT, "lib").glob("__pycache__/*"))
+        self.run_meute("--pilot", "--paseo", "/nonexistent")
+        self.assertEqual(set(Path(ROOT, "lib").glob("__pycache__/*")) - before, set())
 
     def test_unknown_flag_is_a_usage_error(self):
         self.assertEqual(self.run_meute("--pilot", "--bogus").returncode, 2)
