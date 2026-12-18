@@ -70,7 +70,7 @@ record:
    and even where it could, `bin/quota.sh` has no Codex probe, so
    `eligible()` steps over every Codex entry. `lib/engines.sh:11` admits
    its failure shape "is not yet observed".
-3. **There is no review stage and no publishing.** Tier-3 output is a
+3. **There is no review stage and no publishing** (as filed; see Status). Tier-3 output is a
    local `meute/*` branch the owner must check out to read. PRP-003 §1
    names review capacity as the bottleneck; the one tier-3 draft in three
    weeks was reviewed by nobody but the owner.
@@ -851,7 +851,7 @@ What running it disclosed, in the order it changed the design:
   there. Delete the row (the specced ticket then builds afresh) or append
   the commit by hand. `state/log`'s `stage=` now also carries `review`,
   `resolve` and `publish` (`review-2` logs as `review`), on the line that
-  aborts a stage entry; nothing runs those stages yet. Result fields the
+  aborts a stage entry; the stages are dispatched since #123 (see Phase 4 dispatch). Result fields the
   later stages add must not reuse the findings names `verdict` and `pr`:
   `review_verdict` and `review_pr_url`. Built and tested with stub engines
   only; not exercised against a live fleet, real engines or a real remote.
