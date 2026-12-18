@@ -739,7 +739,7 @@ phase cannot quietly change them.
   engine's quota below floor: step over that entry (`eligible()`), log
   the reason, run the next. Quota below floor for the fire's engine, a
   hold: `skip()`, exit 0.
-- **Demotion, not halting** — built in Phase 4. Three consecutive
+- **Demotion, not halting** — planned for Phase 4; not built (see the Phase 4 status). Three consecutive
   `status=error` results from **build-stage engine runs** on one repo
   (tier 1 or tier 3; not `stage=preflight` lines, not image drift, not
   review or publish stages, which have their own terminal states) demote it to
@@ -851,7 +851,7 @@ What running it disclosed, in the order it changed the design:
   there. Delete the row (the specced ticket then builds afresh) or append
   the commit by hand. `state/log`'s `stage=` now also carries `review`,
   `resolve` and `publish` (`review-2` logs as `review`), on the line that
-  aborts a stage entry; the stages are dispatched since #123 (see Phase 4 dispatch). Result fields the
+  aborts a stage entry; the stages are dispatched since #123 (see Phase 4, dispatch slice). Result fields the
   later stages add must not reuse the findings names `verdict` and `pr`:
   `review_verdict` and `review_pr_url`. Built and tested with stub engines
   only; not exercised against a live fleet, real engines or a real remote.
