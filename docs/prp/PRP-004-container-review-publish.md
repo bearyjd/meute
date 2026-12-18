@@ -636,7 +636,7 @@ by this phase). The unit never waits on CI.
 `tier3_in_flight` counts local `meute/*` branches; a draft merged on
 GitHub would hold its slot forever. `meute prune` reads `state/prs`, asks
 `gh` (in the distrobox, or in-container) for each PR's state, and deletes
-local branches whose PR is merged or closed. `meute status` shows the
+local branches whose PR is merged. `meute status` shows the
 snapshot from `state/prs` and refreshes it the same way.
 
 Amends PRP-001 §3 step 10 for these repos: the tier-3 branch is pushed.

@@ -541,8 +541,9 @@ branch_unique_lines() {
 # publish token (which is only ever exported into the publish stage's subshell).
 PRS_FILE="${STATE_DIR}/prs"
 
-# Prints MERGED or CLOSED (and returns 0) when this local branch is the very
-# commit a recorded PR was opened at and gh says that PR is finished. Anything
+# Prints MERGED (and returns 0) when this local branch is the very
+# commit a recorded PR was opened at and gh says that PR was merged. A PR closed unmerged never
+# deletes anything (-D would drop the only copy of rejected work). Anything
 # else -- no row, the branch moved on since, gh unavailable, an open PR -- is
 # silence and nonzero: an unanswerable question never deletes a branch.
 branch_pr_closed() {
@@ -556,7 +557,7 @@ branch_pr_closed() {
     [[ "${BASH_REMATCH[1],,}" == "$slug" ]] || continue
     n="${BASH_REMATCH[2]}"
     state="$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh pr view -R "$slug" "$n" --json state --jq .state 2>/dev/null)" || continue
-    case "$state" in MERGED|CLOSED) printf '%s\n' "$state"; return 0 ;; esac
+    case "$state" in MERGED) printf '%s\n' "$state"; return 0 ;; esac
   done < "$PRS_FILE"
   return 1
 }

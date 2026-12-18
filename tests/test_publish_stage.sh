@@ -238,8 +238,16 @@ test_publish_stage() {
   # A good file, then a gh that fails with the token in its message, then a rerun.
   printf '%s\n' "$PUB_TOKEN" > "$root/token"
   : > "$root/stublog/create-fails"
+  rm -f "$root/state/cursor"
   out="$(pubstage_fire "$root" || true)"
   has "gh failure: logged as an error" "$(review_last_log "$root")" "status=error"
+  has "gh failure: the real reason is logged" "$(review_last_log "$root")" "detail=publish failed"
+  hasnt "gh failure: not an unexpected death" "$(review_last_log "$root")" "code=died"
+  hasnt "gh failure: no unbound variable" "$out" "unbound variable"
+  has "gh failure: the log line names the branch" "$(review_last_log "$root")" "branch="
+  [[ -s "$root/state/cursor" ]] \
+    && ok "gh failure: the cursor advances past the entry" || bad "gh failure: the cursor advances past the entry" "no cursor written"
+  has "gh failure: the scrubbed marker shows the scrub ran" "$(review_last_log "$root")" "[token]"
   is  "gh failure: the row stays at publish for the rerun" "$(review_row_stage "$root")" "publish"
   hasnt "gh failure: the token is scrubbed from the log" "$(cat "$root/state/log")" "$PUB_TOKEN"
   hasnt "gh failure: and from what the fire printed" "$out" "$PUB_TOKEN"
@@ -275,6 +283,16 @@ SH
   has "meute prs --refresh: shows the state gh gave" "$out" "OPEN"
   out="$("${penv[@]}" STUB_PR_STATE=OPEN "$root/bin/meute" branches --prune 2>&1)"
   git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null && ok "prune: an open PR keeps its branch" || bad "prune: an open PR keeps its branch" "deleted"
+  # CLOSED (unmerged) never deletes; a branch that moved after publish survives even when MERGED.
+  out="$("${penv[@]}" STUB_PR_STATE=CLOSED "$root/bin/meute" branches --prune 2>&1)"
+  hasnt "prune: a closed-unmerged PR is not pruned" "$out" "its pull request is"
+  git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null && ok "prune: a closed-unmerged PR keeps its branch" || bad "prune: a closed-unmerged PR keeps its branch" "deleted"
+  local orig_tip; orig_tip="$(git -C "$root/git-r" rev-parse "refs/heads/$branch")"
+  git -C "$root/git-r" update-ref "refs/heads/$branch" "$(git -C "$root/git-r" commit-tree -p "$orig_tip" -m "later local work" "${orig_tip}^{tree}")"
+  out="$("${penv[@]}" STUB_PR_STATE=MERGED "$root/bin/meute" branches --prune 2>&1)"
+  hasnt "prune: a moved branch is not named as pruned" "$out" "its pull request is"
+  git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null && ok "prune: a branch that moved after publish survives" || bad "prune: a branch that moved after publish survives" "deleted"
+  git -C "$root/git-r" update-ref "refs/heads/$branch" "$orig_tip"
   out="$("${penv[@]}" STUB_PR_STATE=MERGED "$root/bin/meute" branches --prune 2>&1)"
   has "prune: a merged PR is named" "$out" "its pull request is MERGED"
   if git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null; then

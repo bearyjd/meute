@@ -1731,7 +1731,7 @@ logged and retried). A fine-grained token limited to the `push: true` repos is t
 intended scope. A failed publish keeps the row at `publish` and a rerun resumes.
 `meute prs [--refresh]` lists `state/prs` (`--refresh` re-reads state and checks with
 your own `gh`, read-only), `meute status` counts them, and `meute branches --prune`
-deletes a local branch whose recorded PR is merged or closed.
+deletes a local branch whose recorded PR is merged.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

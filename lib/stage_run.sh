@@ -274,7 +274,7 @@ Meute does not merge. The pull request is a draft for you to review."
             "branch=${branch}" "commit=-" "report=${report_rel}" "checks=${checks%% *}" ${ENGINE_DETAIL:+"detail=${ENGINE_DETAIL}"}
     exit 0
   fi
-  [[ -n "$ENGINE_DETAIL" ]] || ENGINE_DETAIL="publish failed: $(engine_detail_clean "${said:-publish_run exited ${rc}}")"
+  [[ -n "${ENGINE_DETAIL:-}" ]] || ENGINE_DETAIL="publish failed: $(engine_detail_clean "${said:-publish_run exited ${rc}}")"
   advance_past "$(jq -r '.key' <<< "$entry")"
   log_run "error" "kind=$(jq -r '.kind' <<< "$entry")" "repo=${repo}" "task=${task}" "tier=$(jq -r '.tier' <<< "$entry")" \
           "branch=${branch}" "commit=-" "detail=$(engine_detail_clean "$ENGINE_DETAIL")"
