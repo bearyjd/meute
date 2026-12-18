@@ -635,9 +635,9 @@ by this phase). The unit never waits on CI.
 
 `tier3_in_flight` counts local `meute/*` branches; a draft merged on
 GitHub would hold its slot forever. `meute prune` reads `state/prs`, asks
-`gh` (the host's, as built) for each PR's state, and deletes
-local branches whose PR is merged. `meute status` shows the
-snapshot from `state/prs` and refreshes it the same way.
+`gh` for each PR's state, and deletes local branches whose PR is merged.
+As built (host `gh`): `meute branches --prune` does this, `meute status`
+counts the rows, and `meute prs --refresh` re-reads state and checks.
 
 **Results surface (built, fixture-tested only).** `meute results --json` and
 the managed API's `GET results` (capability `results`, see

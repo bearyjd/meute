@@ -56,10 +56,11 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
   into the ticket notes (#120). README checks for the stdin route and the
   container wording (#117, #129).
 
-## In progress / in review
+## Open hardening and status
 
-No PRP-004 phase is left unbuilt on host repos: phases 4 and 5 have merged
-(see Done and the PRP-004 section below). Hardening fixes for the verdict
+PRP-004 phases 4 and 5 are built on host repos (see Done and the PRP-004
+section below); phases 3, 6 and 7, demotion and stages on container repos are
+not. Hardening fixes for the verdict
 parser, the publish timeouts and the review ticket id are open as #126, #127
 and #128. Everything stays off by
 default, fails closed and never merges anything by itself.
@@ -77,7 +78,7 @@ clients on the existing daemon, and start with a single daily slot. See
 [Managed run operations](MANAGED-RUN-OPERATIONS.md) for the backup, upgrade and
 rollback procedure.
 
-## Planned / open
+## Planned, open and recently closed
 
 ### Scan and triage follow-ups, issue #90
 
@@ -109,7 +110,7 @@ run in the pinned image with a real token, and the `distrobox-host-exec podman`
 route. The README section "Checking the stdin route" has the two steps (a
 credential-free wrapper check, then one real run).
 
-### PRP-004, phases not built
+### PRP-004, status by phase
 
 Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
 (open items). Phases 1, 2a and 2b are merged (container, unverified end to
@@ -130,7 +131,7 @@ repos, stub-tested only); the rest is not.
   built: stages on `runtime: container` repos (aborted), and demotion. See
   PRP-004 Phase 4 for the deliberate deviations from the PRP.
 - Phase 5: publish, don't merge. `lib/publish.sh` (#109) is now called by the
-  runner's `publish` stage (host repos, `push: true` only, default off): the
+  runner's `publish` stage (host repos with `review: true` and `push: true`, default off): the
   reviewed head is asserted, the branch pushed create-only to the manifest's
   `repo:`, a DRAFT PR opened, one checks snapshot recorded in `state/prs`;
   `meute prs`/`status`/`branches --prune` read it. Tested with stub git and gh

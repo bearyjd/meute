@@ -24,7 +24,7 @@ that is in this repository, and none was present on the maintainer's host when
 it was checked on 2026-12-18, so the path is unverified end to end. Do not set
 `runtime: container` until they exist; `runtime: host` is the default. The
 review stages (review, resolve, review-2) run on host repos, stub-tested only;
-publishing and the publish stage (a draft PR, `push: true` only, off by
+the publish stage (a draft PR; needs `review: true` and `push: true`, off by
 default) is wired and stub-tested only. Phases 3, 6 and 7 are not built.
 `docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
 
