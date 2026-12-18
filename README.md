@@ -18,7 +18,8 @@ changed and when is in [CHANGELOG.md](CHANGELOG.md); what is in progress and
 what is still open is in [docs/ROADMAP.md](docs/ROADMAP.md). The container path
 (`runtime: container`, PRP-004 phases 1 to 2b) is merged. The review stages
 (review, resolve, review-2) run on host repos, stub-tested only; publishing and
-the rest of phases 3 to 7 are not built, so nothing here pushes or opens a PR.
+the publish stage (a draft PR, `push: true` only, off by default) is wired and
+stub-tested only. Phases 3, 6 and 7 are not built.
 `docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
 
 ## Requirements
@@ -1683,8 +1684,9 @@ dispatch, so a rebuilt image is a step-over, not a silent change.
 Claude in a container authenticates only through the `atelier-claude-token`
 podman secret; if it is missing the run is refused, with no fallback. Design,
 contract and open items: `docs/prp/PRP-004-container-review-publish.md`.
-`push:` and `auto_merge:` are accepted by the manifest schema but nothing acts
-on them yet: publishing is PRP-004 phase 5, not built.
+`auto_merge: true` is rejected by validation: meute never merges. `push:` (off
+by default; a `repos:` entry with `repo: owner/name` only) lets a reviewed-and-approved
+tier-3 branch be published as a DRAFT pull request, see the publish stage below.
 `review:` (a `repos:` entry only; a `community:` entry rejects it) is off by
 default, and a manifest that never sets it true behaves as before. When true, a
 tier-3 build (a `requires_specced_ticket` task on a tier that writes code) that finished ok and committed
@@ -1708,13 +1710,28 @@ reviewer is told to try to break the change and to run the repo's tests; its
 verdict is read by `lib/report.py verdict` (strict: the message must end with
 the one verdict block), and it only stands if the report also cites a test run
 (a `## Test evidence` section, `lib/report.py evidence`). An `approve` ends the
-ticket in `done`; reject, no verdict, no evidence, a failed review or login, a
+ticket in `done` (`push:` off) or moves it to the publish stage (`push: true`); reject, no verdict, no evidence, a failed review or login, a
 moved branch and a second `changes` end it `done` with a Blocked note in the
 report and no PR. A review engine below the quota floor, or a 429 (which sets
 the 24 h hold), leaves the ticket waiting; `--engine` cannot change which
-engine reviews. Nothing pushes or opens a PR yet, whatever `push:` says, and a
-hand-written ticket stays `specced: true` after `done` until you flip it.
+engine reviews. A hand-written ticket stays `specced: true` after `done` until you flip it.
 A stage on a `runtime: container` repo is aborted; demotion is not built.
+
+The publish stage (PRP-004 phase 5; host repos; stub-tested only, never run against
+real GitHub) runs no engine. Only a repo whose manifest says `push: true` gets one, and
+only after an `approve` with cited test evidence. It asserts the branch tip is still
+the commit the reviewer judged, freezes that commit, and hands it to `lib/publish.sh`:
+a create-only push to `https://github.com/<repo>.git` (the manifest's `repo:`, never
+`git remote`) and a draft PR with one checks snapshot (`pending|pass|fail|none`; `none`
+is "no CI, not mergeable"). It never merges. The credential is a token file, one line,
+mode 0600, yours: `MEUTE_PUBLISH_TOKEN_FILE`, default `~/.config/meute/publish-token`.
+It is handed to the publish subshell as `GH_TOKEN`, never in argv, the log or a report,
+and there is no fallback to your own `gh` login: no file, no publish (the entry is
+logged and retried). A fine-grained token limited to the `push: true` repos is the
+intended scope. A failed publish keeps the row at `publish` and a rerun resumes.
+`meute prs [--refresh]` lists `state/prs` (`--refresh` re-reads state and checks with
+your own `gh`, read-only), `meute status` counts them, and `meute branches --prune`
+deletes a local branch whose recorded PR is merged or closed.
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

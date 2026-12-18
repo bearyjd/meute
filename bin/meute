@@ -51,6 +51,8 @@
 #                                 changed since REV, answered with the same receipt on a
 #                                 retry of K (see `findings --json` for each revision)
 #   branches                      tier-3 drafts currently in flight
+#   prs [--refresh]               the draft PRs meute opened (state/prs); --refresh asks
+#                                  gh (read-only) for each one's state and checks, never merges
 #   image bump <repo>             pin the repo's container image: record the digest
 #                                  podman has for its image.tag into repos.local.yaml
 #   container probe <repo>        start the repo's pinned image over a clone of its
@@ -178,6 +180,7 @@ source "${MEUTE_ROOT}/lib/finding_cmds.sh"
 source "${MEUTE_ROOT}/lib/unitlimits.sh"
 source "${MEUTE_ROOT}/lib/statusline.sh"
 source "${MEUTE_ROOT}/lib/scratch.sh"
+source "${MEUTE_ROOT}/lib/publish.sh"
 source "${MEUTE_ROOT}/lib/tmp.sh"
 source "${MEUTE_ROOT}/lib/sweep.sh"
 source "${MEUTE_ROOT}/lib/policy_override.sh"
@@ -533,6 +536,60 @@ branch_unique_lines() {
   git -C "$1" diff "$3".."$2" 2>/dev/null | grep -c '^+[^+]' || true
 }
 
+# PRP-004 phase 5. state/prs rows are `<owner/name:branch> url snapshot head`.
+# Read-only against GitHub: `gh pr view`, with the owner's own login, never the
+# publish token (which is only ever exported into the publish stage's subshell).
+PRS_FILE="${STATE_DIR}/prs"
+
+# Prints MERGED or CLOSED (and returns 0) when this local branch is the very
+# commit a recorded PR was opened at and gh says that PR is finished. Anything
+# else -- no row, the branch moved on since, gh unavailable, an open PR -- is
+# silence and nonzero: an unanswerable question never deletes a branch.
+branch_pr_closed() {
+  local path="$1" branch="$2" tip key url sha state n slug
+  [[ -f "$PRS_FILE" ]] || return 1
+  tip="$(git -C "$path" rev-parse --verify -q "refs/heads/${branch}^{commit}" 2>/dev/null)" || return 1
+  while IFS=$'\t' read -r key url _ sha; do
+    [[ "$key" == *":${branch}" && "$sha" == "$tip" ]] || continue
+    slug="${key%:*}"
+    [[ "$url" =~ ^https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)$ ]] || continue
+    [[ "${BASH_REMATCH[1],,}" == "$slug" ]] || continue
+    n="${BASH_REMATCH[2]}"
+    state="$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh pr view -R "$slug" "$n" --json state --jq .state 2>/dev/null)" || continue
+    case "$state" in MERGED|CLOSED) printf '%s\n' "$state"; return 0 ;; esac
+  done < "$PRS_FILE"
+  return 1
+}
+
+# meute prs [--refresh]: what was published. --refresh re-reads each open PR's
+# state and one checks snapshot from gh (read-only) and rewrites its row only if
+# the PR's head is still the recorded commit. Never merges, never pushes.
+cmd_prs() {
+  local refresh=0
+  case "${1:-}" in "") ;; --refresh) refresh=1 ;; *) die "prs: unknown option ${1}" ;; esac
+  [[ -s "$PRS_FILE" ]] || { note "no pull requests recorded"; return 0; }
+  local key url snap sha slug n state head out err rc new
+  while IFS=$'\t' read -r key url snap sha; do
+    [[ -n "$key" ]] || continue
+    state="-"
+    if (( refresh )) && [[ "$url" =~ ^https://github\.com/([^/]+/[^/]+)/pull/([0-9]+)$ ]] && [[ "${BASH_REMATCH[1],,}" == "${key%:*}" ]]; then
+      slug="${key%:*}"; n="${BASH_REMATCH[2]}"
+      if out="$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh pr view -R "$slug" "$n" --json state,headRefOid --jq '"\(.state) \(.headRefOid)"' 2>/dev/null)"; then
+        state="${out%% *}"; head="${out#* }"
+        if [[ "$state" == OPEN && "$head" == "$sha" ]]; then
+          err="$(mktemp)"
+          if out="$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh pr checks -R "$slug" "$n" 2>"$err")"; then rc=0; else rc=$?; fi
+          if new="$(printf '%s\n' "$out" | publish_classify_checks "$rc" "$(cat "$err")")"; then
+            [[ "$new" == "$snap" ]] || { kv_set_row "$PRS_FILE" "$key" "$url" "$new" "$sha" && snap="$new"; }
+          fi
+          rm -f "$err"
+        fi
+      fi
+    fi
+    printf '  %-40s %-8s checks=%-8s %s\n' "$key" "$state" "$snap" "$url"
+  done < "$PRS_FILE"
+}
+
 cmd_branches() {
   fleet_load_policy || die "could not read policy from ${MANIFEST}"
   fleet_load_scope  || die "could not read the fleet from ${MANIFEST}"
@@ -563,12 +620,17 @@ cmd_branches() {
                '{repo:$repo, branch:$branch, date:$date, subject:$subject, base:$base, absorbed:$absorbed, unique_lines:$lines}'
         continue
       fi
-      if branch_is_absorbed "$path" "$branch" "$base"; then
-        if (( prune )); then
+      local pr_state=""
+      pr_state="$(branch_pr_closed "$path" "$branch")" || pr_state=""
+      if [[ -n "$pr_state" ]] || branch_is_absorbed "$path" "$branch" "$base"; then
+        if (( prune )) && [[ -n "$pr_state" ]]; then
+          git -C "$path" branch -D "$branch" >/dev/null 2>&1 \
+            && { printf '  %-22s %-34s pruned (its pull request is %s)\n' "$(basename "$path")" "$branch" "$pr_state"; pruned=$(( pruned + 1 )); }
+        elif (( prune )); then
           git -C "$path" branch -D "$branch" >/dev/null 2>&1 \
             && { printf '  %-22s %-34s pruned (absorbed into %s)\n' "$(basename "$path")" "$branch" "$base"; pruned=$(( pruned + 1 )); }
         else
-          printf '  %-22s %-34s %s  ABSORBED - prunable\n' "$(basename "$path")" "$branch" "$date"
+          printf '  %-22s %-34s %s  %s - prunable\n' "$(basename "$path")" "$branch" "$date" "${pr_state:+PR }${pr_state:-ABSORBED}"
         fi
       else
         printf '  %-22s %-34s %s  %s line(s) not in %s\n' \
@@ -995,6 +1057,7 @@ main() {
     claim)    cmd_claim "$@" ;;
     dismiss)  cmd_dismiss "$@" ;;
     branches) cmd_branches "$@" ;;
+    prs)      cmd_prs "$@" ;;
     image)    cmd_image "$@" ;;
     container) cmd_container "$@" ;;
     pause)    cmd_pause "$@" ;;

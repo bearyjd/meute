@@ -58,6 +58,7 @@ source "$REPO/tests/test_resilience.sh"
 source "$REPO/tests/test_stages_write.sh"
 source "$REPO/tests/test_review_dispatch.sh"
 source "$REPO/tests/test_publish.sh"
+source "$REPO/tests/test_publish_stage.sh"
 source "$REPO/tests/test_engines_codex.sh"
 source "$REPO/tests/test_codex_stdin.sh"
 source "$REPO/tests/test_stdin_check.sh"
@@ -4737,16 +4738,19 @@ STUB
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly --dry-run 2>&1 || true)"
   is    "stage: an unconsumed row is reported exactly once per fire" "$(grep -c 'that no task consumes' <<< "$out")" "1"
   printf 'netlens/NL-15\tresolve\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
-  # publish has no engine, so no pool to probe: it must reach the abort, not
-  # stall the slot on a quota reading for an engine called "".
+  # publish has no engine, so no pool to probe: it must reach the stage (here
+  # Blocked, the fixture repo names no default_branch), not stall the slot on a
+  # quota reading for an engine called "".
   printf 'netlens/NL-15\tpublish\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/run.sh" weekly 2>&1 || true)"
-  has   "stage: a publish entry is aborted, not gated on an empty engine" "$out" "detail=the publish stage is not runnable yet"
+  has   "stage: a publish entry is run, not gated on an empty engine" "$out" "blocked: the repo has no usable default_branch"
   is    "stage: ...and the cursor moved past it too" "$(kv_get_test "$root/state/cursor" cursor.weekly)" "netlens/draft-ticket/NL-15/publish"
   has   "stage: the log line names the stage (publish)" "$out" "stage=publish"
   # status walks the same queue the runner does; an engine-less stage entry
   # must read as "next", not as a bash error about an empty array key.
   : > "$root/state/cursor"
+  # (the fire above ended the ticket Blocked, so put the publish row back)
+  printf 'netlens/NL-15\tpublish\tmeute/draft-ticket-2026-09-01\tabc123\treports/x.md\tclaude\t1111111111111111111111111111111111111111\n' > "$root/state/stages"
   out="$(PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 "$root/bin/meute" status 2>&1)"
   hasnt "stage: status survives an engine-less stage entry" "$out" "bad array subscript"
   has   "stage: ...and names it as next"                    "$out" "next weekly  netlens/draft-ticket/NL-15/publish"
@@ -7043,5 +7047,6 @@ test_stages_write
 test_review_dispatch
 test_durable_decisions
 test_publish; test_publish_invariants
+test_publish_stage
 printf '\n%s passed, %s failed\n' "$PASS" "$FAILED"
 (( FAILED == 0 ))

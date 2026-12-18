@@ -61,6 +61,7 @@ source "${MEUTE_ROOT}/lib/fleet.sh"
 source "${MEUTE_ROOT}/lib/engines.sh"
 source "${MEUTE_ROOT}/lib/container.sh"
 source "${MEUTE_ROOT}/lib/scratch.sh"
+source "${MEUTE_ROOT}/lib/publish.sh"
 source "${MEUTE_ROOT}/lib/stage_run.sh"
 source "${MEUTE_ROOT}/lib/preflight.sh"
 source "${MEUTE_ROOT}/lib/runlock.sh"; source "${MEUTE_ROOT}/lib/plan_queue_lock.sh"
@@ -449,9 +450,8 @@ run_entry() {
     || abort_precondition "$entry" "this task runs on claude only: codex ignores the tier's tool list"
 
   # A stage entry (PRP-004 s4.3) is a tier-3 ticket mid-pipeline: review,
-  # resolve or review-2 run below (host runtime). Publish runs no engine and is
-  # the next slice, so it stays aborted here -- abort_entry, cursor advanced, so
-  # a stray publish row cannot wedge the slot. The log names the stage the entry
+  # resolve or review-2 run below (host runtime); publish runs no engine and is
+  # handled whole by stage_publish (lib/stage_run.sh). The log names the stage the entry
   # is FOR (review-2 is the review stage again).
   local stage_entry stage_head=""
   stage_entry="$(jq -r '.stage_entry' <<< "$entry")"
@@ -460,7 +460,8 @@ run_entry() {
     LOG_STAGE="${STAGE%-2}"
     case "$STAGE" in
       review|review-2|resolve) ;;
-      *) abort_entry "$entry" "the ${STAGE} stage is not runnable yet (PRP-004 phase 5)" ;;
+      publish) stage_publish "$entry" ;;   # runs no engine, and never returns
+      *) abort_entry "$entry" "the ${STAGE} stage is not runnable" ;;
     esac
     stage_head="$(jq -r '.reviewed_head' <<< "$entry")"
     # The entry's engine is derived from the row, never chosen: the other engine
@@ -1133,14 +1134,21 @@ stage_conclude() {
       verdict="$(jq -r '.verdict' <<< "$verdict_json")"
       case "$verdict" in
         approve)
-          # The publish slice wires the publisher in here. Until then an approve
-          # ends the ticket whatever `push:` says: no push, no PR, no token.
-          local push_note="push is off for this repo"
-          [[ "$(jq -r '.push // false' <<< "$entry")" != "true" ]] \
-            || push_note="push is on, but publishing is not built into this runner yet"
-          stage_report_note "$rel" "Outcome" "$(printf 'Verdict approve, with cited test evidence. Ticket done; %s, so no pull request was opened. The branch `%s` is yours to read.' "$push_note" "$BRANCH")"
-          stage_done "$entry" "$stage_head"
-          ENGINE_DETAIL="verdict=approve; ticket done (${push_note}), no PR" ;;
+          # push: false (the default) ends the ticket here: no push, no PR, no
+          # token. push: true moves it to the publish stage at the SAME head the
+          # reviewer judged; the publish stage asserts the branch is still there.
+          if [[ "$(jq -r '.push // false' <<< "$entry")" == "true" ]]; then
+            if ! stage_row_put "$repo" "$ticket" publish "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+                   "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$stage_head"; then
+              stage_conclude_block "approved, but the publish row could not be written"; return 0
+            fi
+            stage_report_note "$rel" "Outcome" "$(printf 'Verdict approve, with cited test evidence. The ticket moves to the publish stage, which opens a draft pull request for `%s` if the branch is still at the reviewed commit. Nothing merges.' "$BRANCH")"
+            ENGINE_DETAIL="verdict=approve; ticket moves to publish"
+          else
+            stage_report_note "$rel" "Outcome" "$(printf 'Verdict approve, with cited test evidence. Ticket done; push is off for this repo, so no pull request was opened. The branch `%s` is yours to read.' "$BRANCH")"
+            stage_done "$entry" "$stage_head"
+            ENGINE_DETAIL="verdict=approve; ticket done (push is off for this repo), no PR"
+          fi ;;
         changes)
           if [[ "$STAGE" == review ]]; then
             if ! stage_findings_save "$key" "$verdict_json" \

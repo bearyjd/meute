@@ -3,7 +3,8 @@
 # Publish a finished tier-3 branch: push it, open a DRAFT pull request, take one
 # snapshot of its checks and record the result. PRP-004 phase 5.
 #
-# Sourced, never run. Nothing calls it yet; the publish stage wires it in later.
+# Sourced, never run. bin/run.sh calls it from the publish stage (lib/stage_run.sh);
+# bin/meute sources it only for publish_classify_checks.
 # It is deterministic and runs no model.
 #
 #   publish_run <clone-dir> <owner/name> <branch> <base> <title> <body-text> <prs-file>

@@ -1,6 +1,6 @@
 # PRP-004 — Container execution, a review stage, and publishing
 
-**Status:** Proposed; **Phase 1 built** (2026-09-22, §11); **Phase 4's dispatch slice built, stub-tested only** (see the Phase 4 section) — hardened from the 2026-09-20 "Cross-Provider Agent
+**Status:** Proposed; **Phase 1 built** (2026-09-22, §11); **Phase 4's dispatch slice and Phase 5's publish wiring built, stub-tested only** (see those sections) — hardened from the 2026-09-20 "Cross-Provider Agent
 Dispatch Fleet" PRP by `AUDIT.md`, then rewritten after an adversarial
 review of the first draft (§12). **Phase 2's remaining blocker is the
 owner's `just auth`** (§5 item 1, §8): Atelier's side is delivered —
@@ -585,9 +585,9 @@ approve from review-2, ends in `done`, *Blocked*, no PR; every `done` fires
   not reviewed).
 - `--engine` cannot retarget a stage (refused, logged); the stage's engine is
   derived from the row.
-- `approve` ends in `done` whatever `push:` says: **publish is not wired**
-  (`lib/publish.sh` stays uncalled; a `publish` row is still aborted). Nothing
-  here pushes, opens a PR or reads a token.
+- `approve` ends in `done` when `push:` is off, and moves to the `publish` row
+  when it is on (Phase 5 wiring, below). The review stages themselves push
+  nothing, open no PR and read no token.
 - Not built: stages on `runtime: container` (a stage entry on a container repo
   is aborted, logged), and **demotion**. A hand-written ticket stays
   `specced: true` after `done`, as before this phase, so the next weekly slot
@@ -653,6 +653,27 @@ true` fails validation; the publish token **cannot** push to a repo absent from 
 manifest's `repo:` values that the owner can write to (tested by
 attempting it); a repo with a
 `pre-push` hook in `core.hooksPath` sees the hook not run.
+
+**Built, stub-tested only (publish wiring):** the runner's `publish` stage
+(`stage_publish`, lib/stage_run.sh) calls `publish_run` for a ticket whose row is
+`publish`, which only an `approve` on a `push: true` repo writes. It runs on the
+**host**, not in a container: no `atelier-auth-gh-publish`, no proxied container
+(a `publish` entry on a `runtime: container` repo is aborted). Deviations and facts:
+the credential is a 0600 token file (`MEUTE_PUBLISH_TOKEN_FILE`, default
+`~/.config/meute/publish-token`), exported as `GH_TOKEN` only into the publish
+subshell, with no fallback to the owner's `gh` login; the repo is the manifest's
+`repo:` only; the branch must be under `policy.branch_prefix` and the PR base is
+`default_branch` (a repo without one is Blocked); the tip must equal the row's
+`reviewed_head`, and that commit is frozen into a scratch bare repo that is what
+gets pushed, so it cannot move after the assertion; a failed publish leaves the
+row for a resuming rerun, a Blocked one ends `done`. The report gets a *Checks*
+section; `state/log` gets `stage=publish` and `pr=`. `meute prs [--refresh]`,
+`meute status` and `meute branches --prune` read `state/prs`. Tested with stub
+git and gh and a local bare repo as the fake remote (push off never runs it, a
+moved head, an unlisted or malformed repo, a token in no log). **Not tested:**
+real GitHub, the token's real scope (the "cannot push to an unlisted repo"
+gate is only shown by the manifest being the sole URL source, not by a token
+refusal), `gh` behaviour beyond the stubs, a checks refresh on a timer.
 
 ### Phase 6 — GitHub MCP in the review stage
 *Build: Sonnet. Review: Codex, mandatory adversarial — PAT scoping is
