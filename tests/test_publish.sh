@@ -49,6 +49,7 @@ printf '%s\n' "$*" >> "$STUB_DIR/gh-calls"
 printf '%s\n' "${GH_HOST-unset}" >> "$STUB_DIR/gh-host"
 case "$1 $2" in
   "pr list")
+    [[ -z "${STUB_GH_HANG:-}" ]] || sleep 30
     [[ "${STUB_GH_LIST_RC:-0}" == 0 ]] || { echo "api error" >&2; exit "$STUB_GH_LIST_RC"; }
     printf '%s' "${STUB_GH_LIST_OUT-}"
     if [[ -n "${STUB_GH_LIST_JSON:-}" ]]; then
@@ -174,6 +175,9 @@ test_publish() {
   [[ "$PUB_RC" != 0 ]] && ok "publish: push failure is nonzero" || bad "publish: push failure is nonzero" "rc=0"
   [[ ! -e "$d/state/prs" ]] && ok "publish: push failure writes no row" || bad "publish: push failure writes no row" "row exists"
   is "publish: push failure never reaches gh" "$(wc -c < "$d/gh-calls" | tr -d ' ')" "0"
+  hasnt "publish: an ordinary push failure does not claim a rerun resumes" "$(cat "$d/err")" "rerun resumes"
+  _pub_run "$d" STUB_GIT_RC=124
+  has "publish: a timed-out push says it may have landed" "$(cat "$d/err")" "rerun resumes"
 
   _pub_run "$d" STUB_GH_CREATE_RC=1 "STUB_GH_CHECKS_OUT=a${t}pass${t}1s${t}u"$'\n'
   has "publish: pr create status is checked even when a valid URL was printed" "$(cat "$d/err")" "pr create failed"
@@ -238,6 +242,10 @@ test_publish() {
   [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a failed pr list is nonzero, no row" \
     || bad "publish: a failed pr list is nonzero, no row" "rc=$PUB_RC"
   is "publish: ...and nothing is created" "$(grep -c '^pr create' "$d/gh-calls")" "0"
+  # a hung gh call ends at the timeout and fails closed, no row
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_HANG=1 PUBLISH_NET_TIMEOUT=1
+  [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a hung gh call times out, nonzero, no row" \
+    || bad "publish: a hung gh call times out, nonzero, no row" "rc=$PUB_RC"
   # only our own draft PR on the same base is reused
   local own='{"url":"https://github.com/acme/widgets/pull/9","isCrossRepository":false,"isDraft":true,"baseRefName":"main"}'
   local fork='{"url":"https://github.com/acme/widgets/pull/8","isCrossRepository":true,"isDraft":true,"baseRefName":"main"}'
