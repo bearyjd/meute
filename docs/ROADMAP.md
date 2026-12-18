@@ -12,7 +12,10 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 - Triage inbox: terminal (`meute tui`) and web page with Run tab (PRP-003
   screen 1, built 2026-09-07; web page #32).
 - Container execution path, PRP-004 phases 1, 2a and 2b, with the Claude token
-  secret (#23, #27, #28, #29).
+  secret (#23, #27, #28, #29). Merged, not verified for real: it needs an
+  external image provider and egress proxy that are not in this repository and
+  are not set up on the reference host (README, "Container runtime and run
+  flags"). Plan on `runtime: host` until one exists.
 - Resilience plan items P0 to P2 (#33 to #62).
 - Evidence export, readiness validation (4.1, 4.2), durable decision receipts
   (3.1a, 3.1b), run selections (3.2) (#66 to #79).
