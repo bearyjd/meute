@@ -71,9 +71,15 @@ def unit_property(unit, prop, runner=sh):
 def exec_root(exec_start):
     """The checkout a unit's ExecStart runs: the directory above `bin/meute` in
     `path=<root>/bin/meute ;`, or None when that cannot be read (a wrapper, a
-    relative path, anything unexpected). None is never treated as a match."""
-    match = re.search(r"path=(/.+?)/bin/meute\s*;", exec_start or "")
-    return os.path.realpath(match.group(1)) if match else None
+    relative path, a second ExecStart entry, anything unexpected). None is never
+    treated as a match."""
+    text = exec_start or ""
+    if len(re.findall(r"\bpath=", text)) != 1:
+        return None   # none, or several entries: which one runs is not knowable here
+    match = re.search(r"path=(/.+?)/bin/meute\s*;", text)
+    if not match or "argv[]=" in match.group(1) or " ; " in match.group(1):
+        return None
+    return os.path.realpath(match.group(1))
 
 
 def runs_subcommand(exec_start, *words):
@@ -187,7 +193,7 @@ def check_ledger(root, runner=sh):
     state = os.path.join(root, "state")
     store = os.path.join(state, "managed-runs", "runs.sqlite3")
     if not os.path.lexists(store) and not os.path.lexists(os.path.join(state, ".managed-runs-initialized")):
-        return OK, "ledger", "no ledger yet in this checkout (the first managed run creates it)"
+        return OK, "ledger", "no ledger yet: this checkout's state/ has none (the first managed run creates it)"
     rc, out = runner(["/usr/bin/python3", "-B", os.path.join(HERE, "managed_runs.py"), "list", "--limit", str(LEDGER_LIMIT)])
     if rc is None or rc != 0:
         return FAIL, "ledger", "could not read it with `meute managed-run list`"
