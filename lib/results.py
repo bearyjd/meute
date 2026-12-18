@@ -177,7 +177,10 @@ def collect(root: str, limit: int = LIMIT_DEFAULT) -> dict:
         found = [p for p in prs.get(row["branch"], []) if row["head"] and p[2] == row["head"]]
         if len(found) == 1:
             pr_url, checks = found[0][0], found[0][1]
-        verdict = said.get("verdict")
+        # A row at review or review-2 is waiting for the review of its head;
+        # the log's newest review line is of an earlier head (before a resolve,
+        # or a rebuild on the same branch name), so it is not this head's verdict.
+        verdict = None if row["stage"] in ("review", "review-2") else said.get("verdict")
         phase, outcome = phase_of(row["stage"], pr_url, verdict, bool(said.get("blocked")))
         results.append({
             "key": clean(key),

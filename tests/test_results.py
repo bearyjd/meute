@@ -102,6 +102,40 @@ class CollectTests(Root):
         self.assertIsNone(item["verdict"])
         self.assertEqual(item["outcome"], "blocked")
 
+    def test_verdict_is_not_reported_for_a_head_not_yet_reviewed(self):
+        h1, h2 = "1" * 40, "2" * 40
+        (self.root / "state" / "prs").write_text("")
+        (self.root / "state" / "log").write_text(
+            "2026-12-15T01:00:00+00:00\tweek=x\tstatus=ok\trepo=r\tbranch=meute/t"
+            "\tstage=review\tdetail=verdict=approve; ticket moves to publish\n")
+        for stage in ("review", "review-2"):
+            (self.root / "state" / "stages").write_text(f"r/t\t{stage}\tmeute/t\tb\tx\tclaude\t{h2}\n")
+            item = results.collect(str(self.root))["results"][0]
+            self.assertIsNone(item["verdict"], stage)
+            self.assertEqual(item["reviewed_head"], h2)
+        (self.root / "state" / "stages").write_text(f"r/t\tpublish\tmeute/t\tb\tx\tclaude\t{h1}\n")
+        self.assertEqual(results.collect(str(self.root))["results"][0]["verdict"], "approve")
+
+    def test_two_prs_at_the_reviewed_head_are_no_pr(self):
+        h = "7" * 40
+        (self.root / "state" / "stages").write_text(f"r/t\tdone\tmeute/t\tb\tx\tclaude\t{h}\n")
+        row = lambda n: f"r:meute/t\thttps://github.com/o/r/pull/{n}\tpass\t{h}\n"
+        (self.root / "state" / "prs").write_text(row(1))
+        self.assertEqual(results.collect(str(self.root))["results"][0]["pr_url"], "https://github.com/o/r/pull/1")
+        (self.root / "state" / "prs").write_text(row(1) + row(2))
+        item = results.collect(str(self.root))["results"][0]
+        self.assertIsNone(item["pr_url"])
+        self.assertEqual(item["checks"], "none")
+
+    def test_unrecognised_checks_values_never_reach_the_output(self):
+        h = "7" * 40
+        (self.root / "state" / "stages").write_text(f"r/t\tdone\tmeute/t\tb\tx\tclaude\t{h}\n")
+        for bad in ("PASS", "<script>", "passed", "pass ", ""):
+            (self.root / "state" / "prs").write_text(f"r:meute/t\thttps://github.com/o/r/pull/1\t{bad}\t{h}\n")
+            item = results.collect(str(self.root))["results"][0]
+            self.assertEqual(item["checks"], "none", repr(bad))
+            self.assertEqual(item["pr_url"], "https://github.com/o/r/pull/1")
+
     def test_it_writes_nothing(self):
         before = {p.name: p.read_bytes() for p in (self.root / "state").iterdir()}
         results.collect(str(self.root))

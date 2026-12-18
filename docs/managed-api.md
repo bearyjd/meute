@@ -251,7 +251,7 @@ tickets than `limit` exist, so the response is bounded.
 | `phase` | `in-flight` (stage is not `done`), `published` (done, with a PR), `done` (done, no PR) |
 | `stage` | `review`, `resolve`, `review-2`, `publish`, `done` (the row's stage) |
 | `outcome` | `null` while in flight; then `published`, `approved` (approved, `push: false`, no PR) or `blocked` |
-| `verdict` | `approve`, `changes`, `reject` or `null`: the runner's own note of the latest review, taken from `state/log`, never parsed from model text here; `null` when none was logged or the review was Blocked without one |
+| `verdict` | `approve`, `changes`, `reject` or `null`: the runner's own note of the latest review, taken from `state/log`, never parsed from model text here; `null` while the row is at `review` or `review-2` (that head's review has not run yet, and an older head's verdict is not reported beside it), and when none was logged or the review was Blocked without one |
 | `reviewed_head` | the commit the review judged (40 or 64 hex), `null` for a legacy five-column row |
 | `branch` | the scratch branch |
 | `pr_url` | the draft PR, only a `https://github.com/<owner>/<repo>/pull/<n>` url whose recorded head equals `reviewed_head` and is unambiguous; else `null` |
