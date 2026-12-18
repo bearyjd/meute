@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from manifest import (
@@ -31,10 +32,31 @@ from manifest import (
 )
 
 # state/stages rows (PRP-004 s4.3): a tier-3 ticket advances one stage per
-# fire. `preflight` and `build` appear in state/log's stage= column only; a
-# row exists once a build has committed, so its stage is one of these.
+# fire. A row exists once a build has committed, so its stage is one of these.
+# state/log's stage= column is wider: preflight and build (no row), plus
+# review, resolve and publish -- review-2 logs as `review`, it is the same
+# stage run again.
 ROW_STAGES = ("review", "resolve", "review-2", "publish", "done")
-STAGES_COLUMNS = ("stage", "branch", "base", "build_report", "engine")
+# reviewed_head is the commit the build left at the branch tip, the one a
+# review judges; publish asserts the branch is still there before it pushes
+# anything. Appended last, so the first five columns keep their meaning.
+#
+# A row of the older five columns (no reviewed_head) is never guessed:
+# without the SHA there is nothing to assert at publish, and filling it from
+# the branch's current tip would bless whatever is there. It is refused PER
+# TICKET, not fleet-wide: a `done` row loads as is (publish never reads it),
+# and any other legacy row is flagged `legacy` -- expand_tickets then yields
+# neither a stage entry nor a fresh build for that one ticket, and validate
+# says so on stderr. Every other ticket and repo builds as before. The remedy
+# is the owner's: delete that row from state/stages (the ticket, still
+# specced, then builds afresh) or append the reviewed commit by hand.
+#
+# Names for later stage results must stay distinct from the findings
+# columns (`verdict`, `pr`): review_verdict and review_pr_url, never the bare
+# words, so one reader can never mistake a stage row for a finding.
+STAGES_COLUMNS = ("stage", "branch", "base", "build_report", "engine", "reviewed_head")
+LEGACY_STAGES_COLUMNS = STAGES_COLUMNS[:-1]
+_HEAD_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 # A branch is reviewed by the engine that did not write it.
 OTHER_ENGINE = {"claude": "codex", "codex": "claude"}
 # The tier a review stage runs on (PRP-004 s4.4). Not a task's tier: no task
@@ -70,16 +92,25 @@ def load_stages(root: str) -> dict:
                 continue
             fields = line.split("\t")
             key = fields[0]
-            if len(fields) != 1 + len(STAGES_COLUMNS):
+            legacy = len(fields) == 1 + len(LEGACY_STAGES_COLUMNS)
+            if not legacy and len(fields) != 1 + len(STAGES_COLUMNS):
                 raise ManifestError(
                     f"state/stages: {key}: expected {', '.join(STAGES_COLUMNS)}")
             if key in rows:
                 raise ManifestError(f"state/stages: {key}: duplicate row")
-            rows[key] = checked_row(key, dict(zip(STAGES_COLUMNS, fields[1:])))
+            if legacy:
+                row = dict(zip(LEGACY_STAGES_COLUMNS, fields[1:]))
+                row["reviewed_head"] = ""
+                checked_row(key, row, need_head=False)
+                row["legacy"] = row["stage"] != "done"
+                rows[key] = row
+            else:
+                rows[key] = {**checked_row(key, dict(zip(STAGES_COLUMNS, fields[1:]))),
+                             "legacy": False}
     return rows
 
 
-def checked_row(key: str, row: dict) -> dict:
+def checked_row(key: str, row: dict, need_head: bool = True) -> dict:
     """Every column filled: a stage with no branch or base has nothing to run on."""
     if row["stage"] not in ROW_STAGES:
         raise ManifestError(f"state/stages: {key}: unknown stage {row['stage']!r}")
@@ -88,6 +119,9 @@ def checked_row(key: str, row: dict) -> dict:
     for column in ("branch", "base", "build_report"):
         if not row[column]:
             raise ManifestError(f"state/stages: {key}: {column} is empty")
+    if need_head and not _HEAD_RE.match(row["reviewed_head"]):
+        raise ManifestError(
+            f"state/stages: {key}: reviewed_head must be a full lowercase commit SHA")
     return row
 
 
@@ -116,6 +150,12 @@ def warn_unconsumed_rows(stages: dict, consumed: set) -> None:
     and `meute promote` reads queue's output with stderr merged in.
     `meute doctor` shows the same rows to the owner through list-stages.
     """
+    legacy = sorted(key for key, row in stages.items() if row["legacy"])
+    if legacy:
+        sys.stderr.write(
+            f"meute/manifest: state/stages: {len(legacy)} five-column row(s) from before "
+            f"reviewed_head, their tickets are held (fail closed): delete the row or append "
+            f"the reviewed commit as a sixth column: {', '.join(legacy)}\n")
     stranded = unconsumed_rows(stages, consumed)
     if stranded:
         sys.stderr.write(
@@ -152,6 +192,11 @@ def expand_tickets(entry: dict, project: dict, stages: dict, tiers: dict,
                 "key": f"{entry['repo']}/{entry['task']}/{ticket_id}",
                 "engine": ticket.get("engine") or entry["engine"]}
         row = stages.get(f"{entry['repo']}/{ticket_id}") if want_specced else None
+        if row and row["legacy"]:
+            # Five-column row, no reviewed_head: neither a stage nor a fresh
+            # build (that would branch over the one the row names). Only this
+            # ticket waits; validate reports it.
+            continue
         if row and row["stage"] != "done":
             item = stage_entry(item, row, tiers)
         out.append(item)
@@ -198,6 +243,7 @@ def stage_entry(item: dict, row: dict, tiers: dict) -> dict:
             "branch": row["branch"],
             "base": row["base"],
             "build_report": row["build_report"],
+            "reviewed_head": row["reviewed_head"],
             "engine": engine,
             "tier": tier_name,
             "key": f"{item['key']}/{stage}"}
