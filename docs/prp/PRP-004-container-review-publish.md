@@ -143,7 +143,7 @@ Preserved from PRP-001, restated because this PRP touches them:
 | Engines | `lib/engines.sh` adapters run the command | adapters build an argv; `run.sh` runs it on the host or hands it to `lib/container.sh` |
 | Isolation | tier tool filter + `--allowed-tools` | the same filter, inside `--cap-drop=ALL`, allow-listed egress, no `$HOME`, one credential |
 | Review | none | `tasks/review.md` on tier `tier3-review`, opposite engine, verdict parsed by `lib/report.py` |
-| Publishing | none | `lib/publish.sh`: push over HTTPS with a publish-only token, draft PR, checks snapshot; in-container |
+| Publishing | none | `lib/publish.sh`: push over HTTPS with a publish-only token, draft PR, checks snapshot; as built, host repos only (publishing from a container repo is not built) |
 | GitHub | `tier2-scout` read-only `gh` | + GitHub MCP in `review.md` only, on a read + PR-comment token |
 
 The runner stays on the host. Rendering, report parsing, `worktree_files`,

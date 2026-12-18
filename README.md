@@ -1134,8 +1134,10 @@ slot and the next run resumes after it.
 
 Each run creates a worktree on `meute/<task>-<date>`, so your working checkout is
 never touched. Read-only tiers leave nothing behind. Write tiers commit to the
-scratch branch and **never push** — the branch is the deliverable, and you decide
-what happens to it.
+scratch branch and **never push** on their own — the branch is the deliverable,
+and you decide what happens to it. The one exception is a host repo that sets
+`push: true` and has the review stages on: the publish stage then pushes a
+create-only branch and opens a DRAFT PR (see the publish stage below).
 
 ## Staging a read-only portfolio plan
 
@@ -1262,7 +1264,8 @@ advances the cursor — a poisoned entry must not stall the whole fleet.
 
 Nothing under `state/` or `reports/` is ever committed. The runner appends to
 `state/log` after every invocation (including skipped runs), which means your
-checkout is never dirty from meute. It never pushes.
+checkout is never dirty from meute. It does not push, except for the publish
+stage of a `push: true` repo.
 
 ## Task catalogue
 
@@ -1787,8 +1790,8 @@ renders the template still takes those values as arguments.
 ### Checking the stdin route (refs #51)
 
 Two steps, the first needs no credential. Both are the owner's to run and to
-judge: nothing here reopens or closes #51, writes a state marker, or adds a
-command.
+judge: #51 was closed on 2026-12-17, and nothing here reopens it, writes a
+state marker, or adds a command.
 
 **Step 1: does the wrapper pass the prompt through?** Run from the repo root,
 with `IMAGE` exported as the `image.tag` of any pinned image on this host (the
@@ -1849,5 +1852,6 @@ If the report quotes the canary line, the engine got the whole prompt through
 the real route. Delete the template and both entries afterwards; none belongs
 in a commit. The run itself is not scripted and is not exercised by any test.
 
-Closing #51 is a judgment you make by hand once step 2 has been run for each
-engine you rely on. Nothing in meute does it for you or reopens it.
+Closing #51 was a judgment made by hand on 2026-12-17; step 2 has not been
+recorded for either engine. Run it for each engine you rely on. Nothing in meute reopens #51 or
+records the result.

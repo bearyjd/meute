@@ -87,6 +87,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   runs keep their original service names through an upgrade (#96).
 
 ### Docs
+- ROADMAP brought up to `main` at #130: the PRP-004 phase 4 dispatch and phase 5 publish wiring are shown as merged (host repos, stub-tested only), #51 as closed, and the work merged since #111 is listed. README and PRP-004 no longer say write tiers never push or that publishing runs in a container.
 - Added the [managed-run operations runbook](docs/MANAGED-RUN-OPERATIONS.md), including
   provider account selection, shared-daemon scopes and tested listener recovery
   after a systemd user-manager restart. Joint browser and Paseo verification
