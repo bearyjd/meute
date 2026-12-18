@@ -49,6 +49,7 @@ printf '%s\n' "$*" >> "$STUB_DIR/gh-calls"
 printf '%s\n' "${GH_HOST-unset}" >> "$STUB_DIR/gh-host"
 case "$1 $2" in
   "pr list")
+    [[ -z "${STUB_GH_HANG:-}" ]] || sleep 30
     [[ "${STUB_GH_LIST_RC:-0}" == 0 ]] || { echo "api error" >&2; exit "$STUB_GH_LIST_RC"; }
     printf '%s' "${STUB_GH_LIST_OUT-}"
     if [[ -n "${STUB_GH_LIST_JSON:-}" ]]; then
@@ -238,6 +239,10 @@ test_publish() {
   [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a failed pr list is nonzero, no row" \
     || bad "publish: a failed pr list is nonzero, no row" "rc=$PUB_RC"
   is "publish: ...and nothing is created" "$(grep -c '^pr create' "$d/gh-calls")" "0"
+  # a hung gh call ends at the timeout and fails closed, no row
+  _pub_run "$d" "STUB_GH_CHECKS_OUT=$rows" STUB_GH_HANG=1 PUBLISH_NET_TIMEOUT=1
+  [[ "$PUB_RC" != 0 && ! -e "$d/state/prs" ]] && ok "publish: a hung gh call times out, nonzero, no row" \
+    || bad "publish: a hung gh call times out, nonzero, no row" "rc=$PUB_RC"
   # only our own draft PR on the same base is reused
   local own='{"url":"https://github.com/acme/widgets/pull/9","isCrossRepository":false,"isDraft":true,"baseRefName":"main"}'
   local fork='{"url":"https://github.com/acme/widgets/pull/8","isCrossRepository":true,"isDraft":true,"baseRefName":"main"}'
