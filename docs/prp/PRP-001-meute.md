@@ -48,7 +48,7 @@ Sequence:
 8. Render the task template with injected variables; invoke the engine with
    tier-appropriate tool restrictions.
 9. Capture the final message; write `reports/<repo>/<task>-<date>.md`.
-10. Commit any code changes to the scratch branch only. Never push.
+10. Commit any code changes to the scratch branch only. Never push. (Amended by PRP-004: a host repo with `review: true` and `push: true` gets a publish stage.)
 11. Remove the worktree, keep the branch if it holds commits.
 12. Advance the cursor; append one line to `state/log`.
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-Status of Meute as of `main` at `b510350`.
+Status of Meute as of `main` at `be54589`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.
 
@@ -10,7 +10,7 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 
 - Runner, quota gates, timers, manifest and policy (PRP-001 phase 1, accepted).
 - Triage inbox: terminal (`meute tui`) and web page with Run tab (PRP-003
-  screen 1, built 2026-09-07; web page #32).
+  screen 1, built 2026-09-06 and merged 2026-09-07 in #19; web page #32).
 - Container execution path, PRP-004 phases 1, 2a and 2b, with the Claude token
   secret (#23, #27, #28, #29). Merged. It needs an Atelier-built pinned image
   and, for proxied runs, an egress proxy and a Claude token secret. None is in
@@ -35,24 +35,35 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 - Scan and triage follow-ups of issue #90: A, B and E (#104), C (#106), D
   (#91). `meute health` reads a scan that never succeeded under a private
   `HOME` correctly (#108, closes issue #92).
-- `codex` gets its prompt on stdin, not in argv (#110, the code half of issue #51).
+- `codex` gets its prompt on stdin, not in argv (#110, the codex half of issue #51, now closed).
 - The codex adapter sets the 24-hour hold only for an exact usage-limit
   message, counts turns and keeps the failure detail (#105).
 - `meute pressure`, the zero-spend reader for PRP-002 section 0 (#114);
   `policy.week_reset`, a configurable budget week (#115); tests no longer
   depend on `USER` or a real `claude` (#113).
-- PRP-004 phase 4 opt-in and phase 5 script, both off by default: the
-  `review:` key and the `state/stages` row (#111), and `lib/publish.sh`
-  (#109), which nothing calls.
+- PRP-004 phases 4 and 5 on host repos, both off by default and stub-tested
+  only: the `review:` key and the `state/stages` row (#111), the verdict
+  parser (#107), the stage plumbing (#122), the review, resolve and review-2
+  dispatch (#123), `lib/publish.sh` (#109) wired into a host-only publish
+  stage (#124), and a read-only results surface (#125). Details under
+  PRP-004 below.
+- `meute doctor --pilot` (#130): a read-only checklist before the first
+  managed pilot. It starts nothing, and it must be run from the checkout the
+  timers use.
+- Web Run tab shows a read-only budget line, and `meute budget set` creates
+  `repos.local.yaml` when it is missing (#118). `meute health` names a claude
+  401 and the re-auth command (#119). `meute promote` copies the finding body
+  into the ticket notes (#120). README checks for the stdin route and the
+  container wording (#117, #129).
 
-## In progress / in review
+## Open hardening and status
 
-Open work. For PRP-004 (container review and publish),
-everything stays off by default, fails closed and never merges anything by
-itself.
-
-- PRP-004 phase 4 dispatch (`feat/review-dispatch`): the review, resolve and
-  review-2 stages in `bin/run.sh`. Stub engines only.
+PRP-004 phases 4 and 5 are built on host repos (see Done and the PRP-004
+section below); phases 3, 6 and 7, demotion and stages on container repos are
+not. Hardening fixes for the verdict
+parser, the publish timeouts and the review ticket id are open as #126, #127
+and #128. Everything stays off by
+default, fails closed and never merges anything by itself.
 
 Managed runs have merged. The
 [listener restart test](MANAGED-RUN-OPERATIONS.md#tested-listener-restart)
@@ -67,7 +78,7 @@ clients on the existing daemon, and start with a single daily slot. See
 [Managed run operations](MANAGED-RUN-OPERATIONS.md) for the backup, upgrade and
 rollback procedure.
 
-## Planned / open
+## Planned, open and recently closed
 
 ### Scan and triage follow-ups, issue #90
 
@@ -92,17 +103,19 @@ Not done, or not confirmed:
 
 ### Issue #51: claude prompt on stdin
 
-Issue #51 is open. The claude half merged in #85 and the codex half in #110
-(both engines now get the prompt on stdin, on the host and in a container). Not
-verified: a run in the pinned image with a real token, and the
-`distrobox-host-exec podman` route; neither has been run. The README section
-"Checking the stdin route" has the two steps (a credential-free wrapper check,
-then one real run). Whether #51 can be closed is the owner's call.
+Issue #51 was closed on 2026-12-17. The claude half merged in #85 and the
+codex half in #110 (both engines now get the prompt on stdin, on the host and
+in a container). Not verified, and not recorded anywhere in the repository: a
+run in the pinned image with a real token, and the `distrobox-host-exec podman`
+route. The README section "Checking the stdin route" has the two steps (a
+credential-free wrapper check, then one real run).
 
-### PRP-004, phases not built
+### PRP-004, status by phase
 
 Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
-(open items). Phases 1, 2a and 2b are merged; the rest is not.
+(open items). Phases 1, 2a and 2b are merged (container, unverified end to
+end), and so are the phase 4 dispatch and the phase 5 publish wiring (host
+repos, stub-tested only); the rest is not.
 
 - Phase 3: Codex observed (an observation week). The week has not happened; it
   needs the credentials fixed and either a Codex quota probe or an explicitly
@@ -118,7 +131,7 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
   built: stages on `runtime: container` repos (aborted), and demotion. See
   PRP-004 Phase 4 for the deliberate deviations from the PRP.
 - Phase 5: publish, don't merge. `lib/publish.sh` (#109) is now called by the
-  runner's `publish` stage (host repos, `push: true` only, default off): the
+  runner's `publish` stage (host repos with `review: true` and `push: true`, default off): the
   reviewed head is asserted, the branch pushed create-only to the manifest's
   `repo:`, a DRAFT PR opened, one checks snapshot recorded in `state/prs`;
   `meute prs`/`status`/`branches --prune` read it. Tested with stub git and gh
@@ -127,7 +140,7 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
   PRP says the first publish is the test). Not built: publishing from
   `runtime: container` repos, a scheduled checks refresh, demotion.
 - Results surface (read-only; fixture-tested only): `meute results --json` and
-  the managed API `GET results` (capability `results` on `GET session`) report
+  the managed API `GET results` (capability `results` on `GET session`; #125) report
   each ticket's stage, review verdict, reviewed head, branch, draft PR and last
   checks snapshot from `state/stages`, `state/prs` and `state/log`. It adds no
   writes and no network calls. Not exercised against a live fleet, real engines

@@ -13,7 +13,7 @@
 > | "Worktree `../meute-wt-claude-secret`, not pushed" | **Stale.** Branch is on `origin` and merged via #29. |
 > | "1050 / 0" tests | **Stale.** #86/#89/#91 report `tests/test_meute.sh` at 2127 to 2142 passed and `unittest` at 770 to 777 OK. |
 > | Open: "`meute image bump` to `g9d76449`" | **Not evidenced either way.** `main` pins no image (`repos.yaml` is inert); the tests still use `agent-base:g691e067`. |
-> | "Before Phase 3: a Codex quota probe" ; "First container repo" | **Still open.** PRP-004 phases 3 to 7 are not built (no review stage or publishing on `main`). |
+> | "Before Phase 3: a Codex quota probe" ; "First container repo" | **Still open for phases 3, 6 and 7 and for the first container repo.** Phases 4 and 5 are built on host repos (#111 to #125, stub-tested only); see the ROADMAP. |
 > | PATs "expire **2026-12-27**" | **Not checkable here.** That date is three weeks after `ea5b0d8`. |
 > | "`git log/diff/show --output=` ... no stock list names those now" | **True since #82** (2026-11-30); the validator refuses such rules. |
 > | Claude prompt is an argument (implicit; see #51) | **Changed.** Claude gets its prompt on stdin since #85; `codex` does too. |

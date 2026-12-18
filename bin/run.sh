@@ -916,7 +916,7 @@ run_entry() {
 
   # Opt-in (repos: `review: true`, set on the entry only for a tier-3 build):
   # an ok build that committed leaves the row the review stage will read, and
-  # the ticket stays queued so the row is consumed. Nothing runs the stage yet.
+  # the ticket stays queued so the row is consumed by the review stage.
   # The row names a ref only if its tip is the commit just made -- in container
   # mode the ref the import reached. If the handoff cannot be made (the ref is
   # not the commit, or the row did not land as written) the entry fails and

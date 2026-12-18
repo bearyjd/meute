@@ -487,8 +487,8 @@ PY
   _strict "a death with no temp directory is 70" 70 env MEUTE_TMPDIR=/nonexistent "${run[@]}" daily --strict-exit
   mv "$root/repos.yaml.good" "$root/repos.yaml"
 
-  # The codes with no reachable trigger in a fixture (the load and disk gates
-  # are not wired yet) are pinned through the table itself.
+  # The codes with no trigger in this test (the load and disk gates are
+  # exercised in test_host_gate) are pinned through the table itself.
   local code want
   for code in "hold 10" "lock 11" "budget 12" "quota-floor 13" "quota-unknown 13" \
               "nothing-eligible 14" "no-queue 14" "load 15" "disk 15" "already-done 16" "ok 0" "failed 1" "died 70"; do

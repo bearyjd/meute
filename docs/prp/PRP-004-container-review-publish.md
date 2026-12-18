@@ -43,7 +43,7 @@ before the phase that depends on it starts.
 | Ephemeral podman container per task | **Phase 2**, behind `runtime:` with `host` as default, on a self-contained scratch clone | 4.4, 4.5, 6 |
 | One task = one PR, "merge when green" | one task = one scratch branch → one **draft** PR, tier 3 with verdict `approve` only; `auto_merge` reserved, rejected if set | 4.1 |
 | Cross-provider review mandatory | mandatory **for tier 3**, enforced by the runner, after a week of observed Codex runs | 4.3, 5.2 |
-| Merge gate = `gh pr checks` | kept, in-container, as a **snapshot** written into the report; zero checks = *no CI*, never green; it reports, it does not merge | 4.2 |
+| Merge gate = `gh pr checks` | kept (as built: host repos only), as a **snapshot** written into the report; zero checks = *no CI*, never green; it reports, it does not merge | 4.2 |
 | Fable spec/critique gate | **Phase 7**, tier 3 only, output is a ticket the owner still flips | 4.3 |
 | `plan.md` | dropped — its columns exist in `state/`; new columns added | 5.5 |
 | `ATELIER_VERSION` root file | per-repo `image: {tag, digest}` in `repos.local.yaml`, written by `meute image bump` | 5.4 |
@@ -70,7 +70,7 @@ record:
    and even where it could, `bin/quota.sh` has no Codex probe, so
    `eligible()` steps over every Codex entry. `lib/engines.sh:11` admits
    its failure shape "is not yet observed".
-3. **There is no review stage and no publishing.** Tier-3 output is a
+3. **There is no review stage and no publishing** (as filed; see Status). Tier-3 output is a
    local `meute/*` branch the owner must check out to read. PRP-003 §1
    names review capacity as the bottleneck; the one tier-3 draft in three
    weeks was reviewed by nobody but the owner.
@@ -143,7 +143,7 @@ Preserved from PRP-001, restated because this PRP touches them:
 | Engines | `lib/engines.sh` adapters run the command | adapters build an argv; `run.sh` runs it on the host or hands it to `lib/container.sh` |
 | Isolation | tier tool filter + `--allowed-tools` | the same filter, inside `--cap-drop=ALL`, allow-listed egress, no `$HOME`, one credential |
 | Review | none | `tasks/review.md` on tier `tier3-review`, opposite engine, verdict parsed by `lib/report.py` |
-| Publishing | none | `lib/publish.sh`: push over HTTPS with a publish-only token, draft PR, checks snapshot; in-container |
+| Publishing | none | `lib/publish.sh`: push over HTTPS with a publish-only token, draft PR, checks snapshot; as built, host repos only (publishing from a container repo is not built) |
 | GitHub | `tier2-scout` read-only `gh` | + GitHub MCP in `review.md` only, on a read + PR-comment token |
 
 The runner stays on the host. Rendering, report parsing, `worktree_files`,
@@ -543,8 +543,8 @@ report, and `git diff <base>...HEAD`; output ends with the verdict block
 the build stage, stage-entry tree re-creation without `-b` and without
 the uniqueness rename, `mark-delivered` at `done`. The review-engine
 derivation and the cap exemption are already in `expand_tickets` from
-Phase 1; this phase is the first to exercise them. **Demotion** (§7) is built here, after Phase 3 has shown which
-errors exist to count.
+Phase 1; this phase is the first to exercise them. **Demotion** (§7) was planned here, after Phase 3 has shown which
+errors exist to count. It is not built.
 
 **Built, dispatch slice (stub engines only; NOT exercised against a live
 fleet, real engines or a real remote).** `bin/run.sh` runs `review`,
@@ -635,9 +635,9 @@ by this phase). The unit never waits on CI.
 
 `tier3_in_flight` counts local `meute/*` branches; a draft merged on
 GitHub would hold its slot forever. `meute prune` reads `state/prs`, asks
-`gh` (in the distrobox, or in-container) for each PR's state, and deletes
-local branches whose PR is merged. `meute status` shows the
-snapshot from `state/prs` and refreshes it the same way.
+`gh` for each PR's state, and deletes local branches whose PR is merged.
+As built (host `gh`): `meute branches --prune` does this, `meute status`
+counts the rows, and `meute prs --refresh` re-reads state and checks.
 
 **Results surface (built, fixture-tested only).** `meute results --json` and
 the managed API's `GET results` (capability `results`, see
@@ -739,7 +739,7 @@ phase cannot quietly change them.
   engine's quota below floor: step over that entry (`eligible()`), log
   the reason, run the next. Quota below floor for the fire's engine, a
   hold: `skip()`, exit 0.
-- **Demotion, not halting** — built in Phase 4. Three consecutive
+- **Demotion, not halting** — planned for Phase 4; not built (see the Phase 4 status). Three consecutive
   `status=error` results from **build-stage engine runs** on one repo
   (tier 1 or tier 3; not `stage=preflight` lines, not image drift, not
   review or publish stages, which have their own terminal states) demote it to
@@ -851,7 +851,7 @@ What running it disclosed, in the order it changed the design:
   there. Delete the row (the specced ticket then builds afresh) or append
   the commit by hand. `state/log`'s `stage=` now also carries `review`,
   `resolve` and `publish` (`review-2` logs as `review`), on the line that
-  aborts a stage entry; nothing runs those stages yet. Result fields the
+  aborts a stage entry; the stages are dispatched since #123 (see Phase 4, dispatch slice). Result fields the
   later stages add must not reuse the findings names `verdict` and `pr`:
   `review_verdict` and `review_pr_url`. Built and tested with stub engines
   only; not exercised against a live fleet, real engines or a real remote.
