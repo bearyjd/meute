@@ -58,8 +58,10 @@ Everything in [CHANGELOG.md](../CHANGELOG.md), in particular:
 
 ## In progress / in review
 
-No PRP-004 work is open on `main`: phases 4 and 5 have merged for host
-repos (see Done and the PRP-004 section below). Everything stays off by
+No PRP-004 phase is left unbuilt on host repos: phases 4 and 5 have merged
+(see Done and the PRP-004 section below). Hardening fixes for the verdict
+parser, the publish timeouts and the review ticket id are open as #126, #127
+and #128. Everything stays off by
 default, fails closed and never merges anything by itself.
 
 Managed runs have merged. The

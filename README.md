@@ -1265,7 +1265,7 @@ advances the cursor — a poisoned entry must not stall the whole fleet.
 Nothing under `state/` or `reports/` is ever committed. The runner appends to
 `state/log` after every invocation (including skipped runs), which means your
 checkout is never dirty from meute. It does not push, except for the publish
-stage of a `push: true` repo.
+stage of a host repo with both `review: true` and `push: true`.
 
 ## Task catalogue
 
@@ -1853,5 +1853,5 @@ the real route. Delete the template and both entries afterwards; none belongs
 in a commit. The run itself is not scripted and is not exercised by any test.
 
 Closing #51 was a judgment made by hand on 2026-12-17; step 2 has not been
-recorded for either engine. Run it for each engine you rely on. Nothing in meute reopens #51 or
-records the result.
+recorded for either engine. Run it for each engine you rely on. Nothing in
+meute reopens #51 or records the result.

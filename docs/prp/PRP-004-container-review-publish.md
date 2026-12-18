@@ -43,7 +43,7 @@ before the phase that depends on it starts.
 | Ephemeral podman container per task | **Phase 2**, behind `runtime:` with `host` as default, on a self-contained scratch clone | 4.4, 4.5, 6 |
 | One task = one PR, "merge when green" | one task = one scratch branch → one **draft** PR, tier 3 with verdict `approve` only; `auto_merge` reserved, rejected if set | 4.1 |
 | Cross-provider review mandatory | mandatory **for tier 3**, enforced by the runner, after a week of observed Codex runs | 4.3, 5.2 |
-| Merge gate = `gh pr checks` | kept, in-container, as a **snapshot** written into the report; zero checks = *no CI*, never green; it reports, it does not merge | 4.2 |
+| Merge gate = `gh pr checks` | kept (as built: host repos only), as a **snapshot** written into the report; zero checks = *no CI*, never green; it reports, it does not merge | 4.2 |
 | Fable spec/critique gate | **Phase 7**, tier 3 only, output is a ticket the owner still flips | 4.3 |
 | `plan.md` | dropped — its columns exist in `state/`; new columns added | 5.5 |
 | `ATELIER_VERSION` root file | per-repo `image: {tag, digest}` in `repos.local.yaml`, written by `meute image bump` | 5.4 |
@@ -635,7 +635,7 @@ by this phase). The unit never waits on CI.
 
 `tier3_in_flight` counts local `meute/*` branches; a draft merged on
 GitHub would hold its slot forever. `meute prune` reads `state/prs`, asks
-`gh` (in the distrobox, or in-container) for each PR's state, and deletes
+`gh` (the host's, as built) for each PR's state, and deletes
 local branches whose PR is merged. `meute status` shows the
 snapshot from `state/prs` and refreshes it the same way.
 
