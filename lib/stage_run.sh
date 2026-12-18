@@ -7,18 +7,21 @@
 # The stages this runs, one per fire:
 #
 #   review   the OTHER engine, detached at reviewed_head, verdict parsed by the
-#            runner. approve -> done; changes -> resolve; reject -> done, Blocked.
+#            runner. approve -> done or publish; changes -> resolve; reject -> done, Blocked.
 #   resolve  the build engine, on the branch, the reviewer's findings injected.
 #            A commit -> review-2 at the new head; none -> done, Blocked.
 #   review-2 a review again, in FRESH context: the prompt carries the ticket, the
 #            build report and the diff, and nothing the first review said.
-#            approve -> done; anything else -> done, Blocked.
+#            approve -> done (push off) or publish (push on); anything else ->
+#            done, Blocked.
+#   publish  no engine: stage_publish below hands the reviewed head to
+#            lib/publish.sh (push, DRAFT PR, one checks snapshot). Never merges.
 #
 # Stricter than PRP-004 s4.3 on purpose: a verdict only stands when the review
 # cites a test run (report.py evidence), and review-2's reviewer never sees the
-# first review. Nothing here pushes, opens a PR or merges: `approve` ends in
-# `done` whatever the repo's `push:` says, until the publish slice wires
-# the publisher in. Every failure ends in `done`, Blocked, with a report and
+# first review. The review stages push nothing, open no PR and merge nothing:
+# `approve` ends in `done` when the repo's `push:` is off (the default) and moves
+# to the publish stage when it is on. Every failure ends in `done`, Blocked, with a report and
 # no PR -- except a provider 429 and a spent pool, which WAIT: the row is left
 # as it was and the ticket is retried when the hold or the pool clears.
 #
@@ -117,4 +120,163 @@ with os.fdopen(fd, "w", encoding="utf-8") as out:
 os.chmod(tmp, os.stat(path).st_mode & 0o7777)
 os.replace(tmp, path)
 PY
+}
+
+# --------------------------------------------------------------------------
+# The publish stage (PRP-004 s4.3 and Phase 5). No engine and no model: the
+# runner asserts, then lib/publish.sh (publish_run) pushes and opens a DRAFT PR.
+# It is reached only through a `publish` row, which the approve transition writes
+# only when the repo's manifest says `push: true`; the manifest is asked AGAIN
+# here, so a row left behind by a flipped switch publishes nothing.
+#
+# What is asserted, each failure a Blocked ticket (done, a report, no PR):
+#   - the entry's push is true and the manifest's repo: is owner/name (the only
+#     source of the push URL and the -R: never `git remote`);
+#   - the branch is a local branch under the policy's branch prefix, with a
+#     conservative name;
+#   - default_branch is set (it is the PR base);
+#   - the branch tip IS the reviewed head from the row. The commit is then frozen
+#     into a scratch bare repo, and THAT is what publish_run pushes, so the branch
+#     cannot move between the assertion and the push.
+# A missing or unsafe token file is a precondition, not a verdict: the entry is
+# stepped over, the row untouched. A failed publish_run leaves the row too: its
+# rerun resumes (publish.sh) -- the failure is in state/log, never silent.
+#
+# The credential is a token FILE (MEUTE_PUBLISH_TOKEN_FILE, default
+# ~/.config/meute/publish-token): a regular file, not a symlink, yours, mode
+# 0600, one line. It is read into a shell variable here, exported as GH_TOKEN into
+# the one subshell that runs publish_run, and nowhere else: never argv, never the
+# log, never the report. It is never the owner's ambient `gh` login: no file, no
+# publish. Everything publish_run says is scrubbed of the token and redacted
+# before it is logged. (Not a podman secret: this stage runs on the host.)
+# --------------------------------------------------------------------------
+readonly PUBLISH_TOKEN_FILE_DEFAULT="${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/meute/publish-token"
+
+# Prints the token and nothing else, or says why not on stderr (never the value).
+publish_token_read() {
+  local path="${MEUTE_PUBLISH_TOKEN_FILE:-$PUBLISH_TOKEN_FILE_DEFAULT}" tok="" extra="" mode owner
+  [[ -e "$path" ]] || { echo "no publish token file (set MEUTE_PUBLISH_TOKEN_FILE)" >&2; return 1; }
+  [[ -f "$path" && ! -L "$path" ]] || { echo "the publish token file is not a regular file" >&2; return 1; }
+  read -r mode owner < <(stat -c '%a %u' -- "$path" 2>/dev/null) || { echo "cannot stat the publish token file" >&2; return 1; }
+  [[ "$owner" == "$(id -u)" ]] || { echo "the publish token file is not yours" >&2; return 1; }
+  (( (8#$mode & 8#077) == 0 )) || { echo "the publish token file is readable by group or others (chmod 600)" >&2; return 1; }
+  IFS= read -r tok < "$path" || [[ -n "$tok" ]] || { echo "the publish token file is empty" >&2; return 1; }
+  { IFS= read -r tok; IFS= read -r extra; } < "$path" || true
+  [[ -z "$extra" ]] || { echo "the publish token file must be one line" >&2; return 1; }
+  [[ "$tok" =~ ^[A-Za-z0-9_-]{20,255}$ ]] || { echo "the publish token file does not hold a token (value not shown)" >&2; return 1; }
+  printf '%s\n' "$tok"
+}
+
+# $1 entry. Never returns: ends the fire.
+stage_publish() {
+  local entry="$1"
+  local repo ticket task slug branch head base default_branch tip why="" report_rel suffix=2
+  local engine="" base_ref stage_head
+  repo="$(jq -r '.repo' <<< "$entry")"; ticket="$(jq -r '.ticket_id' <<< "$entry")"
+  task="$(jq -r '.task' <<< "$entry")"; slug="$(jq -r '.upstream // ""' <<< "$entry")"
+  branch="$(jq -r '.branch' <<< "$entry")"; head="$(jq -r '.reviewed_head' <<< "$entry")"
+  base="$(jq -r '.base' <<< "$entry")"; default_branch="$(jq -r '.default_branch // ""' <<< "$entry")"
+  stage_head="$head"; base_ref="$base"; BRANCH="$branch"; LOG_RUNTIME="host"
+  report_rel="reports/${repo}/${task}-publish-${DATE}.md"
+  while [[ -e "${MEUTE_ROOT}/${report_rel}" ]]; do
+    report_rel="reports/${repo}/${task}-publish-${DATE}.${suffix}.md"; suffix=$(( suffix + 1 ))
+  done
+  BASE_SHA="$(git -C "$REPO_PATH" rev-parse --verify -q "${base}^{commit}" 2>/dev/null)" || BASE_SHA=""
+  if (( DRY_RUN )); then
+    note "would publish: key=$(jq -r '.key' <<< "$entry")"
+    exit 0
+  fi
+  [[ "$(jq -r '.runtime // ""' <<< "$entry")" == "host" ]] \
+    || abort_entry "$entry" "the publish stage is not runnable on a runtime: container repo yet"
+
+  if [[ "$(jq -r '.push // false' <<< "$entry")" != "true" ]]; then
+    why="push is off for this repo, so nothing is published"
+  elif [[ ! "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ || "$slug" == *.git ]]; then
+    why="the manifest's repo: is not owner/name"
+  elif [[ ! "$branch" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_./-]*$ || "$branch" == *..* \
+          || "$branch" == */ || "$branch" == *//* || "$branch" == */.* || "$branch" == *.lock \
+          || "$branch" != "${BRANCH_PREFIX}/"* ]]; then
+    why="the row's branch is not a ${BRANCH_PREFIX}/ scratch branch"
+  elif [[ ! "$default_branch" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ || "$default_branch" == "$branch" ]]; then
+    why="the repo has no usable default_branch to open the pull request against"
+  elif [[ ! "$head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+    why="the row has no reviewed head commit"
+  elif [[ -z "$BASE_SHA" ]]; then
+    why="the recorded base commit is not in the repository"
+  fi
+  [[ -z "$why" ]] || stage_block "$entry" "$why"
+  tip="$(git -C "$REPO_PATH" rev-parse --verify -q "refs/heads/${branch}^{commit}" 2>/dev/null)" || tip=""
+  [[ -n "$tip" ]] || stage_block "$entry" "branch missing: ${branch} no longer exists"
+  [[ "$tip" == "$head" ]] \
+    || stage_block "$entry" "the branch moved since it was reviewed: ${branch} is at ${tip:0:12}, the row recorded ${head:0:12}"
+  git -C "$REPO_PATH" merge-base --is-ancestor "$BASE_SHA" "$head" 2>/dev/null \
+    || stage_block "$entry" "the reviewed commit does not build on the recorded base"
+
+  # On failure ptok holds the reason (never the value), on success the token.
+  local ptok
+  ptok="$(publish_token_read 2>&1)" || abort_entry "$entry" "publish: ${ptok}"
+
+  # Freeze the reviewed commit: publish_run pushes from THIS repo, which nobody
+  # else can move.
+  local snap errf out rc=0
+  snap="$(mktemp -d)" && errf="$(mktemp)" || abort_entry "$entry" "publish: could not make a scratch directory"
+  local -a clean=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
+  if ! { "${clean[@]}" git init -q --bare "$snap" \
+         && "${clean[@]}" git -C "$snap" fetch -q --no-tags --no-recurse-submodules -- "$REPO_PATH" \
+              "refs/heads/${branch}:refs/heads/${branch}"; } >/dev/null 2>&1 \
+     || [[ "$("${clean[@]}" git -C "$snap" rev-parse --verify -q "refs/heads/${branch}^{commit}" 2>/dev/null)" != "$head" ]]; then
+    rm -rf "$snap" "$errf"
+    stage_block "$entry" "the branch moved while it was being frozen for publishing"
+  fi
+
+  local title body ticket_title
+  ticket_title="$(jq -r '.ticket_title // ""' <<< "$entry" | tr -d '[:cntrl:]' | cut -c1-100 | python3 "${MEUTE_ROOT}/lib/redact.py")"
+  title="meute: ${ticket_title:-${ticket}}"
+  body="$(printf 'Draft opened by meute for ticket `%s`.\n\nReviewed head: `%s`. The reviewing engine approved this commit and cited a passing test run.\n\nThis is a draft. Meute never merges: review it, and merge it yourself if it is right.\n' \
+            "$ticket" "$head" | python3 "${MEUTE_ROOT}/lib/redact.py")"
+
+  # The token reaches publish_run through the environment of this one subshell.
+  out="$( ( export GH_TOKEN="$ptok"; unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+            publish_run "$snap" "$slug" "$branch" "$default_branch" "$title" "$body" "${STATE_DIR}/prs" ) 2>"$errf")" || rc=$?
+  local said; said="$(cat "$errf" 2>/dev/null)"
+  said="${said//"$ptok"/[token]}"; out="${out//"$ptok"/[token]}"
+  ptok=""
+  said="$(printf '%s' "$said" | python3 "${MEUTE_ROOT}/lib/redact.py")"
+  rm -rf "$snap" "$errf"
+
+  local url checks key="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]'):${branch}" row got_sha
+  if (( rc == 0 )); then
+    url="$(head -n 1 <<< "$out")"
+    checks="$(sed -n 's/^checks: //p' <<< "$out" | head -n 1)"
+    row="$(kv_row "${STATE_DIR}/prs" "$key")"; got_sha="$(cut -f4 <<< "$row")"
+    if [[ -z "$row" || "$(cut -f2 <<< "$row")" != "$url" || "$got_sha" != "$head" ]]; then
+      ENGINE_STATUS="error"
+      ENGINE_DETAIL="publish: the ledger row does not match the reviewed head; left at publish"
+      rc=1
+    fi
+  fi
+  if (( rc == 0 )); then
+    LOG_PR="$url"
+    REPORT="## Summary
+
+A draft pull request was opened for \`${branch}\` at the reviewed commit \`${head:0:12}\`: ${url}
+
+## Checks
+
+${checks:-unknown} (one snapshot, taken right after the pull request was opened; it is not a wait for CI).
+
+Meute does not merge. The pull request is a draft for you to review."
+    ENGINE_STATUS="ok"; ENGINE_DETAIL="published; checks=${checks%% *}"; COST="-"; TURNS="-"
+    write_report "$report_rel" "$entry" "$engine" "none" "$base_ref" /dev/null ""
+    stage_done "$entry" "$head"
+    advance_past "$(jq -r '.key' <<< "$entry")"
+    log_run "ok" "kind=$(jq -r '.kind' <<< "$entry")" "repo=${repo}" "task=${task}" "tier=$(jq -r '.tier' <<< "$entry")" \
+            "branch=${branch}" "commit=-" "report=${report_rel}" "checks=${checks%% *}" ${ENGINE_DETAIL:+"detail=${ENGINE_DETAIL}"}
+    exit 0
+  fi
+  [[ -n "${ENGINE_DETAIL:-}" ]] || ENGINE_DETAIL="publish failed: $(engine_detail_clean "${said:-publish_run exited ${rc}}")"
+  advance_past "$(jq -r '.key' <<< "$entry")"
+  log_run "error" "kind=$(jq -r '.kind' <<< "$entry")" "repo=${repo}" "task=${task}" "tier=$(jq -r '.tier' <<< "$entry")" \
+          "branch=${branch}" "commit=-" "detail=$(engine_detail_clean "$ENGINE_DETAIL")"
+  exit 1
 }

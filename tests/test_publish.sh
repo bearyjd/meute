@@ -485,6 +485,7 @@ test_publish_invariants() {
   is "publish: no code in bin/ or lib/ merges a PR" "$merges" ""
   [[ "$(grep -c 'git ' "$REPO/lib/publish.sh")" -gt 0 ]] && ok "publish: lib/publish.sh is present" || bad "publish: lib/publish.sh is present" "missing"
   callers="$(grep -rlE 'publish\.sh|publish_run|_publish_push' "$REPO/bin" "$REPO/lib" -I 2>/dev/null \
-             | grep -v '__pycache__' | grep -v "^$REPO/lib/publish.sh$" || true)"
-  is "publish: nothing in bin/ or lib/ sources or calls it yet (inert)" "$callers" ""
+             | grep -v '__pycache__' | grep -v "^$REPO/lib/publish.sh$" | sed "s|^$REPO/||" | sort | tr '\n' ' ' || true)"
+  is "publish: bin/meute never calls publish_run" "$(grep -c 'publish_run' "$REPO/bin/meute")" "0"
+  is "publish: only the runner, its stage code and the PR reader use it" "$callers" "bin/meute bin/run.sh lib/stage_run.sh "
 }

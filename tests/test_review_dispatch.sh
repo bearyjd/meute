@@ -162,13 +162,15 @@ test_review_dispatch() {
   is  "done: the queue yields a build entry again" \
       "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r .stage_entry)" "false"
 
-  # push: true changes nothing in this slice: approve still ends in done, no PR.
+  # push: true moves an approve to the publish stage instead of done; nothing is
+  # published by the review fire itself (tests/test_publish_stage.sh runs the stage).
   root="$base/pos-push"; review_built "$root" true
+  head="$(cut -f7 "$root/state/stages")"
   review_msg approve good > "$root/stub/msg"
   review_fire "$root" >/dev/null
-  is  "approve with push on: still done (publish is the next slice)" "$(review_row_stage "$root")" "done"
-  has "approve with push on: the outcome says why no PR" "$(cat "$root"/reports/r/t-review-*.md)" "publishing is not built into this runner yet"
-  [[ ! -e "$root/stub/gh-calls" ]] && ok "approve with push on: no gh call" || bad "approve with push on: no gh call" "called"
+  is  "approve with push on: the ticket moves to publish" "$(review_row_stage "$root")" "publish"
+  is  "approve with push on: the reviewed head is untouched" "$(cut -f7 "$root/state/stages")" "$head"
+  [[ ! -e "$root/stub/gh-calls" ]] && ok "approve with push on: no gh call in the review fire" || bad "approve with push on: no gh call in the review fire" "called"
   is  "approve with push on: pr= stays -" "$(review_last_log "$root" | grep -o 'pr=[^[:space:]]*')" "pr=-"
 
   # ---- negative 1: no verdict block -> Blocked, no PR -------------------------
@@ -351,12 +353,4 @@ test_review_dispatch() {
   review_fire "$root" >/dev/null; rm -rf "$root/state/stage-findings"
   review_fire "$root" >/dev/null
   has "resolve without findings: Blocked" "$(review_last_log "$root")" "the review's findings were not recorded"
-
-  # publish is the next slice: its entry is still refused, the cursor moves on.
-  root="$base/publish"; review_built "$root"
-  head="$(cut -f7 "$root/state/stages")"
-  printf 'r/T-1\tpublish\t%s\t%s\treports/r/t.md\tclaude\t%s\n' "$(cut -f3 "$root/state/stages")" "$(cut -f4 "$root/state/stages")" "$head" > "$root/state/stages"
-  out="$(review_fire "$root" || true)"
-  has "publish: still not runnable" "$out" "the publish stage is not runnable yet"
-  [[ ! -e "$root/stub/gh-calls" ]] && ok "publish: nothing was called" || bad "publish: nothing was called" "called"
 }

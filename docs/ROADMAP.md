@@ -107,13 +107,19 @@ Source: `docs/prp/PRP-004-container-review-publish.md` section 6 and section 8
   runner now runs `review`, `resolve` and `review-2` on a host repo with the
   merged verdict parser (#107), the other engine reviewing, a verdict that
   needs cited test evidence, and a fresh-context review-2. `approve` ends in
-  `done` with no push and no PR whatever `push:` says; publish is not wired.
+  `done` when `push:` is off, or to the publish stage when it is on (phase 5).
   Not exercised against a live fleet, real engines or a real remote. Not
   built: stages on `runtime: container` repos (aborted), and demotion. See
   PRP-004 Phase 4 for the deliberate deviations from the PRP.
-- Phase 5: publish, don't merge (the manifest accepts `push` and `auto_merge`
-  keys, but nothing acts on them). `lib/publish.sh` is merged (#109) but inert:
-  nothing calls it, and it has not been exercised against real GitHub.
+- Phase 5: publish, don't merge. `lib/publish.sh` (#109) is now called by the
+  runner's `publish` stage (host repos, `push: true` only, default off): the
+  reviewed head is asserted, the branch pushed create-only to the manifest's
+  `repo:`, a DRAFT PR opened, one checks snapshot recorded in `state/prs`;
+  `meute prs`/`status`/`branches --prune` read it. Tested with stub git and gh
+  and a local bare repo only. NOT exercised against real GitHub, a real token,
+  real engines or a live fleet; the publish token's real scope is untested (the
+  PRP says the first publish is the test). Not built: publishing from
+  `runtime: container` repos, a scheduled checks refresh, demotion.
 - Phase 6: GitHub MCP in the review stage. Not started.
 - Phase 7: spec and critique on Fable. Not started.
 - Open items in section 8, among them: the preflight cannot detect a revoked

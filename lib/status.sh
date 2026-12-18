@@ -65,6 +65,12 @@ cmd_status() {
   if fleet_load_scope 2>/dev/null; then in_flight="$(tier3_in_flight 2>/dev/null || echo 0)"; fi
   printf '  tier-3 in flight  %s of %s\n' "${in_flight:-0}" "${TIER3_CAP}"
 
+  # PRP-004 phase 5: draft PRs meute opened. The ledger's last snapshot, no network;
+  # `meute prs --refresh` asks gh.
+  if [[ -s "${STATE_DIR}/prs" ]]; then
+    printf '  draft PRs         %s recorded (meute prs [--refresh])\n' "$(grep -c . "${STATE_DIR}/prs")"
+  fi
+
   local new_count; new_count="$(python3 "$INBOX_PY" counts 2>/dev/null || true)"; new_count="${new_count#reports_new=}"
   printf '  reports unread    %s\n' "${new_count:-0}"
 }
