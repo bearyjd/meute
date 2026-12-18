@@ -543,8 +543,8 @@ report, and `git diff <base>...HEAD`; output ends with the verdict block
 the build stage, stage-entry tree re-creation without `-b` and without
 the uniqueness rename, `mark-delivered` at `done`. The review-engine
 derivation and the cap exemption are already in `expand_tickets` from
-Phase 1; this phase is the first to exercise them. **Demotion** (§7) is built here, after Phase 3 has shown which
-errors exist to count.
+Phase 1; this phase is the first to exercise them. **Demotion** (§7) was planned here, after Phase 3 has shown which
+errors exist to count. It is not built.
 
 **Built, dispatch slice (stub engines only; NOT exercised against a live
 fleet, real engines or a real remote).** `bin/run.sh` runs `review`,
