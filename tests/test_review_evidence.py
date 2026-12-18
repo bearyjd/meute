@@ -71,6 +71,23 @@ class Evidence(unittest.TestCase):
         both = failing + "\n\nCommand: pytest -k fixed\nExit status: 0\n> 1 passed"
         report.parse_evidence(msg(both), "approve", ALLOWED)
 
+    def test_exit_status_is_paired_with_its_own_command(self):
+        # A failing test run beside a passing command that is not a test run.
+        for other in ("ls", "python3 -c print(1)"):
+            mixed = ("Command: pytest tests\nExit status: 1\n> FAILED\n"
+                     f"Command: {other}\nExit status: 0\n> a.txt")
+            with self.assertRaisesRegex(report.ReportError, "no passing test run"):
+                report.parse_evidence(msg(mixed), "approve", ALLOWED)
+        # the passing run must itself be on the allow-list
+        off = ("Command: pytest\nExit status: 1\n> FAILED\n"
+               "Command: make install\nExit status: 0\n> done")
+        with self.assertRaisesRegex(report.ReportError, "no passing test run"):
+            report.parse_evidence(msg(off), "approve", "Bash(pytest:*)")
+        # a passing run with no output of its own does not count
+        bare = "Command: pytest\nExit status: 0\nCommand: pytest -x\nExit status: 1\n> FAILED"
+        with self.assertRaises(report.ReportError):
+            report.parse_evidence(msg(bare), "approve", ALLOWED)
+
     def test_section_ends_at_the_next_heading(self):
         text = msg("nothing here") + "\n"
         text = text.replace("## Verdict\n", "## Verdict\n\nCommand: pytest\nExit status: 0\n> late\n")

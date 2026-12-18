@@ -533,28 +533,39 @@ def parse_evidence(text: str, verdict: str = "", allowed_tools: str = "") -> dic
     body = section(text, "Test evidence")
     if not body.strip():
         raise ReportError("evidence: no Test evidence section")
-    commands, exits, outputs = [], [], 0
+    # One group per Command: line: its own exit status and quoted output. A
+    # run is judged on its own group, never on an exit status found elsewhere.
+    groups = []
     for line in body.splitlines():
         match = EVIDENCE_COMMAND_RE.match(line)
         if match:
-            commands.append(match.group(1))
+            groups.append({"command": match.group(1), "exits": [], "outputs": 0})
+            continue
+        if not groups:
+            continue
         match = EVIDENCE_EXIT_RE.match(line)
         if match:
-            exits.append(int(match.group(1)))
-        if EVIDENCE_OUTPUT_RE.match(line):
-            outputs += 1
+            groups[-1]["exits"].append(int(match.group(1)))
+        elif EVIDENCE_OUTPUT_RE.match(line):
+            groups[-1]["outputs"] += 1
+    commands = [g["command"] for g in groups]
+    exits = [e for g in groups for e in g["exits"]]
     if not commands:
         raise ReportError("evidence: no Command: line")
     if not exits:
         raise ReportError("evidence: no Exit status: line")
-    if not outputs:
+    if not any(g["outputs"] for g in groups):
         raise ReportError("evidence: no quoted output")
-    tests = [c for c in commands if c.split()[0] not in NON_TEST_COMMANDS]
+    tests = [g for g in groups if g["command"].split()[0] not in NON_TEST_COMMANDS]
     if not tests:
         raise ReportError("evidence: the cited command is not a test run")
-    if not any(_command_matches(c, allowed_tools) for c in tests):
+    tests = [g for g in tests if _command_matches(g["command"], allowed_tools)]
+    if not tests:
         raise ReportError("evidence: the cited command is not one this stage may run")
-    if verdict == "approve" and 0 not in exits:
+    if not any(g["exits"] and g["outputs"] for g in tests):
+        raise ReportError("evidence: the cited test run has no exit status with quoted output")
+    if verdict == "approve" and not any(
+            g["exits"] and all(e == 0 for e in g["exits"]) and g["outputs"] for g in tests):
         raise ReportError("evidence: approve with no passing test run cited")
     return {"commands": commands, "exits": exits}
 

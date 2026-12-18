@@ -28,6 +28,9 @@ cat > "$here/claude-prompt.$n"
 printf '%s\n' "$*" > "$here/claude-argv.$n"
 edit="$(cat "$here/edit")"
 [[ -z "$edit" ]] || printf 'changed by the stub %s\n' "$n" >> "$edit"
+if [[ -f "$here/claude-429" ]]; then
+  jq -n '{is_error:true,api_error_status:429,result:"usage limit",total_cost_usd:0,num_turns:1}'; exit 1
+fi
 jq -n '{is_error:false,result:"## Summary\nBUILDER-CLAIM stub ran",total_cost_usd:0.01,num_turns:1}'
 STUB
   # The reviewer: answers from stub/msg.<n> (else stub/msg), writes it where -o says.
@@ -93,6 +96,8 @@ review_msg() {
     notest)  ev=$'Command: ls\nExit status: 0\n> f.txt' ;;
     offlist) ev=$'Command: make install\nExit status: 0\n> done' ;;
     noout)   ev=$'Command: pytest tests -q\nExit status: 0' ;;
+    mixed)   ev=$'Command: pytest tests -q\nExit status: 1\n> 1 failed, 2 passed\nCommand: ls\nExit status: 0\n> f.txt' ;;
+    mixed2)  ev=$'Command: pytest tests -q\nExit status: 1\n> 1 failed, 2 passed\nCommand: python3 -c print(1)\nExit status: 0\n> 1' ;;
     none)    ev='I read the diff carefully and it looks fine.' ;;
   esac
   printf '## Summary\n\n%s: stub review.\n\n## Review\n\nREVIEW-BODY-ZEBRA %s\n\n## Test evidence\n\n%s\n\n## Verdict\n\n```\nverdict: %s\nfindings:\n%s\n```\n' \
@@ -218,6 +223,12 @@ test_review_dispatch() {
   root="$base/ev-nonzero"; review_built "$root"
   review_msg approve nonzero > "$root/stub/msg"; review_fire "$root" >/dev/null
   has "evidence: an approve citing only a failing run is Blocked" "$(review_last_log "$root")" "approve with no passing test run cited"
+  for ev in mixed mixed2; do
+    root="$base/ev-$ev"; review_built "$root"
+    review_msg approve "$ev" > "$root/stub/msg"; review_fire "$root" >/dev/null
+    has "evidence ($ev): a failing test beside a passing non-test is Blocked" "$(review_last_log "$root")" "blocked: no test evidence"
+    is  "evidence ($ev): done, no advance" "$(review_row_stage "$root")" "done"
+  done
   root="$base/ev-changes"; review_built "$root"
   review_msg changes none > "$root/stub/msg"; review_fire "$root" >/dev/null
   has "evidence: a changes verdict needs it too" "$(review_last_log "$root")" "blocked: no test evidence"
@@ -256,6 +267,20 @@ test_review_dispatch() {
   [[ -s "$root/state/hold" ]] && ok "429: a hold file exists" || bad "429: a hold file exists" "none"
   is  "429: the ticket waits at review, not Blocked" "$(review_row_stage "$root")" "review"
   [[ ! -e "$root/stub/gh-calls" ]] && ok "429: no PR attempted" || bad "429: no PR attempted" "called"
+
+  # A 429 in the resolve leaves the branch where the review judged it.
+  root="$base/resolve-429"; review_built "$root"
+  review_msg changes good > "$root/stub/msg"; review_fire "$root" >/dev/null
+  head="$(cut -f7 "$root/state/stages")"
+  : > "$root/stub/claude-429"
+  out="$(review_fire "$root")"
+  has "resolve 429: the hold is set" "$out" "provider rate limit hit; auto-paused"
+  is  "resolve 429: the row stays at resolve" "$(review_row_stage "$root")" "resolve"
+  is  "resolve 429: the branch tip is still the reviewed head" "$(git -C "$root/git-r" rev-parse "$(cut -f3 "$root/state/stages")")" "$head"
+  rm -f "$root/stub/claude-429" "$root/state/hold"
+  review_msg approve good > "$root/stub/msg"
+  review_fire "$root" >/dev/null
+  is  "resolve 429: the retry resolves and moves to review-2" "$(review_row_stage "$root")" "review-2"
 
   # ---- cross-provider: the reviewer is always the other engine ---------------
   root="$base/cross"; review_fixture "$root" false codex

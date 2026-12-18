@@ -885,7 +885,12 @@ run_entry() {
   fi
 
   local committed="-" imported=""
-  if (( WRITES_CODE )); then
+  # A stage run that did not finish -- a 429, a crash -- leaves its partial
+  # edits uncommitted: the branch must stay at the head the stage was given, or
+  # the retry would find it moved and end the ticket Blocked.
+  if (( STAGE_RUN )) && { (( RATE_LIMITED )) || [[ "$ENGINE_STATUS" != "ok" ]]; }; then
+    committed="none"
+  elif (( WRITES_CODE )); then
     local commit_rc=0
     committed="$(commit_worktree "$repo" "$task" "$lens")" || commit_rc=$?
     # 3: a refusal commit_worktree names on stdout (a commit git itself
