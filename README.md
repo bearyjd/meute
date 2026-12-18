@@ -16,10 +16,16 @@ Licence: AGPL-3.0. Spec: [`docs/prp/PRP-001-meute.md`](docs/prp/PRP-001-meute.md
 There are no tagged releases: `main` is the only line of development. What has
 changed and when is in [CHANGELOG.md](CHANGELOG.md); what is in progress and
 what is still open is in [docs/ROADMAP.md](docs/ROADMAP.md). The container path
-(`runtime: container`, PRP-004 phases 1 to 2b) is merged. The review stages
-(review, resolve, review-2) run on host repos, stub-tested only; publishing and
-the publish stage (a draft PR, `push: true` only, off by default) is wired and
-stub-tested only. Phases 3, 6 and 7 are not built.
+(`runtime: container`, PRP-004 phases 1 to 2b) is merged. It needs an
+Atelier-built pinned image and, for `network: proxied` runs, an egress proxy
+and a Claude token secret (see
+[Container runtime and run flags](#container-runtime-and-run-flags)). None of
+that is in this repository, and none was present on the maintainer's host when
+it was checked on 2026-12-18, so the path is unverified end to end. Do not set
+`runtime: container` until they exist; `runtime: host` is the default. The
+review stages (review, resolve, review-2) run on host repos, stub-tested only;
+publishing and the publish stage (a draft PR, `push: true` only, off by
+default) is wired and stub-tested only. Phases 3, 6 and 7 are not built.
 `docs/HANDOFF.md` is a dated 2026-09-27 record and is superseded.
 
 ## Requirements
@@ -1668,6 +1674,23 @@ Clone the project yourself before adding it; every stage runs in a worktree of
 that clone.
 
 ## Container runtime and run flags
+
+> **Unverified end to end (host checked 2026-12-18).** A `runtime: container`
+> dispatch needs pieces that are not in this repository:
+>
+> - always: a pinned `agent-<name>` image whose digest `meute image bump` has
+>   recorded;
+> - for `network: proxied` runs: a podman network `atelier-internal` and a
+>   running egress proxy container `atelier-egress`;
+> - for Claude, which must use `network: proxied`: a podman secret
+>   `atelier-claude-token`.
+>
+> None of them was present on the maintainer's host when it was checked. The
+> runner refuses a run that lacks one (no pin, digest mismatch, no proxy or
+> proxy address, missing secret, a Claude entry that is not proxied). What
+> phases 2a and 2b measured is recorded in PRP-004. No review or publish stage
+> runs in a container. Do not set `runtime: container` until these exist:
+> it is opt-in and `host` is the default.
 
 A repo with `runtime: container` runs its tasks in an Atelier image pinned by
 tag and digest (see the commented example in `repos.yaml`). It is
