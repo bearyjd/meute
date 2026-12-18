@@ -51,6 +51,8 @@
 #                                 changed since REV, answered with the same receipt on a
 #                                 retry of K (see `findings --json` for each revision)
 #   branches                      tier-3 drafts currently in flight
+#   results [--json] [--limit N]  where each tier-3 ticket stands: stage, review verdict, reviewed head,
+#                                  branch, draft PR and its last checks snapshot. Read-only, no gh, no model
 #   prs [--refresh]               the draft PRs meute opened (state/prs); --refresh asks
 #                                  gh (read-only) for each one's state and checks, never merges
 #   image bump <repo>             pin the repo's container image: record the digest
@@ -1052,6 +1054,7 @@ main() {
     readiness) exec python3 -B "${MEUTE_ROOT}/lib/readiness.py" "$MANIFEST" "$@" ;;
     findings) cmd_findings "$@" ;;
     pressure) exec python3 -B "${MEUTE_ROOT}/lib/pressure.py" "$@" ;;
+    results)  exec python3 -B "${MEUTE_ROOT}/lib/results.py" --root "$MEUTE_ROOT" "$@" ;;
     show)     cmd_show "$@" ;;
     promote)  cmd_promote "$@" ;;
     resolve)  cmd_resolve "$@" ;;

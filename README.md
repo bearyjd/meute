@@ -1747,6 +1747,10 @@ intended scope. A failed publish keeps the row at `publish` and a rerun resumes.
 `meute prs [--refresh]` lists `state/prs` (`--refresh` re-reads state and checks with
 your own `gh`, read-only), `meute status` counts them, and `meute branches --prune`
 deletes a local branch whose recorded PR is merged.
+`meute results [--json] [--limit N]` is the read-only view of every tier-3 ticket: stage,
+review verdict, reviewed head, branch, draft PR and its last checks snapshot, from
+`state/stages`, `state/prs` and `state/log` (no `gh`, no model). The same document is served
+by the managed API at `GET results`; see [docs/managed-api.md](docs/managed-api.md#results).
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host
 load check for a forced run (disk is always checked; thresholds are

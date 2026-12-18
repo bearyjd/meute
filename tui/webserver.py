@@ -57,6 +57,7 @@ from report import ReportError  # noqa: E402
 
 sys.path.insert(0, HERE)
 import managed_web  # noqa: E402
+import results  # noqa: E402
 import runctl  # noqa: E402
 
 WEB_DIR = os.path.join(HERE, "web")
@@ -326,14 +327,14 @@ def get_budget(h: "Handler", query: dict) -> None:
 MANAGED_PATH = "/api/v1/managed/"
 
 
-def list_limit(h: "Handler") -> int:
+def list_limit(h: "Handler", default: int = managed_web.LIST_DEFAULT, maximum: int = managed_web.LIST_MAX) -> int:
     # Blank values count: "limit=" is invalid, not the default.
     values = parse_qs(urlsplit(h.path).query, keep_blank_values=True).get("limit")
     if values is None:
-        return managed_web.LIST_DEFAULT
+        return default
     if (len(values) != 1 or not re.fullmatch(r"[0-9]{1,4}", values[0])
-            or not 1 <= int(values[0]) <= managed_web.LIST_MAX):
-        raise BadRequest(f"limit must be an integer from 1 to {managed_web.LIST_MAX}")
+            or not 1 <= int(values[0]) <= maximum):
+        raise BadRequest(f"limit must be an integer from 1 to {maximum}")
     return int(values[0])
 
 MANAGED_ROUTES = {
@@ -342,6 +343,7 @@ MANAGED_ROUTES = {
     ("GET", "run"): "read",
     ("GET", "inbox"): "read",
     ("GET", "finding"): "read",
+    ("GET", "results"): "read",
     ("POST", "start"): "start",
     ("POST", "stop"): "stop",
     ("POST", "reconcile"): "reconcile",
@@ -400,13 +402,16 @@ def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
     try:
         if name == "session":
             return h.send_json(200, {"operator": operator, "scopes": sorted(scopes),
-                                     "api_version": managed_web.API_VERSION})
+                                     "api_version": managed_web.API_VERSION,
+                                     "capabilities": list(managed_web.CAPABILITIES)})
         if name == "budget":
             return managed_budget(h, method, operator)
         if name == "inbox":
             return get_inbox(h, query)
         if name == "finding":
             return get_finding(h, query)
+        if name == "results":
+            return h.send_json(200, results.collect(str(h.server.meute_root), list_limit(h, results.LIMIT_DEFAULT, results.LIMIT_MAX)))
         if name == "runs":
             return h.send_json(200, controller.call("list", "--limit", str(list_limit(h))))
         if name == "run":
@@ -784,6 +789,7 @@ def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=
                 address.chmod(0o600)
                 server.slots = threading.BoundedSemaphore(MAX_THREADS)
                 server.inbox_mod = inbox_mod
+                server.meute_root = str(Path(root).resolve())
                 server.managed_credentials = credentials
                 server.managed_controller = managed_controller or managed_web.Controller(root)
                 yield server
