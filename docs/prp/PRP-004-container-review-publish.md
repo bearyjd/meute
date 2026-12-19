@@ -685,8 +685,8 @@ gate is only shown by the manifest being the sole URL source, not by a token
 refusal), `gh` behaviour beyond the stubs, a checks refresh on a timer.
 
 **Proposed amendment: human-triggered publish (not built).** Today a
-`push: true` repo publishes on the next scheduled fire after an `approve`,
-with nobody present. The proposal is that approving a ticket leaves it
+`push: true` repo publishes on the next scheduled fire that reaches its
+`publish` row after an `approve`, with nobody present. The proposal is that approving a ticket leaves it
 *ready to publish*, and a person starts the push for that one ticket. The
 point is to keep the one outward-facing step (a push to the owner's repo with
 a publish credential) behind a decision, while review stays automatic.
@@ -698,13 +698,16 @@ a publish credential) behind a decision, while review stays automatic.
   token file and the same scrubbing. The scheduled runner would skip a
   `publish` row in `manual` mode. Nothing in `bin/` or `lib/` other than
   `lib/publish.sh` would call `git push`, as in the invariant above.
-  *Design gap, to settle before building:* nothing today skips a row quietly.
-  A missing token goes through `abort_entry`, which logs an `error` line and
-  ends the slot, so reusing that path would burn a slot on every fire until the
-  command is run. The skip must not log an error, must not end the slot, must
-  not block other queue entries and must leave the cursor alone; and `meute
-  doctor` must say a ready-to-publish row is waiting (its stranded-row check
-  flags only rows no task consumes, so it would stay silent).
+  *Design gap, to settle before building:* nothing today skips a `publish`
+  row quietly. A missing token goes through `abort_entry`, which logs an
+  `error` line, ends the slot and advances the cursor, so reusing that path
+  would burn a slot each time the rotation reaches the row, until the command
+  is run. The quiet skip in `eligible()` (lib/select.sh: a note on stderr, no
+  error line, the cursor untouched, the rotation moves on) is the model to
+  extend. The skip must not log an error, must not end the slot and must not
+  block other queue entries; and `meute doctor` must say a ready-to-publish
+  row is waiting (its stranded-row check flags only rows no task consumes, so
+  it would stay silent).
 - **Switch.** A manifest value choosing `manual` or `auto`, with `manual` as
   the default for any repo that sets `push: true`. Existing `push: true` repos
   would change behaviour on upgrade, so this needs a CHANGELOG entry and a
