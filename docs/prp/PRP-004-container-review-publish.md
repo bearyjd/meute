@@ -684,6 +684,52 @@ real GitHub, the token's real scope (the "cannot push to an unlisted repo"
 gate is only shown by the manifest being the sole URL source, not by a token
 refusal), `gh` behaviour beyond the stubs, a checks refresh on a timer.
 
+**Proposed amendment: human-triggered publish (not built).** Today a
+`push: true` repo publishes on the next scheduled fire that reaches its
+`publish` row after an `approve`, with nobody present. The proposal is that approving a ticket leaves it
+*ready to publish*, and a person starts the push for that one ticket. The
+point is to keep the one outward-facing step (a push to the owner's repo with
+a publish credential) behind a decision, while review stays automatic.
+
+- **Trigger.** `meute publish <ticket>`, run by the owner, performs exactly the
+  existing `publish` stage for that one ticket and nothing else: no new push
+  path, the same assertions (the tip equals `reviewed_head`, the manifest's
+  `repo:` is the only URL, the branch is under `policy.branch_prefix`), the same
+  token file and the same scrubbing. The scheduled runner would skip a
+  `publish` row in `manual` mode. Nothing in `bin/` or `lib/` other than
+  `lib/publish.sh` would call `git push`, as in the invariant above.
+  *Design gap, to settle before building:* nothing today skips a `publish`
+  row quietly. A missing token goes through `abort_entry`, which logs an
+  `error` line, ends the slot and advances the cursor, so reusing that path
+  would burn a slot each time the rotation reaches the row, until the command
+  is run. The quiet skip in `eligible()` (lib/select.sh: a note on stderr, no
+  error line, the cursor untouched, the rotation moves on) is the model to
+  extend. The skip must not log an error, must not end the slot and must not
+  block other queue entries; and `meute doctor` must say a ready-to-publish
+  row is waiting (its stranded-row check flags only rows no task consumes, so
+  it would stay silent).
+- **Switch.** A manifest value choosing `manual` or `auto`, with `manual` as
+  the default for any repo that sets `push: true`. Existing `push: true` repos
+  would change behaviour on upgrade, so this needs a CHANGELOG entry and a
+  note in `meute doctor`. Whether the key is new or `push:` itself widens to
+  `false | manual | auto` is open.
+- **Idempotence.** Running it twice for one ticket must publish once. Today a
+  second publish is prevented only because the stage row moves to `done`
+  after a success; `lib/publish.sh` itself does not read `state/prs` before
+  acting. The new command would check the stage row and `state/prs` and say
+  "already published", as `promote` does for a promoted finding.
+- **Receipt.** One line in `state/log` (`stage=publish`, who asked, the head
+  published), so a push is traceable to a person's command.
+- **Surface.** The command is the only trigger. A UI button (the web Run tab or
+  the plugin) would shell out to it, and would need its own scope, `publish`,
+  separate from `start` and `stop`; that scope is a separate decision.
+- **Not changed.** No auto-merge, no change to review or to the token's scope.
+
+Open questions for the owner: the switch's name and default for existing
+repos; whether the plugin gets a `publish` scope at all; and whether the
+command may push several tickets at once or only one per call (one per call is
+the proposal).
+
 ### Phase 6 — GitHub MCP in the review stage
 *Build: Sonnet. Review: Codex, mandatory adversarial — PAT scoping is
 credential handling regardless of diff size.*
