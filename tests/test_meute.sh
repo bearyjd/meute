@@ -2326,6 +2326,21 @@ test_doctor() {
   has "doctor: says how to wire it"           "$out" "meute install-statusline"
   has "doctor: says unwired Codex is unavailable" "$out" "subscription (Codex): unavailable"
 
+  local signed_out="$FIXTURE/signed-out"
+  mkdir -p "$signed_out"
+  printf '#!/bin/sh\nexit 1\n' > "$signed_out/codex"
+  chmod +x "$signed_out/codex"
+  out="$(PATH="$signed_out:$PATH" meute doctor 2>&1)"; rc=$?
+  is "doctor: signed-out optional Codex only warns" "$rc" 0
+  has "doctor: names Codex remedy" "$out" "codex login"
+  has "doctor: continues past Codex" "$out" "scheduling"
+  cp "$signed_out/codex" "$signed_out/claude"
+  out="$(PATH="$signed_out:$PATH" meute doctor 2>&1)"; rc=$?
+  is "doctor: signed-out Claude fails" "$rc" 1
+  has "doctor: names Claude remedy" "$out" "claude auth login"
+  has "doctor: still checks Codex" "$out" "codex login"
+  has "doctor: finishes after failed auth" "$out" "error(s),"
+
   # An old systemd cannot launch managed runs (--expand-environment needs 254).
   local oldsd="$FIXTURE/old-systemd"; mkdir -p "$oldsd"
   printf '#!/bin/sh\necho "systemd 252 (252.31-1~deb12u1)"\n' > "$oldsd/systemctl"; chmod +x "$oldsd/systemctl"

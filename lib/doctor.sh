@@ -78,12 +78,15 @@ cmd_doctor() {
 
   printf '\n  auth (probed through the same scrubbed environment the runner uses)\n'
   scrub_env >/dev/null 2>&1
+  # Runner preflights call die on failure. Contain that exit here so
+  # doctor can report both engines and finish the checklist.
+  local auth_mode
   if command -v claude >/dev/null; then
-    if preflight_claude 2>/dev/null; then d_ok "claude   ${AUTH_MODE}"
+    if auth_mode="$(preflight_claude 2>/dev/null && printf '%s' "$AUTH_MODE")"; then d_ok "claude   ${auth_mode}"
     else d_err "claude   not on a subscription — run: claude auth login"; fi
   fi
   if command -v codex >/dev/null; then
-    if preflight_codex 2>/dev/null; then d_ok "codex    ${AUTH_MODE}"
+    if auth_mode="$(preflight_codex 2>/dev/null && printf '%s' "$AUTH_MODE")"; then d_ok "codex    ${auth_mode}"
     else d_warn "codex    not signed in — run: codex login  (only needed for --engine codex)"; fi
   fi
   [[ -n "${SCRUBBED:-}" ]] && d_warn "API keys present and scrubbed: ${SCRUBBED}"
