@@ -2988,7 +2988,11 @@ class LimitedTokenTest(Case):
         self.limited()
         name = self.world.repo("acme/lib")
         self.world.issue(name, 1, created=self.fx.now - 600)
-        self.fx.scan(exclude=[name])
+        # With no scopes header, user/repos advances but user/orgs cannot.
+        result = self.fx.scan(exclude=[name])
+        self.assertIn("organisations", " ".join(result.coverage["listing_incomplete"]))
+        sources = self.fx.state()["sources"]
+        self.assertLess(sources["organisations"], sources["user"])
         self.fx.later()
         self.world.issue(name, 2, created=self.fx.now - 600)
         hidden = self.world.repo("acme/hidden")
@@ -3013,9 +3017,22 @@ class LimitedTokenTest(Case):
         self.assertEqual(self.fx.scan().new, ["acme/lib#2"])
         self.assertNotIn(self.world.key(name), self.fx.state().get("excluded_at", {}))
 
+    def test_only_a_complete_listing_forgets_missing_exclusions(self):
+        self.limited()
+        name = self.world.repo("acme/lib")
+        key = self.world.key(name)
+        self.fx.scan(exclude=[name])
+        self.world.data["user"].remove(key)
+        self.fx.scan()
+        self.assertIn(key, self.fx.state()["excluded_at"])
+        self.world.data["scopes"] = "repo, read:org"
+        self.fx.scan()
+        self.assertNotIn(key, self.fx.state().get("excluded_at", {}))
+
     def test_bad_exclusion_records_are_refused(self):
         state = self.fx.state()
-        for value in ([], {"0101": state["baseline_at"]}, {"101": "bad"}):
+        for value in ([], {"0101": state["baseline_at"]}, {"101": "bad"},
+                      {"101": "2000-01-01T00:00:00Z"}):
             self.assertFalse(scan.well_formed({**state, "excluded_at": value}), value)
 
     def test_a_scan_with_scopes_that_is_whole_ends_the_record(self):

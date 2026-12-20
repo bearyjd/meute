@@ -183,6 +183,7 @@ def well_formed(state) -> bool:
     excluded = state.get("excluded_at", {})
     if not isinstance(excluded, dict) or not all(
             repo_key_well_formed(key) and epoch_of(when) is not None
+            and epoch_of(when) >= epoch_of(state["baseline_at"])
             for key, when in excluded.items()):
         return False
     for repo in state["repos"].values():
@@ -1328,6 +1329,12 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
     """Bring the ledger up to this listing; the repositories to read."""
     previous = dict(state["sources"])
     targets = []
+    # A partial listing cannot establish that an excluded repository is gone.
+    if (listing.whole and not listing.unusable
+            and all(row["usable"] for row in listing.repos.values())):
+        excluded = state.get("excluded_at", {})
+        for key in excluded.keys() - listing.repos.keys():
+            del excluded[key]
     for key, listed in listing.repos.items():
         entry = state["repos"].get(key)
         if not listed["usable"]:
@@ -1342,7 +1349,7 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
             # A stale organisation listing may predate a deliberate exclusion.
             # Remember when we actually saw this id excluded, even if it has
             # never been in scope. Missing rows give no such evidence.
-            if repo_key_well_formed(key):
+            if repo_key_well_formed(key) and epoch_of(server) >= epoch_of(state["baseline_at"]):
                 state.setdefault("excluded_at", {})[key] = server
             if entry:
                 leave_scope(state, key, entry, reason)

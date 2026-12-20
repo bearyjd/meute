@@ -54,8 +54,6 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed (#103).
 
 ### Fixed
-- `meute scan` no longer announces an excluded organisation repository's backlog
-  on inclusion just because the organisation listing is stale (#90 B).
 - `meute doctor --pilot`: a unit with more than one `ExecStart` entry, or text around its path that cannot be read, is a FAIL ("cannot tell which checkout") instead of matching on the first entry; a mistyped `--pil` or `--pilo` is a usage error (exit 2) instead of running the legacy `doctor`; the "no ledger yet" line says it is about this checkout's `state/`.
 - `meute scan`: a scan that began with `notify` on and finds it off when it ends now drops
   the queued counts, but only after it has verified that the queue belongs to the account
@@ -63,6 +61,8 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   changing, leaves the queue for the next scan);
   a token that cannot list organisations no longer advances the listing cutoff; a
   repository counts as attempted only when a call naming it was started (#90 items A, B, E, #104).
+- `meute scan` respects the last visible exclusion of filtered, archived or
+  disabled repositories when a stale listing would announce backlog (#90 B).
 - Unpinned triage holds the token `gh` used at start, so a later `gh auth switch` does not
   change it mid-run; unpinned triage collects from github.com only, so it does not follow
   a `gh` whose default host is an Enterprise one (#90 item C, #106).
