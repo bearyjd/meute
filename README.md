@@ -508,6 +508,12 @@ time is the last one it counted:
   So being given a repository directly, while its organisation's listing fails,
   announces what was filed since that listing last worked.
 
+When the listing shows a repository left out by the filters, archived or
+disabled, the ledger remembers its ID and the scan time in `excluded_at`.
+On inclusion its cutoff cannot predate that observation, even if the
+organisation listing is stale. The five-minute margin still applies.
+Older ledgers start recording these times on their next scan.
+
 The scan prefers announcing an old item once to never announcing a new one. After
 a lapse, and for as long as a shortfall or a failing listing lasts, a repository you have only now been
 given (a newly joined organisation, say) can therefore announce everything filed in
