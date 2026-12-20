@@ -258,11 +258,21 @@ def report(results, maintenance_ack=False):
 
 
 def main(argv=None):
-    cli = argparse.ArgumentParser(prog="meute doctor --pilot", allow_abbrev=False)
-    cli.add_argument("--pilot", action="store_true", required=True)
-    cli.add_argument("--browser", metavar="FILE")
-    cli.add_argument("--paseo", metavar="FILE")
-    cli.add_argument("--maintenance-ack", action="store_true")
+    cli = argparse.ArgumentParser(
+        prog="meute doctor", allow_abbrev=False,
+        usage="%(prog)s\n       %(prog)s --pilot [--browser FILE] [--paseo FILE] [--maintenance-ack]",
+        description="With no arguments, check fleet deployability. For the managed pilot, "
+                    "use the checkout the timers use and supply both credential files. "
+                    "Omitting either file makes the credential check fail.",
+        epilog="The pilot exits 1 for FAIL or TODO and 0 for ok or warn only. "
+               "Check provider login separately. See docs/MANAGED-RUN-OPERATIONS.md.")
+    cli.add_argument("--pilot", action="store_true", required=True,
+                     help="run the read-only managed pilot checklist")
+    cli.add_argument("--browser", metavar="FILE", help="browser credential file")
+    cli.add_argument("--paseo", metavar="FILE", help="Paseo plugin credential file")
+    cli.add_argument("--maintenance-ack", action="store_true",
+                     help="show the install command if a timer or slot needs installation "
+                          "and no checks failed. Never runs it.")
     args = cli.parse_args(argv)
     text, code = report(run_checks(ROOT, args.browser, args.paseo), args.maintenance_ack)
     print(text)

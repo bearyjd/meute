@@ -1047,11 +1047,10 @@ main() {
   command -v jq >/dev/null || die "jq is required"
   case "$command" in
     status)   cmd_status "$@" ;;
-    doctor)   local arg
-              for arg in "$@"; do
-                [[ "$arg" == --pil* ]] && exec /usr/bin/python3 -B "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
-              done
-              cmd_doctor "$@" ;;
+    doctor)   if (( $# )); then
+                exec /usr/bin/python3 -B "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
+              fi
+              cmd_doctor ;;
     health)   cmd_health "$@" ;;
     install-timers) cmd_install_timers "$@" ;;
     managed-run) exec /usr/bin/python3 "${MEUTE_ROOT}/lib/managed_runs.py" "$@" ;;

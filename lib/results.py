@@ -215,8 +215,14 @@ def main(argv=None) -> int:
     if not doc["results"]:
         print("no tier-3 tickets in flight or finished")
     for r in doc["results"]:
-        print(f"  {r['key']:<40} {r['stage']:<9} verdict={r['verdict'] or '-':<8} "
-              f"checks={r['checks']:<8} {r['pr_url'] or r['branch']}")
+        status = r["outcome"] or r["stage"]
+        head = (r["reviewed_head"] or "-")[:12]
+        print(f"  {r['key'] or '-':<40} {status:<9} verdict={r['verdict'] or '-':<8} "
+              f"head={head:<12} {r['branch'] or '-'}")
+        if r["pr_url"]:
+            print(f"    checks={r['checks']} (snapshot)  {r['pr_url']}")
+    if any(r["pr_url"] for r in doc["results"]):
+        print("  Run meute prs --refresh to query GitHub for open PRs at the recorded head.")
     if doc["truncated"]:
         print(f"  (more than {args.limit}; showing the newest)")
     return 0

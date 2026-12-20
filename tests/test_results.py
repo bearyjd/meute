@@ -159,10 +159,25 @@ class CliTests(Root):
         self.assertNotEqual(self.run_cli("--json", "--limit", "0").returncode, 0)
         self.assertNotEqual(self.run_cli("--json", "--limit", "201").returncode, 0)
 
-    def test_text_form_lists_every_ticket(self):
-        out = self.run_cli().stdout
-        self.assertIn("alpha/t-published", out)
-        self.assertIn("https://github.com/alpha/repo/pull/12", out)
+    def test_text_distinguishes_outcomes_and_shows_active_stages(self):
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = {line.split()[0]: line.split()[1:] for line in proc.stdout.splitlines()
+                if line.strip() and "/" in line.split()[0]}
+        for item in EXPECTED["results"]:
+            row = rows[item["key"]]
+            self.assertEqual(row[0], item["outcome"] or item["stage"])
+            self.assertIn("head=" + (item["reviewed_head"] or "-")[:12], row)
+            self.assertIn(item["branch"], " ".join(row))
+        self.assertIn("checks=pass (snapshot)  https://github.com/alpha/repo/pull/12", proc.stdout)
+        self.assertEqual(proc.stdout.count("meute prs --refresh"), 1)
+
+    def test_no_refresh_hint_without_recorded_pr(self):
+        (self.root / "state" / "prs").unlink()
+        proc = self.run_cli()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("checks=", proc.stdout)
+        self.assertNotIn("--refresh", proc.stdout)
 
 
 class ManagedRouteTests(Root):
