@@ -1330,7 +1330,7 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
     previous = dict(state["sources"])
     targets = []
     # A partial listing cannot establish that an excluded repository is gone.
-    if (listing.whole and not listing.unusable
+    if (not listing.limited and listing.whole and not listing.unusable
             and all(row["usable"] for row in listing.repos.values())):
         excluded = state.get("excluded_at", {})
         for key in excluded.keys() - listing.repos.keys():

@@ -3029,8 +3029,18 @@ class LimitedTokenTest(Case):
         self.fx.scan()
         self.assertNotIn(key, self.fx.state().get("excluded_at", {}))
 
+    def test_limited_listing_alone_cannot_prune_exclusions(self):
+        listing = scan.Listing()
+        listing.limited = True
+        self.assertTrue(listing.whole)
+        now = self.fx.state()["baseline_at"]
+        state = {"sources": {}, "repos": {}, "excluded_at": {"101": now}}
+        scan.update_scope(state, listing, {}, now, False, now)
+        self.assertEqual(state["excluded_at"], {"101": now})
+
     def test_bad_exclusion_records_are_refused(self):
         state = self.fx.state()
+        self.assertTrue(scan.well_formed({**state, "excluded_at": {"101": state["baseline_at"]}}))
         for value in ([], {"0101": state["baseline_at"]}, {"101": "bad"},
                       {"101": "2000-01-01T00:00:00Z"}):
             self.assertFalse(scan.well_formed({**state, "excluded_at": value}), value)

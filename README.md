@@ -512,7 +512,7 @@ When the listing shows a repository left out by the filters, archived or
 disabled, the ledger remembers its ID and the scan time in `excluded_at`.
 On inclusion its cutoff cannot predate that observation, even if the
 organisation listing is stale. The five-minute margin still applies.
-The record is cleared on inclusion or when a complete listing with usable
+The record is cleared on inclusion or when a complete listing with scopes and usable
 rows omits the repository. Partial listings can retain records indefinitely.
 Older ledgers start recording these times on their next scan.
 
