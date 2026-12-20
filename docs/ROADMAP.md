@@ -147,10 +147,13 @@ repos, stub-tested only); the rest is not.
   or a real remote; the plugin does not consume it yet.
 - Phase 6: GitHub MCP in the review stage. Not started.
 - Phase 7: spec and critique on Fable. Not started.
-- Open items in section 8, among them: the preflight cannot detect a revoked
-  credential; which directory codex's `-s workspace-write` sandbox derives its
-  writable root from; the OAuth refresh-token rotation test; `gh pr checks`
-  exit status on a PR with zero checks.
+- Codex host measurement (#116, 2026-12-20). With codex-cli 0.179.0,
+  a sandboxed shell could write in the directory selected by `--cd` and
+  could not write in the sibling launch directory. See PRP-004 §8 for
+  the setup and limits. The observation week remains open.
+- Other open items in section 8 include detecting revoked credentials,
+  testing OAuth credential rotation and checking the exit status of
+  `gh pr checks` on a PR with zero checks.
 
 ### PRP-002 and PRP-003
 
