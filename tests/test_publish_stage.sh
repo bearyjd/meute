@@ -288,7 +288,14 @@ SH
   hasnt "prune: a closed-unmerged PR is not pruned" "$out" "its pull request is"
   git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null && ok "prune: a closed-unmerged PR keeps its branch" || bad "prune: a closed-unmerged PR keeps its branch" "deleted"
   local orig_tip; orig_tip="$(git -C "$root/git-r" rev-parse "refs/heads/$branch")"
-  git -C "$root/git-r" update-ref "refs/heads/$branch" "$(git -C "$root/git-r" commit-tree -p "$orig_tip" -m "later local work" "${orig_tip}^{tree}")"
+  # A fresh HOME has no Git identity. Fail here if the fixture cannot move
+  # the branch, before asking prune to decide whether to keep it.
+  if ! moved="$(git -C "$root/git-r" -c user.name=Fixture -c user.email=fixture@example.invalid \
+      commit-tree -p "$orig_tip" -m "later local work" "${orig_tip}^{tree}")" ||
+      ! git -C "$root/git-r" update-ref "refs/heads/$branch" "$moved" "$orig_tip"; then
+    bad "prune: prepare moved branch" "could not create or install fixture commit"
+    return 1
+  fi
   out="$("${penv[@]}" STUB_PR_STATE=MERGED "$root/bin/meute" branches --prune 2>&1)"
   hasnt "prune: a moved branch is not named as pruned" "$out" "its pull request is"
   git -C "$root/git-r" rev-parse --verify -q "refs/heads/$branch" >/dev/null && ok "prune: a branch that moved after publish survives" || bad "prune: a branch that moved after publish survives" "deleted"
