@@ -57,6 +57,8 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ### Fixed
 - `meute doctor --help` now explains both checks, including which checkout and credential files to use for the managed pilot. Pilot options without `--pilot` and unknown arguments now exit 2 instead of silently running the deployability check. Plain `meute doctor` is unchanged.
 - `meute doctor --pilot`: a unit with more than one `ExecStart` entry, or text around its path that cannot be read, is a FAIL ("cannot tell which checkout") instead of matching on the first entry; a mistyped `--pil` or `--pilo` is a usage error (exit 2) instead of running the legacy `doctor`; the "no ledger yet" line says it is about this checkout's `state/`.
+- `meute doctor` finishes its checklist after a failed provider sign-in check.
+  Claude failure counts as an error and optional Codex failure as a warning (#135).
 - `meute scan`: a scan that began with `notify` on and finds it off when it ends now drops
   the queued counts, but only after it has verified that the queue belongs to the account
   it scanned with (a scan that fails before that check, or reads a manifest that is still
