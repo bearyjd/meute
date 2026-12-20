@@ -180,6 +180,12 @@ def well_formed(state) -> bool:
         return False
     if "limited" in state and not limited_well_formed(state["limited"], state["baseline_at"]):
         return False
+    excluded = state.get("excluded_at", {})
+    if not isinstance(excluded, dict) or not all(
+            repo_key_well_formed(key) and epoch_of(when) is not None
+            and epoch_of(when) >= epoch_of(state["baseline_at"])
+            for key, when in excluded.items()):
+        return False
     for repo in state["repos"].values():
         if not (isinstance(repo, dict) and REPO_KEYS <= set(repo)
                 and isinstance(repo["name"], str) and isinstance(repo["items"], dict)
@@ -1323,6 +1329,12 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
     """Bring the ledger up to this listing; the repositories to read."""
     previous = dict(state["sources"])
     targets = []
+    # A partial listing cannot establish that an excluded repository is gone.
+    if (not listing.limited and listing.whole and not listing.unusable
+            and all(row["usable"] for row in listing.repos.values())):
+        excluded = state.get("excluded_at", {})
+        for key in excluded.keys() - listing.repos.keys():
+            del excluded[key]
     for key, listed in listing.repos.items():
         entry = state["repos"].get(key)
         if not listed["usable"]:
@@ -1334,15 +1346,23 @@ def update_scope(state: dict, listing: Listing, config: dict, server: str, first
             entry.update(name=listed["name"], private=listed["private"], fork=listed["fork"])
         reason, _ = left_out(config, listed)
         if reason:
+            # A stale organisation listing may predate a deliberate exclusion.
+            # Remember when we actually saw this id excluded, even if it has
+            # never been in scope. Missing rows give no such evidence.
+            if repo_key_well_formed(key) and epoch_of(server) >= epoch_of(state["baseline_at"]):
+                state.setdefault("excluded_at", {})[key] = server
             if entry:
                 leave_scope(state, key, entry, reason)
             continue
         sources = listed["sources"] | unanswered(listing, previous, listed["name"],
                                                  state["account"])
         cutoff = cutoff_of(state, previous, sources, server, first)
+        if entry is None and not first:
+            cutoff = hidden_cutoff(state, key, cutoff)
+        excluded_at = state.get("excluded_at", {}).pop(key, None)
+        if excluded_at:
+            cutoff = max(cutoff, excluded_at, key=epoch_of)
         if entry is None:
-            if not first:
-                cutoff = hidden_cutoff(state, key, cutoff)
             entry = state["repos"][key] = new_entry(listed, cutoff)
         elif entry["out_of_scope"] in BY_CHOICE:
             entry.update(cutoff=cutoff, baselined=False)
