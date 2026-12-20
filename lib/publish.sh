@@ -138,15 +138,22 @@ _publish_push() {
     sha="$(env "${genv[@]}" git rev-parse --verify -q "${ref}^{commit}")" || exit 1
     [[ "$sha" =~ ^[0-9a-f]{40,64}$ ]] || exit 1
     # What is on the remote under that name now? A failed lookup is a failure.
-    remote="$(env "${genv[@]}" git -c credential.helper= -c "$cred" ls-remote "$url" "$ref")" || exit 1
+    remote="$(env "${genv[@]}" timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" git -c credential.helper= -c "$cred" ls-remote "$url" "$ref")" || exit 1
     remote="$(awk -F'\t' -v r="$ref" '$2 == r { print $1 }' <<<"$remote")"
     case "$remote" in
       "")     lease="${ref}:" ;;         # must not exist: the push creates it
       "$sha") lease="${ref}:${sha}" ;;   # a rerun: already there, nothing moves
       *) _publish_err "remote branch $branch already exists at another commit; not touched"; exit 1 ;;
     esac
-    env "${genv[@]}" git -c core.hooksPath=/dev/null -c push.followTags=false -c credential.helper= -c "$cred" push --no-verify \
-        "--force-with-lease=${lease}" "$url" "${ref}:${ref}" >&2 || exit 1
+    env "${genv[@]}" timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" git -c core.hooksPath=/dev/null -c push.followTags=false -c credential.helper= -c "$cred" push --no-verify \
+        "--force-with-lease=${lease}" "$url" "${ref}:${ref}" >&2 || {
+      prc=$?
+      if (( prc == 124 || prc == 137 )); then
+        _publish_err "push of $sha timed out; $branch may already be on the remote at that commit, a rerun resumes"
+      else
+        _publish_err "push of $sha failed (status $prc)"
+      fi
+      exit 1; }
     printf '%s\n' "$sha"
   ) || rc=$?
   rm -rf "$scratch"
@@ -158,7 +165,7 @@ _publish_push() {
 # based on <base>, and be the PR at that url. One gh call; any failure is nonzero.
 _publish_readback() {
   local got want lurl
-  got="$(gh pr view -R "$1" "$2" --json headRefOid,headRefName,baseRefName,state,isDraft,isCrossRepository,url \
+  got="$(timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" gh pr view -R "$1" "$2" --json headRefOid,headRefName,baseRefName,state,isDraft,isCrossRepository,url \
            --jq '"\(.headRefOid) \(.state) draft=\(.isDraft) fork=\(.isCrossRepository) head=\(.headRefName) base=\(.baseRefName) \(.url|ascii_downcase)"')" \
     || return 1
   want="$3 OPEN draft=true fork=false head=$4 base=$5 $6"
@@ -200,14 +207,14 @@ _publish_run() {
 
   # Reuse only our own PR: same-repo head (not a fork's), a draft, and the
   # same base. A failed lookup is a failure, never "no PR".
-  out="$(gh pr list -R "$repo" --state open --head "$branch" \
+  out="$(timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" gh pr list -R "$repo" --state open --head "$branch" \
            --json url,isCrossRepository,isDraft,baseRefName \
            --jq "[.[] | select((.isCrossRepository|not) and .isDraft and .baseRefName == \"$base\")][0].url // empty")" \
     || { _pf "pr list failed"; return 1; }
   if [[ -z "$out" ]]; then
     bodycopy="$(mktemp)" || return 1
     printf '%s\n' "$body" > "$bodycopy" || { rm -f "$bodycopy"; return 1; }
-    out="$(gh pr create -R "$repo" --draft --base "$base" --head "$branch" \
+    out="$(timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" gh pr create -R "$repo" --draft --base "$base" --head "$branch" \
              --title "$title" --body-file "$bodycopy")" \
       || { rm -f "$bodycopy"; _pf "pr create failed"; return 1; }
     rm -f "$bodycopy"
@@ -225,7 +232,7 @@ _publish_run() {
     || { _pf "$url is not an open draft of ours at $sha (before the checks); not recorded"; return 1; }
 
   errf="$(mktemp)" || { _pf "could not read the checks of $url; PR left open, not recorded"; return 1; }
-  if checks_out="$(gh pr checks -R "$repo" "$n" 2>"$errf")"; then checks_rc=0; else checks_rc=$?; fi
+  if checks_out="$(timeout -k 5 "${PUBLISH_NET_TIMEOUT:-120}" gh pr checks -R "$repo" "$n" 2>"$errf")"; then checks_rc=0; else checks_rc=$?; fi
   checks_err="$(cat "$errf")"; rm -f "$errf"
   if ! snap="$(printf '%s\n' "$checks_out" | publish_classify_checks "$checks_rc" "$checks_err")"; then
     _pf "could not read the checks of $url (status $checks_rc); PR left open, not recorded"
