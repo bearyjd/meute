@@ -46,6 +46,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
   tracked `repos.yaml`. `policy set --for` stays the expiring override.
 
 ### Changed
+- `meute results` shows each finished ticket’s outcome, the abbreviated head and branch, and a reminder that draft PR checks are snapshots. Use `meute prs --refresh` to request an update. JSON and managed API output are unchanged.
 - `meute promote` copies the finding's body into the ticket's notes (up to the first `## ` line; cleaned of control and invisible format characters, credentials redacted, every line quoted with `> `, body capped at 4000 characters with a truncation marker, title and location capped too, `-t` cleaned the same way, `Finding N` when a title cleans to nothing) instead of pointing at the report, and promoting an already-promoted finding names its ticket and writes nothing. No model call. Existing tickets are unchanged.
 - `codex` receives its prompt on stdin instead of as an argument, on the host and in a container (#110, refs #51).
 - The test suites no longer depend on `USER` or on a real `claude` on the host (#113).
@@ -54,6 +55,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed (#103).
 
 ### Fixed
+- `meute doctor --help` now explains both checks, including which checkout and credential files to use for the managed pilot. Pilot options without `--pilot` and unknown arguments now exit 2 instead of silently running the deployability check. Plain `meute doctor` is unchanged.
 - `meute doctor --pilot`: a unit with more than one `ExecStart` entry, or text around its path that cannot be read, is a FAIL ("cannot tell which checkout") instead of matching on the first entry; a mistyped `--pil` or `--pilo` is a usage error (exit 2) instead of running the legacy `doctor`; the "no ledger yet" line says it is about this checkout's `state/`.
 - `meute scan`: a scan that began with `notify` on and finds it off when it ends now drops
   the queued counts, but only after it has verified that the queue belongs to the account

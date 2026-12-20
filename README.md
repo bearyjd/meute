@@ -1760,7 +1760,11 @@ your own `gh`, read-only), `meute status` counts them, and `meute branches --pru
 deletes a local branch whose recorded PR is merged.
 `meute results [--json] [--limit N]` is the read-only view of every tier-3 ticket: stage,
 review verdict, reviewed head, branch, draft PR and its last checks snapshot, from
-`state/stages`, `state/prs` and `state/log` (no `gh`, no model). The same document is served
+`state/stages`, `state/prs` and `state/log` (no `gh`, no model). Text output shows the current
+stage for active tickets and the recorded outcome (`blocked`, `approved` or `published`) for
+finished tickets. The head is abbreviated to 12 characters. For a draft PR, use
+`meute prs --refresh` to request updated checks for open PRs still at the recorded head.
+The full `--json` document includes both stage and outcome and is also served
 by the managed API at `GET results`; see [docs/managed-api.md](docs/managed-api.md#results).
 
 Other `run.sh` flags not described elsewhere: `--ignore-load` skips the host

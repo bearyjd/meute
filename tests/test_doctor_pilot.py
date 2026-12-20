@@ -352,6 +352,26 @@ class DispatchTests(unittest.TestCase):
         return subprocess.run([str(ROOT / "bin" / "meute"), "doctor", *args],
                               capture_output=True, text=True, timeout=60)
 
+    def test_doctor_help_describes_both_modes_without_running_checks(self):
+        for args in (["--help"], ["--pilot", "-h"]):
+            done = self.run_meute(*args)
+            self.assertEqual(done.returncode, 0, args)
+            help_text = " ".join(done.stdout.split())
+            self.assertIn("meute doctor --pilot [--browser FILE] [--paseo FILE]", help_text)
+            self.assertIn("fleet deployability", help_text)
+            self.assertIn("checkout the timers use", help_text)
+            self.assertIn("both credential files", help_text)
+            self.assertNotIn("managed pilot (read-only)", help_text)
+            self.assertNotIn("binaries", help_text)
+
+    def test_missing_pilot_is_a_usage_error_not_a_deployability_check(self):
+        for args in (["--browser", "browser.json"], ["--paseo=paseo.json"],
+                     ["--maintenance-ack"], ["--pi"], ["--unknown"]):
+            done = self.run_meute(*args)
+            self.assertEqual(done.returncode, 2, args)
+            self.assertIn("--pilot", done.stderr)
+            self.assertNotIn("binaries", done.stdout)
+
     def test_pilot_is_recognised_in_any_position(self):
         for args in (["--pilot", "--paseo", "/nonexistent"],
                      ["--paseo", "/nonexistent", "--pilot"],
