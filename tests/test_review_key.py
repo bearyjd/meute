@@ -26,7 +26,7 @@ class ReviewKeyTest(unittest.TestCase):
             manifest.checked_review_optin(sections(True), {}, {"tier3": {}})
 
     def test_opted_in_repo_refuses_an_id_that_cannot_be_a_row_key(self):
-        for bad in ("T\t1", "T\n1", "T\x001", "T\x7f1", "T\\0551"):
+        for bad in ("T\t1", "T\n1", "T\x001", "T\x7f1", "T\\0551", "T\x851", "T\x9f1", "T\u20281", "T\u20291"):
             with self.assertRaisesRegex(manifest.ManifestError, "no control character or backslash"):
                 manifest.checked_review_optin(sections(True, bad), {}, TIERS)
 

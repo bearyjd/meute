@@ -108,7 +108,7 @@ IMAGE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 # push URL and the `-R` for gh; nothing derives it from `git remote`.
 # A state/stages key is one tab-separated field on one line, and lib/state.sh
 # hands it to awk -v, which reads backslash escapes.
-ROW_KEY_UNSAFE = re.compile(r"[\x00-\x1f\x7f\\]")
+ROW_KEY_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\\]")
 OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 POLICY_DEFAULTS = {
