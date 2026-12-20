@@ -69,6 +69,10 @@ class ReportError(Exception):
 
 def read(path: str) -> tuple[dict, str]:
     """Split a report into (front-matter, body)."""
+    return split_report(read_text(path))
+
+
+def read_text(path: str) -> str:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
@@ -76,7 +80,7 @@ def read(path: str) -> tuple[dict, str]:
         raise ReportError(f"{path}: {error.strerror}") from error
     except UnicodeDecodeError as error:
         raise ReportError(f"{path}: not valid UTF-8") from error
-    return split_report(text)
+    return text
 
 
 def read_bounded(reports: str, repo: str, name: str) -> tuple[dict, str]:
@@ -331,7 +335,7 @@ VERDICTS = ("approve", "changes", "reject")
 VERDICT_LINE_RE = re.compile(r"^verdict:[ \t]*(.*?)[ \t]*$")
 # Any line that could be a verdict line once a renderer strips indentation or
 # block-quote markers. Deliberately wider than VERDICT_LINE_RE.
-VERDICT_ANYWHERE_RE = re.compile(r"^[ \t>]*verdict:")
+VERDICT_ANYWHERE_RE = re.compile(r"^[ \t>]*(?:[0-9]+[.)][ \t]+)?verdict:")
 FINDINGS_LINE_RE = re.compile(r"^findings:[ \t]*$")
 FINDING_ITEM_RE = re.compile(r"^[ \t]*-[ \t]+(\S.*?)[ \t]*$")
 
@@ -488,7 +492,19 @@ def parse_verdict(text: str) -> dict:
 
 
 def cmd_verdict(args: list) -> int:
-    meta, body = read(args[0])
+    try:
+        info = os.stat(args[0])
+    except OSError:
+        info = None  # read() reports it
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise ReportError("verdict: expected a regular report file")
+    if info is not None and info.st_size > MAX_REPORT_BYTES:
+        raise ReportError("verdict: report too large")
+    text = read_text(args[0])
+    if text.startswith("---\n") and text.find("\n---\n", 4) == -1:
+        # A front matter that never closes cannot be trusted to say the run succeeded.
+        raise ReportError("verdict: the report's front matter is not closed")
+    meta, body = split_report(text)
     if meta.get("status") not in (None, "ok") or body.lstrip().startswith(FAILED_MARKER):
         raise ReportError("verdict: the run did not produce a report")
     print(json.dumps(parse_verdict(body)))
