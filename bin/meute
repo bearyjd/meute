@@ -63,7 +63,7 @@
 #   pause [--for 3d] [-r why]     stand the fleet down; every slot declines until it expires
 #   resume                        lift the pause early
 #   budget show [--json]          the weekly ceiling on meute's own consumption, and this week's spend
-#   budget set {--weekly-cost USD | --weekly-runs N | --weekly-codex-runs N|unlimited} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
+#   budget set {--weekly-cost USD | --weekly-runs N | --weekly-codex-runs N|unlimited} [-r why] [--actor NAME] [--expect cost:USD|runs:N|codex:N|none] [--json]
 #                                  change that ceiling in the manifest, for good (a one-line edit,
 #                                  comments kept, old file saved as .bak, change logged in
 #                                  state/budget-changes.log; with no repos.local.yaml yet, one is
@@ -878,12 +878,13 @@ cmd_budget() {
       out="$(python3 "$MANIFEST_PY" set-budget "$target" "$kind" "$amount" "$actor" "$reason" "$expect")" \
         || die "budget set: nothing was changed"
       if (( json )); then printf '%s\n' "$out"; return 0; fi
-      jq -r '
+      jq -r --arg kind "$kind" '
         def ceiling: if .kind == "cost" then "$" + .value + " a week"
-          elif .kind == "codex" then .value + " Codex launches a week"
+          elif .kind == "codex" then .value + " launches"
           elif .kind == "runs" then .value + " runs a week" else "none" end;
-        if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
-        else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
+        (if $kind == "codex" then "Codex weekly limit" else "weekly ceiling" end) as $label |
+        if .changed then "\($label): \(.old | ceiling) -> \(.new | ceiling)"
+        else "\($label) is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2
       if jq -e '.created' <<< "$out" >/dev/null; then
         note "created $(basename "$target") from repos.yaml (gitignored; repos.yaml is untouched); takes effect at the next run"
       elif jq -e '.changed' <<< "$out" >/dev/null; then

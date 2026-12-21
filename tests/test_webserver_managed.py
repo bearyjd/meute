@@ -468,6 +468,13 @@ class ManagedBudgetTests(ManagedFixture):
     def post(self, body, who=None):
         return self.request("POST", PREFIX + "budget", body, who or self.keeper, token=False)
 
+    def test_budget_passes_through_codex_usage(self):
+        usage = {"limit": 7, "used": 3}
+        self.controller.budget.return_value = {"codex": usage}
+        response, body = self.request("GET", PREFIX + "budget", None, headers("viewer"))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(body)["codex"], usage)
+
     def test_reading_needs_read_and_setting_needs_the_budget_scope(self):
         self.assertEqual(self.request("GET", PREFIX + "budget", None, headers("viewer"), token=False)[0].status, 200)
         self.controller.budget.assert_called_once_with("show-budget")

@@ -379,6 +379,9 @@ class BinMeuteCreateTests(unittest.TestCase):
         set_limit("--weekly-runs", "7")
         self.assertEqual(show()["codex"]["limit"], 0)
         set_limit("--weekly-codex-runs", "unlimited")
+        done = self.meute("budget", "set", "--weekly-codex-runs", "unlimited")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Codex weekly limit is already none", done.stderr)
         self.assertNotIn("codex", show())
         self.assertEqual(show()["effective"], {"kind": "runs", "value": "7"})
         with open(os.path.join(self.root, "state", "budget-changes.log")) as log:

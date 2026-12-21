@@ -212,6 +212,8 @@ test_review_dispatch() {
   sed -i '/^policy:/a\  weekly_codex_runs: 0' "$root/repos.yaml"
   out="$(review_fire "$root")"
   has "Codex cap: review waits at zero" "$out" "Codex weekly limit reached (0/0)"
+  [[ ! -e "$root/stub/ncodex" && ! -e "$root/state/codex-runs" ]] \
+    && ok "Codex cap: no review or reservation" || bad "Codex cap: no review or reservation" "unexpected dispatch"
   is "Codex cap: review row retained" "$(review_row_stage "$root")" "review"
   sed -i 's/weekly_codex_runs: 0/weekly_codex_runs: 1/' "$root/repos.yaml"
   # ...and it is picked up when the pool recovers.
