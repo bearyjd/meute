@@ -115,6 +115,7 @@ POLICY_DEFAULTS = {
     "quota_floor_percent": 30,
     "quota_max_age_hours": None,
     "weekly_runs": None,
+    "weekly_codex_runs": None,
     "weekly_cost_usd": None,
     # When the weekly budget window resets: "mon 15:00 America/New_York".
     # None keeps the ISO week of the host's local date. lib/week.py owns it.
@@ -212,6 +213,9 @@ def merged_policy(data: dict) -> dict:
     cap = policy["tier3_max_in_flight"]
     if not isinstance(cap, int) or cap < 0:
         raise ManifestError("policy.tier3_max_in_flight: must be a non-negative integer")
+    codex = policy["weekly_codex_runs"]
+    if codex is not None and (type(codex) is not int or not 0 <= codex <= 2147483647):
+        raise ManifestError("policy.weekly_codex_runs: expected an integer from 0 to 2147483647")
     runs, cost = policy["weekly_runs"], policy["weekly_cost_usd"]
     if runs is not None and cost is not None:
         raise ManifestError(

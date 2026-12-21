@@ -119,6 +119,11 @@ eligible() {
   # (A stage entry's engine is derived and cannot be retargeted; run_entry
   # refuses the override, so its own pool is the one asked about.)
   [[ "$stage_entry" == "true" ]] || engine="${ENGINE_OVERRIDE:-$engine}"
+  if [[ "$engine" == codex && -n "$CODEX_LIMIT_REASON" ]]; then
+    note "skipping ${key}: $CODEX_LIMIT_REASON"
+    CODEX_LIMIT_SKIPPED=1
+    return 1
+  fi
   quota_for_engine "$engine"
   if [[ "$QUOTA_PROBE" == "fail" ]]; then
     note "skipping ${key}: ${engine} quota unavailable"
@@ -162,6 +167,11 @@ skip_nothing_eligible() {
     fi
     engines+=( "$engine" )
   done
+  if [[ "${CODEX_LIMIT_SKIPPED:-0}" == 1 ]]; then
+    verdicts+=( "$CODEX_LIMIT_REASON" )
+    engines+=( codex )
+    quotas+=( "-" )
+  fi
   (( ${#verdicts[@]} )) || skip nothing-eligible "no eligible entry for slot ${SLOT}"
   local why; why="$(printf '%s; ' "${verdicts[@]}")"
   skip "$(quota_age_empty_code)" "no eligible entry for slot ${SLOT} (${why%; })" \

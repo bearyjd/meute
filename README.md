@@ -1049,6 +1049,28 @@ for you. With no `repos.local.yaml` yet it creates one as a copy of `repos.yaml`
 existing `repos.local.yaml` is edited in place and the old one is kept as
 `repos.local.yaml.bak`. `MEUTE_MANIFEST` pointing at `repos.yaml` is still refused.
 
+#### Limit Codex launches independently
+
+Codex reports no dollar cost to Meute. To bound its use alongside either
+fleet ceiling, add `weekly_codex_runs: COUNT` under the same `policy` in
+`repos.local.yaml`. Use a non-negative integer. Zero blocks Codex,
+and omitting the key or setting it to null disables this limit. The Codex
+quota probe and the fleet ceiling still apply.
+
+`meute status` shows reservations against the limit for the current budget
+week. The runner shares one count across slots, tasks and review stages in
+this checkout. A forced selection or engine override must also fit. At the
+limit, normal rotation skips Codex and can still select Claude.
+
+With the limit enabled, Meute reserves one launch immediately before invoking
+Codex or its container. Dry runs and failed preflight checks use no slots.
+A failed launch, interruption or retry after reservation still counts.
+This limits attempts, not their duration or cost. The runner appends one
+timestamp per reservation to `state/codex-runs`. Preserve this file with
+the rest of the state. A missing file starts at zero, and attempts made
+while the limit was disabled are never backfilled. An unreadable or malformed
+record blocks Codex until repaired.
+
 #### When the budget week resets
 
 By default the "week" is the ISO week (`%G-%V`) of the host's local date: it

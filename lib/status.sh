@@ -39,6 +39,10 @@ cmd_status() {
     printf 'Codex quota unavailable  ·  configure MEUTE_CODEX_QUOTA_CMD before Codex jobs can run\n'
   fi
 
+  if [[ "$CODEX_WEEKLY_LIMIT" != null ]]; then
+    printf 'Codex weekly launches   %s/%s%s\n' "$CODEX_USED" "$CODEX_WEEKLY_LIMIT" "${CODEX_LIMIT_REASON:+ · $CODEX_LIMIT_REASON}"
+  fi
+
   # A staged plan is what the next fires will actually run, ahead of the
   # manifest, so the "next" lines below are meaningless without saying so.
   [[ -f "$PLAN_QUEUE_FILE" ]] && printf '  staged plan: %s\n' "$(plan_progress)"
@@ -123,6 +127,7 @@ next_in_queue() {
     # A publish stage (PRP-004) runs no engine: nothing to probe, so it is
     # next -- and "" is not a key an associative array will take.
     if [[ -z "$engine" ]]; then printf '%s\n' "$key"; return 0; fi
+    [[ "$engine" != codex || -z "$CODEX_LIMIT_REASON" ]] || continue
     # Once per engine per walk, as the runner probes once per engine per fire.
     if [[ -z "${quota[$engine]+set}" ]]; then
       quota[$engine]="$("${MEUTE_ROOT}/bin/quota.sh" --engine "$engine" 2>/dev/null)" || quota[$engine]="fail"
