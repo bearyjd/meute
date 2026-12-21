@@ -102,7 +102,7 @@ def _without_ceiling(data: dict, codex=False) -> dict:
 
 
 def edit_text(text: str, key: str, value: str) -> str:
-    """`text` with policy.<key> set to value and the other ceiling's line gone.
+    """Set policy.<key>, replacing only a mutually exclusive fleet ceiling.
 
     Comment lines (including commented-out examples of either key) and every
     other line stay as they are; a trailing comment on the replaced line stays.
@@ -146,11 +146,14 @@ def open_audit(root: str) -> int:
     return fd
 
 
-def audit(fd: int, actor: str, old: dict, new: dict, reason: str) -> None:
+def audit(fd: int, actor: str, old: dict, new: dict, reason: str, *, codex=False) -> None:
     reason = "".join(ch if ch.isprintable() else " " for ch in reason)
     reason = " ".join(reason.split())[:200]
+    def label(ceiling):
+        return "codex:unlimited" if codex and not ceiling["kind"] else describe(ceiling)
+
     row = "\t".join((datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                     actor, describe(old), describe(new), reason)) + "\n"
+                     actor, label(old), label(new), reason)) + "\n"
     try:
         os.write(fd, row.encode("utf-8"))
     finally:
@@ -222,7 +225,7 @@ def cmd_set_budget(args: list) -> int:
         else:
             replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
             replace_atomically(target, lambda handle: handle.write(new_text))
-        audit(log_fd, actor, old, new, reason)
+        audit(log_fd, actor, old, new, reason, codex=codex)
     print(json.dumps({"ok": True, "changed": True, "created": created, "old": old, "new": new}))
     return 0
 

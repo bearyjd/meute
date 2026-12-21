@@ -863,7 +863,7 @@ cmd_budget() {
           --actor) actor="${2:-}"; [[ -n "$actor" ]] || die "--actor needs a name"; shift 2 ;;
           --expect) expect="${2:-}"; [[ -n "$expect" ]] || die "--expect needs cost:AMOUNT, runs:N, codex:N or none"; shift 2 ;;
           --json) json=1; shift ;;
-          *) die "budget set: unknown option $1 (try: meute budget set --weekly-cost 20 -r why)" ;;
+          *) die "budget set: unknown option $1 (try: meute budget --help)" ;;
         esac
       done
       [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD, --weekly-runs N or --weekly-codex-runs N"
@@ -891,7 +891,7 @@ cmd_budget() {
         note "takes effect at the next run; the old manifest is kept as $(basename "$target").bak"
       fi
       ;;
-    *) die "unknown budget command: ${sub} (try: meute budget show | set --weekly-cost USD)" ;;
+    *) die "unknown budget command: ${sub} (try: meute budget --help)" ;;
   esac
 }
 

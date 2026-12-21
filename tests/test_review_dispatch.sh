@@ -221,6 +221,16 @@ test_review_dispatch() {
   is "Codex cap: reviewer used one slot" "$(wc -l < "$root/state/codex-runs")" 1
   is  "below floor: the ticket moves on once the pool is back" "$(review_row_stage "$root")" "done"
 
+  # Break the ledger during login, after selection but before dispatch.
+  root="$base/reserve"; review_built "$root"
+  sed -i '/^policy:/a\  weekly_codex_runs: 1' "$root/repos.yaml"
+  sed -i '/^if .*login.*then$/a\  mkdir "$here/../state/codex-runs"' "$root/stub/codex"
+  out="$(review_fire "$root")"
+  has "Codex cap: failed reservation refuses launch" "$out" "could not reserve a Codex weekly run"
+  [[ ! -e "$root/stub/ncodex" ]] && ok "no reviewer on reservation failure" || bad "reservation failure" "ran"
+  is "Codex cap: reservation failure retains review" "$(review_row_stage "$root")" "review"
+  is "Codex cap: review worktree cleaned" "$(git -C "$root/git-r" worktree list --porcelain | grep -c '^worktree ')" 1
+
   # ---- the stricter bar: a verdict without cited test evidence ----------------
   local ev
   for ev in none notest offlist noout; do

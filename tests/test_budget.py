@@ -385,7 +385,9 @@ class BinMeuteCreateTests(unittest.TestCase):
         self.assertNotIn("codex", show())
         self.assertEqual(show()["effective"], {"kind": "runs", "value": "7"})
         with open(os.path.join(self.root, "state", "budget-changes.log")) as log:
-            self.assertIn("codex:3\tcodex:0", log.read())
+            changes = log.read()
+            self.assertIn("codex:3\tcodex:0", changes)
+            self.assertIn("codex:0\tcodex:unlimited", changes)
 
     def test_creates_repos_local_yaml_and_says_so(self):
         before = self.tracked_text()
