@@ -50,26 +50,36 @@ names your repos and holds this machine's switches, so never force-add them (see
 
 ## Quick start
 
-```sh
-# 1. Fill in repos.yaml — it ships inert, with commented examples.
-$EDITOR repos.yaml
+In a fresh clone, use a **trusted** local Git checkout with at least one
+commit. Host jobs run as your user, without a sandbox. Run
+`./bin/meute init --interactive` for guided setup, **or** use flags like these
+(replace the example path and choose your own limits):
 
-# 2. Check the manifest parses and every template resolves.
+```sh
+./bin/meute init --repo ../example --engine claude --weekly-cost 10 \
+  --weekly-codex-runs 3 --weekly-at 'Sat 09:00'
 ./bin/run.sh --validate
-
-# 3. See what the next run would pick, without invoking anything.
-./bin/run.sh daily --dry-run
-
-# 4. Run it.
-./bin/run.sh daily
-```
-
-Then check it will actually survive cron, and get a crontab block with the right
-`PATH` filled in for your machine:
-
-```sh
+./bin/meute budget show
 ./bin/meute doctor
+./bin/run.sh weekly --dry-run
 ```
+
+This sets up one weekly architecture review. Init creates the ignored,
+owner-only `repos.local.yaml`, preserves an existing file and starts no jobs
+or timers. Use an unscheduled clone, since existing schedules can pick up a
+new manifest. With no arguments, init seeds an empty fleet. Edit that file
+to add more projects. The optional weekly calendar uses local time for
+systemd. Check the generated schedule before installing timers.
+
+Change limits later with `./bin/meute budget set --weekly-cost 10` or
+`./bin/meute budget set --weekly-codex-runs 3`. The dollar ceiling checks
+reported spend between launches and can overshoot. Codex reports no
+dollar cost. Its separate attempt limit defaults to unlimited (0 pauses it).
+For `--engine codex`, configure `MEUTE_CODEX_QUOTA_CMD` even with that limit.
+Check provider sign-in and quota probes before expecting an eligible job.
+
+When ready for a real run, use `./bin/run.sh weekly`. For recurring runs
+check the scheduler advice from `./bin/meute doctor`.
 
 ### If your machine has no cron
 

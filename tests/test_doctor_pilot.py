@@ -236,6 +236,19 @@ class CredentialTests(unittest.TestCase):
         self.assertNotIn("sha256", detail)
         self.assertNotIn("alice", detail)
 
+    def test_permissions_are_never_pooled(self):
+        self.make(self.browser, "alice", ["read"])
+        secret = self.make(self.paseo, "viewer", ["read", "stop"])
+        self.make(self.paseo, "launcher", ["read", "start"])
+        level, _, detail = pilot.check_credentials(ROOT, self.browser, self.paseo)
+        self.assertEqual(level, pilot.WARN)
+        self.assertIn("browser scope sets [read]", detail)
+        self.assertIn("paseo scope sets [read,start | read,stop]", detail)
+        self.assertIn("no single Paseo credential", detail)
+        self.assertIn("GET session", detail)
+        for private in (secret, "alice", "viewer", "launcher", str(self.paseo)):
+            self.assertNotIn(private, detail)
+
     def test_extra_plugin_scopes_warn_by_name(self):
         self.make(self.browser, "alice", ["read"])
         self.make(self.paseo, "plugin", ["read", "reconcile", "budget"])

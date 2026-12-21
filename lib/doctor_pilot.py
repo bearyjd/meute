@@ -119,7 +119,7 @@ def check_systemd(root, runner=sh):
 def check_writes(root, runner=sh):
     import receipt_keys
     if receipt_keys.writes_enabled(os.path.join(root, "state")):
-        return OK, "writes flag", "state/fleet-writes.enabled passes: managed starts and stops are allowed"
+        return OK, "writes flag", "state/fleet-writes.enabled passes: check session scopes before starting or stopping"
     return TODO, "writes flag", ("state/fleet-writes.enabled is absent or not a passing record: "
                                  "starts and stops answer writes-disabled until the owner sets it")
 
@@ -136,16 +136,20 @@ def check_credentials(root, browser=None, paseo=None, runner=sh):
             return FAIL, "credentials", f"{label} file: {exc}"
     if managed_web.shared_digests(loaded["browser"], loaded["paseo"]):
         return FAIL, "credentials", "the browser and Paseo files share a token; issue each its own"
-    held = set()
-    for _operator, scopes in loaded["paseo"].values():
-        held |= set(scopes)
-    extra = held - PLUGIN_SCOPES
+    details = ["private and distinct"]
+    for label in ("browser", "paseo"):
+        groups = {frozenset(scopes) for _, scopes in loaded[label].values()}
+        summary = " | ".join(sorted(",".join(sorted(group)) for group in groups))
+        details.append(f"{label} scope sets [{summary}]")
+    plugin = [set(scopes) for _, scopes in loaded["paseo"].values()]
+    warnings = []
+    extra = set().union(*plugin) - PLUGIN_SCOPES
     if extra:
-        return WARN, "credentials", (f"files are private and distinct, but the Paseo credential holds "
-                                     f"{','.join(sorted(extra))}; the pilot plugin needs only "
-                                     f"{','.join(sorted(PLUGIN_SCOPES))}")
-    return OK, "credentials", (f"private and distinct; Paseo scopes {','.join(sorted(held))} "
-                               f"(within {','.join(sorted(PLUGIN_SCOPES))})")
+        warnings.append(f"extra Paseo scopes: {','.join(sorted(extra))}")
+    if not any(PLUGIN_SCOPES <= group for group in plugin):
+        warnings.append("no single Paseo credential has read,start,stop for full controls")
+    return WARN if warnings else OK, "credentials", "; ".join(
+        details + warnings + ["check GET session for the active credential's scopes"])
 
 
 def check_recovery_timer(root, runner=sh):
