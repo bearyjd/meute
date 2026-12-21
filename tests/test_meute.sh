@@ -2282,6 +2282,51 @@ STUB
   has "mixed quota: nothing eligible names every gated engine"  "$out" "reason=no eligible entry for slot daily (claude quota 10% below floor 30%; codex quota probe failed)"
   has "mixed quota: ...with the readings, in the same order"     "$out" $'\tquota=10:qprobe,fail\tengine=claude,codex'
   has "mixed quota: ...as a skip, not an error"                  "$out" "status=skipped"
+
+  # A failed launch still consumes the Codex allowance. Exercise both the
+  # forced path and ordinary queue rotation with an independent cost cap.
+  ln -s "$REPO/contrib" "$root/contrib"
+  sed -i '/^policy:/a\  weekly_codex_runs: 1\n  weekly_cost_usd: 10' "$root/repos.yaml"
+  printf '#!/bin/sh\necho 100\n' > "$root/stub/qprobe"
+  cat > "$root/stub/codex" <<'STUB'
+#!/bin/sh
+if [ "$1" = login ]; then echo "Logged in using ChatGPT"; exit 0; fi
+echo attempt >> "$(dirname "$0")/attempts"
+exit 1
+STUB
+  chmod +x "$root/stub/codex"
+  limited_fire() {
+    PATH="$root/stub:$PATH" MEUTE_CODEX_QUOTA_CMD='echo 100' MEUTE_CLAUDE_QUOTA_CMD="$root/stub/qprobe" \
+      "$root/bin/run.sh" daily "$@" 2>&1
+  }
+  out="$(fire --repo beta)"
+  has "Codex cap: still requires a quota probe" "$out" "codex quota probe failed"
+  mv "$root/stub/codex" "$root/stub/codex-ok"
+  printf '#!/bin/sh\nexit 1\n' > "$root/stub/codex"
+  chmod +x "$root/stub/codex"
+  out="$(limited_fire --repo beta)"
+  has "Codex cap: failed login refused" "$out" "codex is not logged in"
+  mv "$root/stub/codex-ok" "$root/stub/codex"
+  out="$(limited_fire --repo beta --dry-run)"
+  has "Codex cap: dry run is eligible" "$out" "would run: key=beta/"
+  [[ ! -e "$root/state/codex-runs" ]] || bad "Codex cap: dry run" "unexpected reservation"
+  out="$(limited_fire --repo beta)"
+  has "Codex cap: failed engine logged" "$out" "status=error"
+  out="$(limited_fire --repo alpha --engine codex)"
+  has "Codex cap: forced engine cannot bypass" "$out" "Codex weekly limit reached (1/1)"
+  out="$(limited_fire --engine codex)"
+  has "Codex cap: exhausted queue explains why" "$out" "Codex weekly limit reached (1/1)"
+  is "Codex cap: only one dispatch" "$(wc -l < "$root/stub/attempts")" 1
+  printf 'cursor.daily\talpha/audit-security\n' > "$root/state/cursor"
+  out="$(limited_fire --dry-run)"
+  has "Codex cap: queue continues with Claude" "$out" "would run: key=gamma/"
+  out="$(PATH="$root/stub:$PATH" MEUTE_CODEX_QUOTA_CMD='echo 100' MEUTE_CLAUDE_QUOTA_CMD="$root/stub/qprobe" \
+    "$root/bin/meute" status 2>&1)"
+  has "Codex cap: status includes usage" "$out" "Codex weekly launches   1/1"
+  has "Codex cap: status continues with Claude" "$out" "next daily   gamma/"
+  printf 'broken\n' > "$root/state/codex-runs"
+  out="$(limited_fire --repo beta)"
+  has "Codex cap: damaged state blocks dispatch" "$out" "Codex weekly usage unavailable"
 }
 
 
@@ -5950,10 +5995,12 @@ STUB
       "$(cat "$root/stub/codex-stdin" 2>/dev/null)" "PROMPT-CODEX lk"
 
   printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$croot/tasks/audit-security.md"
+  sed -i '/^policy:/a\  weekly_codex_runs: 1' "$croot/repos.yaml"
   : > "$croot/state/cursor"
   out="$(PATH="$croot/stub:$PATH" MEUTE_PODMAN="$croot/stub/podman" MEUTE_QUOTA_STUB=100 \
          MEUTE_CODEX_QUOTA_CMD='echo 100' \
          "$croot/bin/run.sh" daily --repo netlens --engine codex 2>&1 <<< 'CALLER-STDIN')"
+  is "Codex cap: container dispatch used one slot" "$(wc -l < "$croot/state/codex-runs")" 1
   has "prompt stdin (codex container): the run completes" "$out" "status=ok"
   is  "prompt stdin (codex container): podman run is given -i" \
       "$(cat "$croot/stub/attached" 2>/dev/null)" "1"

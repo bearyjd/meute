@@ -96,6 +96,10 @@ hold_active() {
   HOLD_UNTIL="$until"; HOLD_REASON="$reason"
 }
 
+codex_reservations() {
+  python3 -B "${MEUTE_ROOT}/lib/codex_limit.py" "$1" "${STATE_DIR}/codex-runs" "$CODEX_SETTINGS"
+}
+
 fleet_load_policy() {
   local policy
   policy="$(python3 "$MANIFEST_PY" policy-effective "$MANIFEST" "$(policy_override_file)")" || return 1
@@ -108,6 +112,18 @@ fleet_load_policy() {
   TIER3_CAP="$(jq -r '.tier3_max_in_flight' <<< "$policy")"
   BRANCH_PREFIX="$(jq -r '.branch_prefix' <<< "$policy")"
   POLICY_WEEKLY_RUNS="$(jq -r '.weekly_runs' <<< "$policy")"
+  CODEX_LIMIT_REASON=""
+  CODEX_WEEKLY_LIMIT="$(jq -r '.weekly_codex_runs' <<< "$policy")" || return 1
+  if [[ "$CODEX_WEEKLY_LIMIT" != null ]]; then
+    CODEX_SETTINGS="$(jq -c '{weekly_codex_runs,week_reset}' <<< "$policy")" || return 1
+    local rc=0
+    CODEX_USED="$(codex_reservations check)" || rc=$?
+    case "$rc" in
+      0) ;;
+      2) CODEX_LIMIT_REASON="Codex weekly limit reached ($CODEX_USED/$CODEX_WEEKLY_LIMIT)" ;;
+      *) CODEX_USED="?"; CODEX_LIMIT_REASON="Codex weekly usage unavailable" ;;
+    esac
+  fi
   POLICY_WEEKLY_COST="$(jq -r '.weekly_cost_usd' <<< "$policy")"
   # The budget week: asks week.py only when the policy declares a reset rule.
   if [[ -z "${WEEK_RULED:-}" ]]; then

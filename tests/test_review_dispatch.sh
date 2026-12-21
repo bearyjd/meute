@@ -209,9 +209,27 @@ test_review_dispatch() {
   [[ ! -e "$root/stub/ncodex" ]] && ok "below floor: the reviewer did not run" || bad "below floor: the reviewer did not run" "ran"
   is  "below floor: no stage report was written" "$(ls "$root"/reports/r/ | grep -c review)" "0"
   [[ ! -e "$root/stub/gh-calls" ]] && ok "below floor: no PR attempted" || bad "below floor: no PR attempted" "called"
+  sed -i '/^policy:/a\  weekly_codex_runs: 0' "$root/repos.yaml"
+  out="$(review_fire "$root")"
+  has "Codex cap: review waits at zero" "$out" "Codex weekly limit reached (0/0)"
+  [[ ! -e "$root/stub/ncodex" && ! -e "$root/state/codex-runs" ]] \
+    && ok "Codex cap: no review or reservation" || bad "Codex cap: no review or reservation" "unexpected dispatch"
+  is "Codex cap: review row retained" "$(review_row_stage "$root")" "review"
+  sed -i 's/weekly_codex_runs: 0/weekly_codex_runs: 1/' "$root/repos.yaml"
   # ...and it is picked up when the pool recovers.
   out="$(review_fire "$root")"
+  is "Codex cap: reviewer used one slot" "$(wc -l < "$root/state/codex-runs")" 1
   is  "below floor: the ticket moves on once the pool is back" "$(review_row_stage "$root")" "done"
+
+  # Break the ledger during login, after selection but before dispatch.
+  root="$base/reserve"; review_built "$root"
+  sed -i '/^policy:/a\  weekly_codex_runs: 1' "$root/repos.yaml"
+  sed -i '/^if .*login.*then$/a\  mkdir "$here/../state/codex-runs"' "$root/stub/codex"
+  out="$(review_fire "$root")"
+  has "Codex cap: failed reservation refuses launch" "$out" "could not reserve a Codex weekly run"
+  [[ ! -e "$root/stub/ncodex" ]] && ok "no reviewer on reservation failure" || bad "reservation failure" "ran"
+  is "Codex cap: reservation failure retains review" "$(review_row_stage "$root")" "review"
+  is "Codex cap: review worktree cleaned" "$(git -C "$root/git-r" worktree list --porcelain | grep -c '^worktree ')" 1
 
   # ---- the stricter bar: a verdict without cited test evidence ----------------
   local ev

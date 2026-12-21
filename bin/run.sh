@@ -398,6 +398,9 @@ main() {
   # A review stage's engine is derived, never chosen: gate the pool it will run on.
   [[ "$(jq -r '.stage_entry' <<< "$entry")" != "true" ]] || engine="$(jq -r '.engine' <<< "$entry")"
   if [[ -n "$engine" ]]; then
+    if [[ "$engine" == codex && -n "$CODEX_LIMIT_REASON" ]]; then
+      skip nothing-eligible "$CODEX_LIMIT_REASON" "engine=codex"
+    fi
     quota_for_engine "$engine"
     [[ "$QUOTA_PROBE" != "fail" ]] || skip quota-unknown "${engine} quota probe failed or snapshot stale"
     remaining="${QUOTA_PROBE%% *}"
@@ -407,6 +410,14 @@ main() {
     remaining_at_start="$remaining"
   fi
   run_entry "$entry"
+}
+
+# Recheck at dispatch under the runner lock. A killed engine may never
+# reach log_run, so charge before starting it and never refund on error.
+reserve_codex_run() {
+  [[ "$1" == codex && "$CODEX_WEEKLY_LIMIT" != null ]] || return 0
+  codex_reservations reserve >/dev/null ||
+    skip nothing-eligible "could not reserve a Codex weekly run" "engine=codex"
 }
 
 run_entry() {
@@ -808,6 +819,7 @@ run_entry() {
               CONTAINER_PROMPT_FILE="$prompt_file" ;;
       *) die "unknown engine: $engine" ;;
     esac
+    reserve_codex_run "$engine"
     container_run "$entry" build "$engine" "$WORKTREE" "$OUT_DIR" -- \
       "${ENGINE_ARGV[@]}" 9>&- > "$out" 2> "$err" || rc=$?
   else
@@ -818,6 +830,7 @@ run_entry() {
               engine_stdin="$prompt_file"; engine_cd=( : ) ;;
       *) die "unknown engine: $engine" ;;
     esac
+    reserve_codex_run "$engine"
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \
         "${ENGINE_ENV[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
   fi

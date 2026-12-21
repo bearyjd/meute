@@ -2,7 +2,7 @@
 
 policy.weekly_cost_usd (list-price dollars) or policy.weekly_runs (successful
 runs) is the stop point of the self-budget gate (contrib/quota-self-budget.sh).
-Exactly one of them may be set; two ceilings would mean neither is the ceiling.
+At most one may be set. policy.weekly_codex_runs is independent of both.
 
 `set-budget` is the one machine writer of that line. It differs from the other
 writers in lib/manifest_write.py in one way that matters here: it edits the
@@ -32,11 +32,12 @@ from manifest import ManifestError, load, parse_manifest, repo_root
 from manifest_write import refuse_tracked_manifest, replace_atomically, seed_missing_local, validate_merged
 
 KINDS = {"cost": "weekly_cost_usd", "runs": "weekly_runs"}
+CODEX_KEY = "weekly_codex_runs"
 MAX_COST = decimal.Decimal(10000)
 MAX_RUNS = 1000
 LOG_NAME = "budget-changes.log"
 ACTOR = re.compile(r"[A-Za-z0-9_.:@-]{1,64}")
-KEY_LINE = re.compile(r"^(?P<indent>\s+)(?P<key>weekly_cost_usd|weekly_runs)\s*:(?P<tail>.*)$")
+KEY_LINE = re.compile(r"^(?P<indent>\s+)(?P<key>weekly_cost_usd|weekly_runs|weekly_codex_runs)\s*:(?P<tail>.*)$")
 INDENTED_KEY = re.compile(r"^(?P<indent>\s+)[A-Za-z_][\w-]*\s*:")
 TOP_KEY = re.compile(r"^[^\s#\-][^:\n]*:")
 POLICY_LINE = re.compile(r"^policy:(?P<rest>.*)$")
@@ -58,7 +59,13 @@ def parse_amount(kind: str, text: str) -> str:
         if not re.fullmatch(r"[0-9]{1,6}", str(text).strip()) or not 1 <= int(text) <= MAX_RUNS:
             raise ManifestError(f"weekly runs must be a whole number from 1 to {MAX_RUNS}")
         return str(int(text))
-    raise ManifestError(f"unknown budget kind {kind!r} (cost or runs)")
+    if kind == "codex":
+        if text == "unlimited":
+            return "null"
+        if not re.fullmatch(r"[0-9]{1,10}", text) or int(text) > 2147483647:
+            raise ManifestError("weekly Codex runs must be 0 to 2147483647 or unlimited")
+        return str(int(text))
+    raise ManifestError(f"unknown budget kind {kind!r} (cost, runs or codex)")
 
 
 def _dollars(raw) -> str:
@@ -67,9 +74,12 @@ def _dollars(raw) -> str:
     return f"{exact:.2f}" if exact == exact.quantize(decimal.Decimal("0.01")) else str(exact)
 
 
-def current(data: dict) -> dict:
-    """The manifest's own ceiling: {"kind": "cost"|"runs"|None, "value": str|None}."""
+def current(data: dict, codex=False) -> dict:
+    """Return the selected manifest ceiling as a kind and a string value."""
     policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+    if codex:
+        value = policy.get(CODEX_KEY)
+        return {"kind": "codex", "value": str(value)} if value is not None else {"kind": None, "value": None}
     cost, runs = policy.get("weekly_cost_usd"), policy.get("weekly_runs")
     if cost is not None and runs is not None:
         raise ManifestError("policy: set weekly_runs or weekly_cost_usd, not both")
@@ -84,14 +94,15 @@ def describe(ceiling: dict) -> str:
     return f"{ceiling['kind']}:{ceiling['value']}" if ceiling["kind"] else "none"
 
 
-def _without_ceiling(data: dict) -> dict:
+def _without_ceiling(data: dict, codex=False) -> dict:
     policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
-    kept = {k: v for k, v in policy.items() if k not in KINDS.values()}
+    edited = (CODEX_KEY,) if codex else KINDS.values()
+    kept = {k: v for k, v in policy.items() if k not in edited}
     return {**{k: v for k, v in data.items() if k != "policy"}, "policy": kept}
 
 
 def edit_text(text: str, key: str, value: str) -> str:
-    """`text` with policy.<key> set to value and the other ceiling's line gone.
+    """Set policy.<key>, replacing only a mutually exclusive fleet ceiling.
 
     Comment lines (including commented-out examples of either key) and every
     other line stay as they are; a trailing comment on the replaced line stays.
@@ -109,7 +120,7 @@ def edit_text(text: str, key: str, value: str) -> str:
     block, placed = [], False
     for line in lines[start + 1:end]:
         match = KEY_LINE.match(line)
-        if not match:
+        if not match or (match.group("key") == CODEX_KEY) != (key == CODEX_KEY):
             block.append(line)
         elif match.group("key") == key and not placed:
             comment = " #" + match.group("tail").split(" #", 1)[1].rstrip("\n") \
@@ -135,11 +146,14 @@ def open_audit(root: str) -> int:
     return fd
 
 
-def audit(fd: int, actor: str, old: dict, new: dict, reason: str) -> None:
+def audit(fd: int, actor: str, old: dict, new: dict, reason: str, *, codex=False) -> None:
     reason = "".join(ch if ch.isprintable() else " " for ch in reason)
     reason = " ".join(reason.split())[:200]
+    def label(ceiling):
+        return "codex:unlimited" if codex and not ceiling["kind"] else describe(ceiling)
+
     row = "\t".join((datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                     actor, describe(old), describe(new), reason)) + "\n"
+                     actor, label(old), label(new), reason)) + "\n"
     try:
         os.write(fd, row.encode("utf-8"))
     finally:
@@ -153,8 +167,8 @@ def cmd_set_budget(args: list) -> int:
     checkout's repos.yaml (no .bak: there is nothing to back up) and the line
     says `"created": true`; an existing one is backed up as before.
 
-    KIND is cost or runs. EXPECTED is "" or what the manifest must hold now
-    (`cost:5.00`, `runs:20`, `none`): a caller that read the ceiling first
+    KIND is cost, runs or codex. EXPECTED is "" or what the manifest must hold now
+    (`cost:5.00`, `runs:20`, `codex:2`, `none`): a caller that read the ceiling first
     cannot overwrite a change somebody else made in between.
     """
     manifest, kind, amount, actor, reason, expected = args[:6]
@@ -180,16 +194,17 @@ def cmd_set_budget(args: list) -> int:
             old_data = parse_manifest(text, target)
         except yaml.YAMLError as err:
             raise ManifestError(f"budget set: cannot read {target}: {err}") from None
-        old = current(old_data)
+        codex = kind == "codex"
+        old = current(old_data, codex)
         if expected and expected != describe(old):
             raise ManifestError(f"budget set: the ceiling changed meanwhile: expected {expected}, "
                                 f"found {describe(old)}; read it again")
-        new = {"kind": kind, "value": value}
+        new = {"kind": None, "value": None} if value == "null" else {"kind": kind, "value": value}
         validate_merged(old_data, root)
         if old == new and not created:
             print(json.dumps({"ok": True, "changed": False, "created": False, "old": old, "new": new}))
             return 0
-        new_text = edit_text(text, KINDS[kind], value)
+        new_text = edit_text(text, CODEX_KEY if codex else KINDS[kind], value)
         try:
             new_data = parse_manifest(new_text, target)
         except yaml.YAMLError:
@@ -198,7 +213,8 @@ def cmd_set_budget(args: list) -> int:
         # The edit may change the ceiling and nothing else: any other difference in the
         # parsed document (a doubled policy:, a block scalar line, an anchor) means the
         # line surgery misread the file, so it is refused rather than written.
-        if current(new_data) != new or _without_ceiling(new_data) != _without_ceiling(old_data):
+        if (current(new_data, codex) != new
+                or _without_ceiling(new_data, codex) != _without_ceiling(old_data, codex)):
             raise ManifestError("budget set: this manifest's policy block cannot be edited safely; "
                                 "edit it by hand")
         validate_merged(new_data, root)
@@ -209,7 +225,7 @@ def cmd_set_budget(args: list) -> int:
         else:
             replace_atomically(f"{target}.bak", lambda handle: handle.write(text), mode_from=target)
             replace_atomically(target, lambda handle: handle.write(new_text))
-        audit(log_fd, actor, old, new, reason)
+        audit(log_fd, actor, old, new, reason, codex=codex)
     print(json.dumps({"ok": True, "changed": True, "created": created, "old": old, "new": new}))
     return 0
 
@@ -258,6 +274,13 @@ def cmd_show_budget(args: list) -> int:
            "window_start": win.start.isoformat(timespec="minutes"),
            "resets_at": win.end.isoformat(timespec="minutes"),
            "spent_usd": spent, "spent": f"{spent:.2f}"}
+    if policy[CODEX_KEY] is not None:
+        from codex_limit import reservations
+        try:
+            used, _ = reservations(os.path.join(root, "state", "codex-runs"), policy)
+        except (OSError, ValueError, OverflowError):
+            used = None
+        out["codex"] = {"limit": policy[CODEX_KEY], "used": used}
     if effective["kind"] == "cost":
         out["remaining_usd"] = round(max(float(effective["value"]) - spent, 0.0), 2)
         out["remaining"] = f"{out['remaining_usd']:.2f}"

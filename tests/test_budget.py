@@ -356,6 +356,39 @@ class BinMeuteCreateTests(unittest.TestCase):
         with open(os.path.join(self.root, "repos.yaml")) as fh:
             return fh.read()
 
+    def test_edit_codex_and_fleet_independently(self):
+        def set_limit(*args):
+            done = self.meute("budget", "set", *args, "--json")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        def show():
+            return json.loads(self.meute("budget", "show", "--json").stdout)
+
+        self.assertIn("--weekly-codex-runs", self.meute("budget", "--help").stdout)
+        self.assertTrue(set_limit("--weekly-codex-runs", "3")["created"])
+        set_limit("--weekly-cost", "15")
+        self.assertEqual(show()["codex"], {"used": 0, "limit": 3})
+        self.assertFalse(set_limit("--weekly-codex-runs", "3")["changed"])
+        self.assertIn("0/3 this week", self.meute("budget").stdout)
+        for args in (("-1",), ("2.5",), ("2147483648",), ("0", "--expect", "codex:1"),
+                     ("4", "--weekly-cost", "8")):
+            self.assertNotEqual(self.meute("budget", "set", "--weekly-codex-runs", *args).returncode, 0)
+        set_limit("--weekly-codex-runs", "0", "--expect", "codex:3")
+        self.assertEqual(show()["effective"], {"kind": "cost", "value": "15.00"})
+        set_limit("--weekly-runs", "7")
+        self.assertEqual(show()["codex"]["limit"], 0)
+        set_limit("--weekly-codex-runs", "unlimited")
+        done = self.meute("budget", "set", "--weekly-codex-runs", "unlimited")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Codex weekly limit is already none", done.stderr)
+        self.assertNotIn("codex", show())
+        self.assertEqual(show()["effective"], {"kind": "runs", "value": "7"})
+        with open(os.path.join(self.root, "state", "budget-changes.log")) as log:
+            changes = log.read()
+            self.assertIn("codex:3\tcodex:0", changes)
+            self.assertIn("codex:0\tcodex:unlimited", changes)
+
     def test_creates_repos_local_yaml_and_says_so(self):
         before = self.tracked_text()
         done = self.meute("budget", "set", "--weekly-cost", "12", "-r", "first")

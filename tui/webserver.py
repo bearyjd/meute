@@ -307,7 +307,7 @@ def get_run_status(h: "Handler", query: dict) -> None:
 # the figures are only ever sent to the page, never logged. The page polls, the read
 # starts a process, so one answer is reused for a few seconds.
 BUDGET_CACHE_SECONDS = 10
-BUDGET_LINE_FIELDS = ("effective", "override", "week", "week_reset", "resets_at", "spent", "remaining")
+BUDGET_LINE_FIELDS = ("codex", "effective", "override", "week", "week_reset", "resets_at", "spent", "remaining")
 
 
 def get_budget(h: "Handler", query: dict) -> None:

@@ -1049,6 +1049,45 @@ for you. With no `repos.local.yaml` yet it creates one as a copy of `repos.yaml`
 existing `repos.local.yaml` is edited in place and the old one is kept as
 `repos.local.yaml.bak`. `MEUTE_MANIFEST` pointing at `repos.yaml` is still refused.
 
+#### Limit Codex launches independently
+
+Codex reports no dollar cost to Meute. Set the fleet's reported cost ceiling
+and the Codex launch limit separately. For example, with illustrative values:
+
+```sh
+meute budget set --weekly-cost 20          # fleet cost reported by Claude, in USD
+meute budget set --weekly-codex-runs 5     # up to five Codex launches per week
+meute budget show                          # both limits, usage and reset time
+```
+
+Use `--weekly-codex-runs 0` to pause Codex or `--weekly-codex-runs unlimited`
+to remove its cap. The Codex setting accepts integers from 0 to 2147483647.
+Changes use the same private manifest, backup and audit log as other budget
+edits. To avoid overwriting a concurrent edit, pass `--expect codex:5` or
+`--expect none` for the Codex setting. The corresponding manifest key is
+`policy.weekly_codex_runs`. An omitted or null key disables the limit.
+
+The fleet ceiling still gates **all** launches. Changing it from dollars to
+`--weekly-runs` replaces the dollar ceiling and preserves the Codex limit.
+Codex also needs its own quota probe. The web Run tab displays configured
+Codex usage alongside spend. Use the CLI to change this limit.
+
+`meute status` shows reservations against the limit for the current budget
+week. The runner shares one count across slots, tasks and review stages in
+this checkout. A forced selection or engine override must also fit. At the
+limit, normal rotation skips Codex and can still select Claude.
+
+With the limit enabled, Meute reserves one launch immediately before invoking
+Codex or its container. Dry runs and failures before reservation (such as
+a failed login check) use no slots. Container startup failures count.
+A failed launch, interruption or retry after reservation still counts.
+This limits attempts, not their duration or cost. The runner appends one
+timestamp per reservation to `state/codex-runs`. Preserve this file with
+the rest of the state. A missing file starts at zero, and attempts made
+while the limit was disabled are never backfilled. An unreadable or malformed
+record blocks Codex until repaired. A timestamp in the future blocks
+Codex until the clock catches up or the record is corrected.
+
 #### When the budget week resets
 
 By default the "week" is the ISO week (`%G-%V`) of the host's local date: it

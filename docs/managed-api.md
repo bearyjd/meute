@@ -267,6 +267,11 @@ breaking change. Fixtures: `tests/fixtures/results/`; contract tests:
 
 ### Budget
 
+When a Codex limit is configured, `GET budget` also returns `codex` with
+integer `limit` and `used` fields. A null `used` means the ledger could
+not be verified. Only the CLI sets this limit. Fleet budget changes
+preserve it.
+
 `POST budget` runs `meute budget set` for the authenticated operator (recorded as
 `paseo:<operator>` in `state/budget-changes.log`). `kind` is `cost` (dollars,
 at most two decimals) or `runs`; `expect` (`cost:5.00`, `runs:20`, `none`) makes
