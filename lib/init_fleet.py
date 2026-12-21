@@ -69,6 +69,8 @@ def project(path, engine):
 def render(root, target, args):
     text = manifest_write.seed_missing_local(str(target))
     if text is None:
+        if os.path.lexists(target):
+            raise ValueError("repos.local.yaml already exists, left unchanged")
         raise ValueError("expected a fresh Meute checkout with repos.yaml")
     expected = manifest.parse_manifest(text, str(target))
     policy = expected.get("policy")
