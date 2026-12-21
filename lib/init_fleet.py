@@ -23,7 +23,8 @@ def options():
                         help="root of a Git checkout with a commit for one read-only weekly architecture review")
     parser.add_argument("--engine", choices=manifest.VALID_ENGINES, help="engine for --repo (default claude)")
     parser.add_argument("--weekly-cost", metavar="USD", help="fleet ceiling for reported cost")
-    parser.add_argument("--weekly-codex-runs", metavar="N", help="independent Codex attempt limit (0 pauses Codex)")
+    parser.add_argument("--weekly-codex-runs", metavar="N|unlimited",
+                        help="independent Codex attempt limit (0 pauses Codex, unlimited removes the cap)")
     parser.add_argument("--weekly-at", metavar="DAY HH:MM", help="weekly timer setting, e.g. 'Sat 09:00' local time")
     args = parser.parse_args()
     if os.environ.get("MEUTE_MANIFEST"):
@@ -119,6 +120,8 @@ def render(root, target, args):
 
 def main():
     args = options()
+    if not os.environ.get("MEUTE_ROOT"):
+        raise ValueError("run bin/meute init from a Meute Git checkout")
     root = Path(os.environ["MEUTE_ROOT"])
     target = root / "repos.local.yaml"
     if os.path.lexists(target):
@@ -128,7 +131,10 @@ def main():
             raise ValueError("repos.local.yaml already exists, use meute budget set or edit it directly")
         print("repos.local.yaml already exists, left unchanged. Run bin/run.sh --validate to check it.")
         return
-    if git(root, "check-ignore", "-q", "--", target.name).returncode:
+    ignored = git(root, "check-ignore", "-q", "--", target.name).returncode
+    if ignored not in (0, 1):
+        raise ValueError("cannot verify ignore rules, use a working Git checkout of Meute")
+    if ignored:
         raise ValueError("repos.local.yaml must be gitignored in this checkout")
     if args.interactive:
         prompt(args)
@@ -143,7 +149,13 @@ def main():
             tmp.write(text)
             tmp.flush()
             os.fsync(tmp.fileno())
-            os.link(tmp.name, target)
+            try:
+                os.link(tmp.name, target)
+            except FileExistsError:
+                raise ValueError("repos.local.yaml already exists, left unchanged") from None
+            except OSError as exc:
+                raise ValueError(f"cannot install repos.local.yaml ({exc.strerror}). "
+                                 "Use a writable checkout on a filesystem supporting hard links.") from None
     print("Created private repos.local.yaml. No jobs or timers started.")
     if args.repo:
         if args.engine == "codex":

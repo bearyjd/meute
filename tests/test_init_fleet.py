@@ -62,6 +62,8 @@ class InitTests(unittest.TestCase):
         def create(cost):
             result = subprocess.run([self.root / "bin/meute", "init", "--weekly-cost", str(cost)],
                                     cwd=self.root, env=self.env, capture_output=True)
+            if result.returncode:
+                self.assertIn(b"already exists", result.stderr)
             return result.returncode == 0
 
         with ThreadPoolExecutor(2) as pool:
@@ -70,6 +72,12 @@ class InitTests(unittest.TestCase):
         cost = yaml.safe_load(self.target.read_text())["policy"]["weekly_cost_usd"]
         self.assertEqual(cost, 3 if winners[0] else 7)
         self.assertFalse(list(self.root.glob(".repos.local.*")))
+
+    def test_git_check_failure(self):
+        (self.root / ".git").rename(self.root / "saved-git")
+        (self.root / ".git").write_text("invalid git directory")
+        self.assertIn("working Git checkout", self.init(ok=False))
+        self.assertFalse(self.target.exists())
 
     def test_host_review_both_limits_and_schedule(self):
         self.commit()
