@@ -2192,9 +2192,15 @@ exit 1
 STUB
   chmod +x "$root/stub/codex"
   out="$(env -u MEUTE_CLAUDE_QUOTA_CMD -u MEUTE_QUOTA_CMD \
-    PATH="$root/stub:$PATH" MEUTE_CODEX_QUOTA_CMD='echo 88' "$root/bin/run.sh" daily --dry-run 2>&1)"
+    MEUTE_CODEX_MODEL= PATH="$root/stub:$PATH" MEUTE_CODEX_QUOTA_CMD='echo 88' "$root/bin/run.sh" daily --dry-run 2>&1)"
   has "runner quota: configured Codex probe permits Codex entry" "$out" "would run: key=r/audit-security"
-  has "runner quota: selected Codex engine reaches the dry run" "$out" "engine=codex"
+  has "Codex preview: CLI default" "$out" "engine=codex model=codex-default"
+  has "Codex preview: requested sandbox" "$out" "sandbox=read-only"
+  [[ "$out" != *"tools="* ]] || bad "Codex preview" "unexpected Claude tools"
+  out="$(PATH="$root/stub:$PATH" MEUTE_CODEX_MODEL=fixture-model MEUTE_CODEX_QUOTA_CMD='echo 88' \
+    "$root/bin/run.sh" daily --dry-run 2>&1)"
+  has "Codex preview: explicit choice" "$out" "model=codex-override"
+  [[ "$out" != *"fixture-model"* ]] || bad "Codex preview" "unexpected model value"
 }
 
 
@@ -2310,7 +2316,8 @@ STUB
   out="$(limited_fire --repo beta --dry-run)"
   has "Codex cap: dry run is eligible" "$out" "would run: key=beta/"
   [[ ! -e "$root/state/codex-runs" ]] || bad "Codex cap: dry run" "unexpected reservation"
-  out="$(limited_fire --repo beta)"
+  out="$(MEUTE_CODEX_MODEL=fixture-model limited_fire --repo beta)"
+  has "Codex report: model selection" "$(cat "$root"/reports/beta/*.md)" "model: codex-override"
   has "Codex cap: failed engine logged" "$out" "status=error"
   out="$(limited_fire --repo alpha --engine codex)"
   has "Codex cap: forced engine cannot bypass" "$out" "Codex weekly limit reached (1/1)"
