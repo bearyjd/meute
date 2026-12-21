@@ -5,6 +5,8 @@
 #   bin/meute <command> [args]
 #
 # Commands:
+#   init [--interactive]           create private host settings and optionally enroll one weekly architecture review
+#                                  run meute init --help for repo, engine, budget and scheduling options
 #   doctor                        is this fleet deployable? checks the real scheduling environment
 #   health [--alert]              one line per reason the fleet may have stopped; exits 1 if any.
 #                                  --alert also pipes the text to policy.alert_cmd (hourly timer)
@@ -126,7 +128,7 @@
 # Anything this tool prints as an id can be passed straight back to it.
 #
 # This tool never invokes an engine and never pushes. It reads either manifest
-# but only ever WRITES repos.local.yaml (via `discover` and `image bump`) --
+# but only ever WRITES repos.local.yaml (init, budget, discover, image bump) --
 # repos.yaml is the tracked, hand-commented schema doc, and `lib/manifest.py`'s
 # add-repo and set-image-digest both refuse to touch it.
 #
@@ -1059,6 +1061,7 @@ main() {
   local command="${1:-help}"; shift || true
   command -v jq >/dev/null || die "jq is required"
   case "$command" in
+    init)     exec python3 -B "${MEUTE_ROOT}/lib/init_fleet.py" "$@" ;;
     status)   cmd_status "$@" ;;
     doctor)   if (( $# )); then
                 exec /usr/bin/python3 -B "${MEUTE_ROOT}/lib/doctor_pilot.py" "$@"
