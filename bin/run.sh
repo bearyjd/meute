@@ -714,9 +714,13 @@ run_entry() {
   fi
 
   if (( DRY_RUN )); then
-    note "would run: key=${key} tier=${tier} engine=${engine} model=${MODEL} lens=${lens} runtime=${runtime}"
-    note "  branch=${BRANCH} base=${base_ref}@${BASE_SHA:0:8} tools=${TOOLS} mode=${PERMISSION_MODE}"
-    note "  allowed=${ALLOWED_TOOLS:-<none>}"
+    note "would run: key=${key} tier=${tier} engine=${engine} model=$(model_label "$engine") lens=${lens} runtime=${runtime}"
+    if [[ "$engine" == codex ]]; then
+      note "  branch=${BRANCH} base=${base_ref}@${BASE_SHA:0:8} sandbox=$(codex_sandbox "$runtime" "$WRITES_CODE")"
+    else
+      note "  branch=${BRANCH} base=${base_ref}@${BASE_SHA:0:8} tools=${TOOLS} mode=${PERMISSION_MODE}"
+      note "  allowed=${ALLOWED_TOOLS:-<none>}"
+    fi
     note "  report=${report_rel} auth=${AUTH_MODE} prompt=${prompt_file} ($(wc -c < "$prompt_file") bytes)"
     exit 0
   fi
@@ -1275,6 +1279,18 @@ check_audit_claim_results() {
   fi
 }
 
+model_label() {
+  # Codex never consumes the Claude tier model. Keep arbitrary environment
+  # values out of report front matter and describe the selection source.
+  if [[ "$1" != codex ]]; then
+    printf '%s' "$MODEL"
+  elif [[ -n "${MEUTE_CODEX_MODEL:-}" ]]; then
+    printf 'codex-override'
+  else
+    printf 'codex-default'
+  fi
+}
+
 # The report is written by the runner, not the subprocess: reports/ lives in
 # meute while the worktree lives in the target repo, and a read-only audit
 # cannot write outside its checkout by construction.
@@ -1295,7 +1311,7 @@ write_report() {
     printf 'lens: %s\n'    "$lens"
     printf 'slot: %s\n'    "$SLOT"
     printf 'engine: %s\n'  "$engine"
-    printf 'model: %s\n'   "$MODEL"
+    printf 'model: %s\n'   "$(model_label "$engine")"
     printf 'auth: %s\n'    "$AUTH_MODE"
     printf 'branch: %s\n'  "$BRANCH"
     printf 'base: %s\n'    "${base_ref}@${BASE_SHA}"

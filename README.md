@@ -1826,7 +1826,9 @@ read-only run for `meute evidence export`.
 read-only tiers map to `-s read-only`, write tiers to `-s workspace-write` on
 the host and `-s danger-full-access` inside a container, where the container is
 the boundary, and the final message is read from `-o` rather than a JSON envelope. Set
-`MEUTE_CODEX_MODEL` to pin a model.
+`MEUTE_CODEX_MODEL` to pin a model. Codex previews and reports use
+`codex-default` or `codex-override` to describe how the CLI selects the model.
+The preview shows the requested sandbox. A dry run cannot verify enforcement.
 
 Both engines get the prompt on stdin, on the host and in a container
 (`podman run -i`), so it is not on the engine's or podman's command line. If
