@@ -209,8 +209,14 @@ test_review_dispatch() {
   [[ ! -e "$root/stub/ncodex" ]] && ok "below floor: the reviewer did not run" || bad "below floor: the reviewer did not run" "ran"
   is  "below floor: no stage report was written" "$(ls "$root"/reports/r/ | grep -c review)" "0"
   [[ ! -e "$root/stub/gh-calls" ]] && ok "below floor: no PR attempted" || bad "below floor: no PR attempted" "called"
+  sed -i '/^policy:/a\  weekly_codex_runs: 0' "$root/repos.yaml"
+  out="$(review_fire "$root")"
+  has "Codex cap: review waits at zero" "$out" "Codex weekly limit reached (0/0)"
+  is "Codex cap: review row retained" "$(review_row_stage "$root")" "review"
+  sed -i 's/weekly_codex_runs: 0/weekly_codex_runs: 1/' "$root/repos.yaml"
   # ...and it is picked up when the pool recovers.
   out="$(review_fire "$root")"
+  is "Codex cap: reviewer used one slot" "$(wc -l < "$root/state/codex-runs")" 1
   is  "below floor: the ticket moves on once the pool is back" "$(review_row_stage "$root")" "done"
 
   # ---- the stricter bar: a verdict without cited test evidence ----------------

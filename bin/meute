@@ -63,7 +63,7 @@
 #   pause [--for 3d] [-r why]     stand the fleet down; every slot declines until it expires
 #   resume                        lift the pause early
 #   budget show [--json]          the weekly ceiling on meute's own consumption, and this week's spend
-#   budget set {--weekly-cost USD | --weekly-runs N} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
+#   budget set {--weekly-cost USD | --weekly-runs N | --weekly-codex-runs N|unlimited} [-r why] [--actor NAME] [--expect cost:5.00] [--json]
 #                                  change that ceiling in the manifest, for good (a one-line edit,
 #                                  comments kept, old file saved as .bak, change logged in
 #                                  state/budget-changes.log; with no repos.local.yaml yet, one is
@@ -825,6 +825,13 @@ cmd_budget() {
   local sub="${1:-show}"; shift || true
   local json=0 kind="" amount="" reason="" actor="cli" expect="" out
   case "$sub" in
+    --help|-h)
+      printf '%s\n' 'meute budget show [--json]' \
+        'meute budget set --weekly-cost USD         Claude reported cost (fleet ceiling)' \
+        'meute budget set --weekly-runs N           replace the fleet cost ceiling with a run count' \
+        'meute budget set --weekly-codex-runs N     independent Codex attempts (0 blocks, unlimited removes)' \
+        'Set one ceiling at a time. Optional flags: -r REASON, --actor NAME, --expect cost:USD|runs:N|codex:N|none, --json'
+      ;;
     show)
       while (( $# )); do
         case "$1" in --json) json=1 ;; *) die "budget show: unknown option $1" ;; esac
@@ -838,24 +845,28 @@ cmd_budget() {
         "weekly ceiling   \(.effective | ceiling)" + (if (.override | length) > 0 then "   (an override is in force; the manifest says \(.manifest | ceiling))" else "" end),
         "this week        " + .week + "   $" + .spent + " spent"
           + (if .remaining != null then ", $" + .remaining + " left" else "" end),
+        "Codex launches   " + (if .codex == null then "no limit set" else
+          "\(.codex.used // "unavailable")/\(.codex.limit) this week" end),
         "window started   " + .window_start,
         "resets           " + .resets_at + (if .week_reset != null then "   (policy.week_reset: " + .week_reset + ")" else "   (ISO week, host-local)" end)' <<< "$out"
       ;;
     set)
       while (( $# )); do
         case "$1" in
-          --weekly-cost) [[ -z "$kind" ]] || die "budget set: give --weekly-cost or --weekly-runs, not both"
+          --weekly-codex-runs) [[ -z "$kind" ]] || die "budget set: change one limit at a time (see meute budget --help)"
+            kind=codex; amount="${2:-}"; [[ -n "$amount" ]] || die "--weekly-codex-runs needs a number or unlimited"; shift 2 ;;
+          --weekly-cost) [[ -z "$kind" ]] || die "budget set: change one limit at a time (see meute budget --help)"
             kind=cost; amount="${2:-}"; [[ -n "$amount" ]] || die "--weekly-cost needs an amount in dollars"; shift 2 ;;
-          --weekly-runs) [[ -z "$kind" ]] || die "budget set: give --weekly-cost or --weekly-runs, not both"
+          --weekly-runs) [[ -z "$kind" ]] || die "budget set: change one limit at a time (see meute budget --help)"
             kind=runs; amount="${2:-}"; [[ -n "$amount" ]] || die "--weekly-runs needs a number"; shift 2 ;;
           -r|--reason) reason="${2:-}"; [[ -n "$reason" ]] || die "-r needs a reason"; shift 2 ;;
           --actor) actor="${2:-}"; [[ -n "$actor" ]] || die "--actor needs a name"; shift 2 ;;
-          --expect) expect="${2:-}"; [[ -n "$expect" ]] || die "--expect needs cost:AMOUNT, runs:N or none"; shift 2 ;;
+          --expect) expect="${2:-}"; [[ -n "$expect" ]] || die "--expect needs cost:AMOUNT, runs:N, codex:N or none"; shift 2 ;;
           --json) json=1; shift ;;
           *) die "budget set: unknown option $1 (try: meute budget set --weekly-cost 20 -r why)" ;;
         esac
       done
-      [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD or --weekly-runs N"
+      [[ -n "$kind" ]] || die "budget set: give --weekly-cost USD, --weekly-runs N or --weekly-codex-runs N"
       # With no repos.local.yaml yet (and no MEUTE_MANIFEST naming something else) the
       # ceiling goes into a new one, seeded from repos.yaml; repos.yaml is never written.
       local target="$MANIFEST"
@@ -869,6 +880,7 @@ cmd_budget() {
       if (( json )); then printf '%s\n' "$out"; return 0; fi
       jq -r '
         def ceiling: if .kind == "cost" then "$" + .value + " a week"
+          elif .kind == "codex" then .value + " Codex launches a week"
           elif .kind == "runs" then .value + " runs a week" else "none" end;
         if .changed then "weekly ceiling: \(.old | ceiling) -> \(.new | ceiling)"
         else "weekly ceiling is already \(.new | ceiling); nothing changed" end' <<< "$out" >&2

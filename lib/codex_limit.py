@@ -14,7 +14,7 @@ def reservations(path, policy, reserve=False, now=None):
     if type(limit) is not int or limit < 0:
         raise ValueError("invalid Codex limit")
     if now is None:
-        now = int(time.time())
+        now = int(os.environ.get("MEUTE_NOW") or time.time())
     window = week.current(policy, now)
     start, end = window.start.timestamp(), window.end.timestamp()
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if reserve else os.O_RDONLY

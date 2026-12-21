@@ -5995,10 +5995,12 @@ STUB
       "$(cat "$root/stub/codex-stdin" 2>/dev/null)" "PROMPT-CODEX lk"
 
   printf 'PROMPT-CODEX {{REPO_NAME}}\n' > "$croot/tasks/audit-security.md"
+  sed -i '/^policy:/a\  weekly_codex_runs: 1' "$croot/repos.yaml"
   : > "$croot/state/cursor"
   out="$(PATH="$croot/stub:$PATH" MEUTE_PODMAN="$croot/stub/podman" MEUTE_QUOTA_STUB=100 \
          MEUTE_CODEX_QUOTA_CMD='echo 100' \
          "$croot/bin/run.sh" daily --repo netlens --engine codex 2>&1 <<< 'CALLER-STDIN')"
+  is "Codex cap: container dispatch used one slot" "$(wc -l < "$croot/state/codex-runs")" 1
   has "prompt stdin (codex container): the run completes" "$out" "status=ok"
   is  "prompt stdin (codex container): podman run is given -i" \
       "$(cat "$croot/stub/attached" 2>/dev/null)" "1"

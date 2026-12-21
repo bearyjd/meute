@@ -28,6 +28,13 @@ class CodexLimitTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ManifestError):
                 merged_policy({"policy": {"weekly_codex_runs": invalid}})
 
+    def test_runner_clock_sets_both_window_and_record(self):
+        with patch.dict(os.environ, MEUTE_NOW="1700000000"):
+            self.assertEqual(reservations(self.path, self.policy, True), (1, True))
+            self.assertEqual(self.path.read_text(), "1700000000\n")
+        with patch.dict(os.environ, MEUTE_NOW="1700604800"):
+            self.assertEqual(reservations(self.path, self.policy), (0, True))
+
     def test_reset_and_no_refunds(self):
         # 15:00 New York after the spring transition is 19:00 UTC.
         reset = int(datetime.datetime.fromisoformat("2026-03-08T19:00:00+00:00").timestamp())

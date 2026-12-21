@@ -37,6 +37,7 @@ function budgetLine(b, stoppedCode) {
   }
   if (day) text += ", resets " + day;
   if (Array.isArray(b.override) && b.override.length) text += " (an override is in force)";
+  if (b.codex) text += " · Codex launches " + (b.codex.used ?? "unavailable") + "/" + b.codex.limit;
   return text + " - own estimate, not an invoice";
 }
 // PURE-END

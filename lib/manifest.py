@@ -24,7 +24,7 @@ Subcommands
     add-repo <manifest> <json>       -- append a repo; refuses to write repos.yaml
     set-image-digest <manifest> <repo> <digest>
                                      -- pin a repo's image.digest; refuses to write repos.yaml
-    set-budget <manifest> <cost|runs> <amount> <actor> <reason> <expected>
+    set-budget <manifest> <cost|runs|codex> <amount> <actor> <reason> <expected>
                                      -- set the weekly ceiling (one line edit, comments kept);
                                         refuses to write repos.yaml; lib/budget.py
     show-budget <manifest>           -- the ceiling, any override, this week's spend (JSON)

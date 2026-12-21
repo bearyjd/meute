@@ -127,7 +127,7 @@ next_in_queue() {
     # A publish stage (PRP-004) runs no engine: nothing to probe, so it is
     # next -- and "" is not a key an associative array will take.
     if [[ -z "$engine" ]]; then printf '%s\n' "$key"; return 0; fi
-    [[ "$engine" != codex || -z "$CODEX_LIMIT_REASON" ]] || continue
+    [[ "$engine" != codex || -z "${CODEX_LIMIT_REASON:-}" ]] || continue
     # Once per engine per walk, as the runner probes once per engine per fire.
     if [[ -z "${quota[$engine]+set}" ]]; then
       quota[$engine]="$("${MEUTE_ROOT}/bin/quota.sh" --engine "$engine" 2>/dev/null)" || quota[$engine]="fail"

@@ -41,6 +41,10 @@ class BudgetEndpointTests(WebTestCase):
         resp, raw = self.request("GET", "/api/budget", **kw)
         return resp.status, json.loads(raw)
 
+    def test_codex_usage_is_visible_when_configured(self):
+        self.controller.budget.return_value = {**SHOWN, "codex": {"limit": 3, "used": 1}}
+        self.assertEqual(self.get()[1]["codex"], {"limit": 3, "used": 1})
+
     def test_returns_only_the_figures_the_line_shows(self):
         status, body = self.get()
         self.assertEqual(status, 200)
@@ -173,6 +177,9 @@ class BudgetLineJsTests(unittest.TestCase):
     @unittest.skipUnless(HAS_NODE, "node not installed")
     def test_the_line_for_each_ceiling(self):
         cost = {k: SHOWN[k] for k in ("effective", "override", "resets_at", "spent", "remaining")}
+        self.assertIn("Codex launches 0/3", self.line({**cost, "codex": {"limit": 3, "used": 0}}))
+        self.assertIn("Codex launches unavailable/3",
+                      self.line({**cost, "codex": {"limit": 3, "used": None}}))
         self.assertEqual(self.line(cost), "weekly ceiling $7.00, $2.50 spent, $4.50 left, resets Monday"
                                           " - own estimate, not an invoice")
         self.assertEqual(self.line({**cost, "override": ["weekly_cost_usd"]}),
