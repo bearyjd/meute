@@ -57,6 +57,7 @@ from report import ReportError  # noqa: E402
 
 sys.path.insert(0, HERE)
 import managed_web  # noqa: E402
+import repoctl  # noqa: E402
 import results  # noqa: E402
 import runctl  # noqa: E402
 
@@ -65,6 +66,7 @@ STATIC_TYPES = {
     "app.js": "text/javascript; charset=utf-8",
     "run.js": "text/javascript; charset=utf-8",
     "projects.js": "text/javascript; charset=utf-8",
+    "repos.js": "text/javascript; charset=utf-8",
     "budget.js": "text/javascript; charset=utf-8",
     "managed.js": "text/javascript; charset=utf-8",
     "style.css": "text/css; charset=utf-8",
@@ -324,6 +326,25 @@ def get_budget(h: "Handler", query: dict) -> None:
     h.send_json(200, line)
 
 
+def call_repos(h: "Handler", method: str, *args) -> None:
+    try:
+        h.send_json(200, getattr(h.server.repos, method)(*args))
+    except managed_web.CommandError as exc:
+        h.send_json(exc.status, {"ok": False, "error": exc.code, "message": str(exc)})
+
+
+def get_repos(h: "Handler", query: dict) -> None:
+    call_repos(h, "view")
+
+
+def post_repos(h: "Handler", query: dict) -> None:
+    call_repos(h, "apply", h.read_json(ENQUEUE_BODY), WEB_OPERATOR)
+
+
+def post_review(h: "Handler", query: dict) -> None:
+    call_repos(h, "review", h.read_json(), WEB_OPERATOR)
+
+
 MANAGED_PATH = "/api/v1/managed/"
 
 
@@ -349,6 +370,9 @@ MANAGED_ROUTES = {
     ("POST", "reconcile"): "reconcile",
     ("GET", "budget"): "read",
     ("POST", "budget"): "budget",
+    ("GET", "repos"): "read",
+    ("POST", "repos"): "repos",
+    ("POST", "review"): "start",
 }
 
 BUDGET_FIELDS = {"kind", "amount", "expect", "reason"}
@@ -406,6 +430,15 @@ def managed_request(h: "Handler", method: str, name: str, query: dict) -> None:
                                      "capabilities": list(managed_web.CAPABILITIES)})
         if name == "budget":
             return managed_budget(h, method, operator)
+        if name == "repos":
+            if method == "POST":
+                return h.send_json(200, h.server.repos.apply(h.read_json(ENQUEUE_BODY), budget_actor(operator)))
+            view = h.server.repos.view()
+            # Ids are all a remote client needs: no path of this host leaves it.
+            return h.send_json(200, {**view, "repos": [
+                {key: value for key, value in row.items() if key != "path"} for row in view["repos"]]})
+        if name == "review":
+            return h.send_json(202, h.server.repos.review(h.read_json(), operator))
         if name == "inbox":
             return get_inbox(h, query)
         if name == "finding":
@@ -475,6 +508,9 @@ ROUTES = {
     ("POST", "/api/run/stop"): post_run_stop,
     ("GET", "/api/run/status"): get_run_status,
     ("GET", "/api/budget"): get_budget,
+    ("GET", "/api/repos"): get_repos,
+    ("POST", "/api/repos"): post_repos,
+    ("POST", "/api/repos/review"): post_review,
 }
 
 
@@ -750,7 +786,7 @@ def owned_directory(path: Path, forbidden_bits: int) -> None:
 
 
 @contextmanager
-def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=None):
+def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=None, gh_account=None):
     if not hasattr(socket, "SO_PEERCRED"):
         raise ValueError("Paseo's private socket requires Linux peer credentials")
     state = Path(root).resolve() / "state"
@@ -792,6 +828,7 @@ def make_paseo_server(root, credentials, *, inbox_mod=inbox, managed_controller=
                 server.meute_root = str(Path(root).resolve())
                 server.managed_credentials = credentials
                 server.managed_controller = managed_controller or managed_web.Controller(root)
+                server.repos = repoctl.RepoController(server.meute_root, server.managed_controller, gh_account)
                 yield server
             finally:
                 try:
@@ -838,6 +875,7 @@ def make_server(host: str, port: int, inbox_mod=inbox, run_mod=None, *, finding=
     server.managed_credentials = managed_credentials
     server.managed_controller = managed_controller or managed_web.Controller(server.meute_root)
     server.run_mod = run_mod if run_mod is not None else runctl.RunController(server.meute_root, gh_account=gh_account)
+    server.repos = repoctl.RepoController(server.meute_root, server.managed_controller, gh_account)
     server.budget_lock = threading.Lock()
     server.budget_cache = (0.0, None)  # (monotonic time, the line the page shows)
     return server, server.token
@@ -850,8 +888,9 @@ def main() -> None:
     ap.add_argument("--fleet-finding", metavar="REPO/REPORT#N",
                     help="serve the managed read-only Fleet page for this finding")
     ap.add_argument("--gh-account", metavar="LOGIN",
-                    help="list this GitHub login's repositories in the Run tab's project "
-                         "selector (never the active gh login)")
+                    help="list this GitHub login's repositories in the Repos tab and the Run "
+                         "tab's project selector (never the active gh login); without it the "
+                         "Repos tab uses the account the manifest names")
     ap.add_argument("--managed-credentials", metavar="FILE",
                     help="enable managed-run operator controls on 127.0.0.1")
     ap.add_argument("--paseo-managed-credentials", metavar="FILE",
@@ -874,7 +913,7 @@ def main() -> None:
             credentials = managed_web.load_credentials(args.paseo_managed_credentials)
             if args.distinct_from:
                 managed_web.require_distinct(credentials, args.distinct_from)
-            with make_paseo_server(ROOT, credentials) as server:
+            with make_paseo_server(ROOT, credentials, gh_account=args.gh_account) as server:
                 print(f"meute Paseo managed API on {server.server_address}", flush=True)
                 recovery = managed_web.RecoveryLoop(server.managed_controller).start()
                 try:

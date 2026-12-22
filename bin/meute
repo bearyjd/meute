@@ -82,7 +82,7 @@
 #                                 no run, no queue entry, and the scheduler never reads it
 #   managed-run <start|stop|list|status|reconcile|recover>
 #                                 local managed host-run prototype, with JSON results
-#   managed-token create --operator N --scopes read,start,stop,reconcile,budget --credentials FILE [--plaintext-file F]
+#   managed-token create --operator N --scopes read,start,stop,reconcile,budget,repos --credentials FILE [--plaintext-file F]
 #   managed-token check --browser FILE --paseo FILE
 #                                 issue a managed API token (prints it once) / verify the
 #                                 browser and Paseo credential files share none
@@ -100,6 +100,11 @@
 #                                  the staged plan is drained, or a fire is declined;
 #                                  exits with that fire's status (lib/drain.sh).
 #                                  --source staged drains only the staged plan
+#   repos [--json] [--github]     which repos are in scope, off or not added, and how often each gets a run
+#   repos on|off NAME... | add PATH|OWNER/NAME | fit WEEKS [--apply] | review NAME|OWNER/NAME [--task T]
+#                                  change that (repos.local.yaml, comments kept; off keeps everything),
+#                                  or run one read-only report now; a GitHub repo needs no checkout of
+#                                  yours. meute repos --help
 #   discover [dir]                find git repos under dir (default ~/Documents/vibe-code)
 #                                  not yet configured, and interactively add the ones you pick
 #   plan [--enqueue [--append|--replace] [--only <repo>]... [--skip-invalid]] [--allow-web] [--json] [dir]
@@ -128,7 +133,7 @@
 # Anything this tool prints as an id can be passed straight back to it.
 #
 # This tool never invokes an engine and never pushes. It reads either manifest
-# but only ever WRITES repos.local.yaml (init, budget, discover, image bump) --
+# but only ever WRITES repos.local.yaml (init, budget, discover, repos, image bump) --
 # repos.yaml is the tracked, hand-commented schema doc, and `lib/manifest.py`'s
 # add-repo and set-image-digest both refuse to touch it.
 #
@@ -1026,6 +1031,7 @@ cmd_web() {
     [[ "$host" == "127.0.0.1" && "$port" == "8642" && -z "$fleet_finding$managed_credentials" ]] && (( ! insecure_public )) \
       || die "web: the private Paseo listener runs separately from the browser"
     local -a distinct_args=()
+    [[ -z "$gh_account" ]] || distinct_args+=(--gh-account "$gh_account")
     [[ -z "$distinct_from" ]] || distinct_args+=(--distinct-from "$distinct_from")
     exec python3 "${MEUTE_ROOT}/tui/webserver.py" --paseo-managed-credentials "$paseo_credentials" "${distinct_args[@]}"
   fi
@@ -1096,6 +1102,7 @@ main() {
     drain)    cmd_drain "$@" ;;
     scan)     cmd_scan "$@" ;;
     discover) cmd_discover "$@" ;;
+    repos)    exec python3 -B "${MEUTE_ROOT}/lib/repos_cli.py" --manifest "$MANIFEST" "$@" ;;
     plan)     cmd_plan "$@" ;;
     tui)      cmd_tui "$@" ;;
     web)      cmd_web "$@" ;;

@@ -253,8 +253,12 @@ def week_spend(log_path: str, include) -> float:
 
 def cmd_show_budget(args: list) -> int:
     """show-budget MANIFEST: one JSON line with the ceiling, any override, the week's spend."""
+    print(json.dumps(budget_view(args[0])))
+    return 0
+
+
+def budget_view(manifest: str) -> dict:
     from policy_override import now_epoch, resolve
-    manifest = args[0]
     data = load(manifest)
     root = repo_root(manifest)
     override_file = os.environ.get("POLICY_OVERRIDE_FILE") or os.path.join(root, "state", "policy-override")
@@ -284,5 +288,4 @@ def cmd_show_budget(args: list) -> int:
     if effective["kind"] == "cost":
         out["remaining_usd"] = round(max(float(effective["value"]) - spent, 0.0), 2)
         out["remaining"] = f"{out['remaining_usd']:.2f}"
-    print(json.dumps(out))
-    return 0
+    return out

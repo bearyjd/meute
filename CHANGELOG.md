@@ -12,6 +12,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## [Unreleased]
 
 ### Added
+- A repo picker: `meute repos`, a **Repos** tab in `meute web`, and `GET`/`POST /api/v1/managed/repos` with `POST /api/v1/managed/review` for the Paseo plugin. It shows what is in scope, how often each repo gets a run and what limits that, switches repos on and off, adds new ones, and fits the scope to a pace. New manifest keys: `enabled: false` rests a repo; `clone:` lets meute keep its own checkout of a GitHub repo. New managed token scope `repos`.
 - `meute init` creates a private starter manifest with optional guided setup, one weekly host review, limits and a systemd calendar. It never arms timers or overwrites an existing manifest.
 - `meute doctor --pilot` shows anonymous scope combinations and warns when no single Paseo credential can read, start and stop.
 - Optional `policy.weekly_codex_runs` limits Codex launch attempts independently of the fleet budget. Set it with `meute budget set --weekly-codex-runs N`. The Run tab, `meute budget show` and `meute status` display usage. Queue rotation can continue with Claude when Codex reaches the limit.

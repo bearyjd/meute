@@ -945,6 +945,38 @@ Browsers mark requests another site starts (an `<img>`, a no-cors fetch) with
 on every route, so a web page cannot make it run `meute plan` scans. A second
 `meute web` on a busy port exits with `meute web: port <p> is already in use`.
 
+## Choosing repos
+
+`meute repos`, the web page's **Repos** tab (`meute web`) and the Paseo plugin show the
+same list: every repo is **in scope**, **off** (configured, resting) or **not added**.
+
+```sh
+meute repos                          # the list, and how often each repo gets a run
+meute repos --github                 # also your GitHub repos that have no checkout here
+meute repos off old-app              # rest it; its settings and reports stay
+meute repos on old-app
+meute repos add ~/src/new-app --spec "What it is, in one line"
+meute repos add you/far-repo --spec "What it is"     # no checkout needed
+meute repos fit 2                    # which repos to keep for a run every 2 weeks
+meute repos fit 2 --apply
+meute repos review far-repo --task audit-security    # one report now
+```
+
+One timer fire runs one item. Adding repos therefore does not raise the weekly cost;
+it lengthens the wait for each repo. The list shows that wait, what a run has cost on
+average, and whether the timers or the weekly ceiling is the limit. `fit` keeps the
+most recently active repos that get a run within the weeks you name. It only
+suggests until you add `--apply`, and never adds a repo.
+
+For a GitHub repo with no checkout, meute keeps its own clone under
+`state/checkouts/` and refreshes it before each run. Listing GitHub repos needs
+`scan.account` or `meute web --gh-account LOGIN`. A review here is a report on the
+whole repo, not on a pull request. **Review now** in the page and plugin also needs
+managed starts enabled (`state/fleet-writes.enabled`).
+
+Changes go to `repos.local.yaml` only, keep your comments, leave a `.bak` and are
+logged in `state/scope-changes.log`. A Paseo token needs the `repos` scope to make them.
+
 ## Quota gates
 
 "Quota" is your plan's rolling 5-hour and weekly allowance, not a dollar budget.

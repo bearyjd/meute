@@ -20,13 +20,13 @@ import receipt_keys
 API_VERSION = 1
 # Optional routes a client can detect on GET session; a Meute without the field
 # has none of them. Additions only, never removals.
-CAPABILITIES = ("results",)
+CAPABILITIES = ("results", "repos")
 LIST_DEFAULT = 50
 LIST_MAX = 200
 # Stable error codes for responses that are not produced by a managed command.
 STATUS_CODES = {400: "bad-request", 401: "unauthorized", 403: "forbidden",
                 404: "not-found", 500: "internal-error", 503: "unavailable"}
-SCOPES = frozenset({"read", "start", "stop", "reconcile", "budget"})
+SCOPES = frozenset({"read", "start", "stop", "reconcile", "budget", "repos"})
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RUN_ID = re.compile(r"[0-9a-f]{32}")
