@@ -194,6 +194,8 @@ class Fleet:
         if project is None:
             return [f"{name} is not a repos: entry in the manifest"]
         listed, out = project.get("tasks") or [], []
+        if not manifest.in_scope(project):
+            out.append(f"switch {name} on again: `meute repos on {name}`")
         for task, wanted in ((PLANS.get(plan), bool(plan)), (BUILD_TASK, True)):
             if wanted and task not in self.tasks:
                 out.append(f"copy the {task} task from repos.yaml into the manifest's tasks: section")

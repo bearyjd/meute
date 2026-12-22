@@ -193,6 +193,12 @@ class Commands(Base):
         self.assertEqual(sorted(queue()), ["roadmap-build", "roadmap-features", "roadmap-plan"])
         self.assertEqual(queue("--no-roadmap"), [])
         self.assertEqual(queue("--ticket", "r/RM-1"), ["roadmap-build"])
+        self.change(lambda d: d["repos"][0].update(enabled=False))
+        self.assertEqual(queue("--ticket", "r/RM-1"), [], "a repo switched off rests its roadmap too")
+        self.assertEqual(queue("--ticket", "r/RM-1", "--off"), ["roadmap-build"])
+        self.assertEqual(queue("--no-roadmap", "--off"), [])
+        self.assertIn("meute repos on r", str(self.meute("status")["setup"]))
+        self.change(lambda d: d["repos"][0].pop("enabled"))
         subprocess.run([str(self.root / "bin" / "run.sh"), "weekly"], env=self.env, capture_output=True, timeout=120)
         self.assertEqual(self.engine_runs(), 0)
 

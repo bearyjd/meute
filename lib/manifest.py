@@ -508,6 +508,7 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
             if not isinstance(ticket, dict) or not ticket.get("id"):
                 raise ManifestError(f"{key}.{name}.tickets: every ticket needs an id")
             checked_ticket(f"{key}.{name}.tickets[{ticket['id']}]", ticket)
+        checked_scope_fields(key, name, project)
         if key == "triage":
             checked_triage_fields(name, project)
         if "account" in project:
@@ -525,6 +526,38 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
                 raise ManifestError(
                     f"{key}.{name}.worktree_files: {rel!r} must be a relative path inside the repo")
     return projects
+
+
+def checked_scope_fields(key: str, name: str, project: dict) -> None:
+    """`enabled:` (is this repo in scope?) and `clone:` (does meute keep the checkout?).
+
+    `enabled: false` keeps an entry, its tasks and its reports, and takes it out
+    of every slot; `meute repos` writes it. `clone:` marks a GitHub repository
+    with no checkout of the owner's: lib/checkout.py makes one under
+    state/checkouts/ and refreshes it before each run.
+    """
+    if "enabled" in project and not isinstance(project["enabled"], bool):
+        raise ManifestError(f"{key}.{name}.enabled: must be true or false")
+    if "clone" not in project:
+        return
+    where = f"{key}.{name}.clone"
+    clone = project["clone"]
+    if key != "repos":
+        raise ManifestError(f"{where}: allowed on a repos: entry only")
+    # The value is never echoed: a token may have been pasted in the wrong place.
+    if not isinstance(clone, dict) or set(clone) != {"account"} \
+            or not isinstance(clone["account"], str) or not LOGIN.fullmatch(clone["account"]):
+        raise ManifestError(f"{where}: must be a mapping with one key, account: <GitHub login>")
+    upstream = str(project.get("repo") or "")
+    if not UPSTREAM.fullmatch(upstream):
+        raise ManifestError(f"{key}.{name}.repo: required (owner/name) with clone:")
+    # lib/checkout.py fetches into this directory, so it may never be one of the owner's.
+    if not expand(str(project["path"])).endswith(f"/state/checkouts/{upstream}"):
+        raise ManifestError(f"{key}.{name}.path: must be <meute>/state/checkouts/{upstream} with clone:")
+
+
+def in_scope(project: dict) -> bool:
+    return project.get("enabled") is not False
 
 
 TRIAGE_FIELDS = ("name", "path", "spec", "tasks", "account", "runtime", "default_branch",
@@ -801,6 +834,10 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         **({"ticket_collect": task["collect"]} if task.get("collect") else {}),
         **({"account": project["account"]} if "account" in project else {}),
         **({"on_request": True} if task.get("on_request") else {}),
+        # Said only when it is not the default. build_queue keeps an off repo's
+        # entries (its stage rows and drafts still exist); cmd_queue drops them.
+        **({} if in_scope(project) else {"enabled": False}),
+        **({"clone": project["clone"]["account"]} if "clone" in project else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),
@@ -977,18 +1014,24 @@ def cmd_queue(args: list) -> int:
     manifest, slot = args[0], args[1]
     if slot not in VALID_SLOTS:
         raise ManifestError(f"unknown slot {slot!r} (expected one of {', '.join(VALID_SLOTS)})")
-    root = repo_root(manifest)
+    # --off: include repos switched off with `enabled: false`. For a run a person
+    # asked for by name, and for counting drafts that still exist.
     # A roadmap's ticket is run by its driver alone (lib/roadmap.py), one named ticket a
     # fire: `--ticket` is that fire, `--no-roadmap` every other one, so pausing the
-    # roadmap really stops it. With neither, the whole queue, for whoever only counts it.
-    only, timers = None, False
-    if args[2:3] == ["--ticket"] and len(args) == 4:
-        only = args[3]
-    elif args[2:] == ["--no-roadmap"]:
-        timers = True
-    elif args[2:]:
-        raise ManifestError("queue: expected --ticket REPO/ID or --no-roadmap")
+    # roadmap really stops it. With neither, both kinds, for whoever only counts them.
+    options = list(args[2:])
+    off = "--off" in options
+    if off:
+        options.remove("--off")
+    only, timers = None, options == ["--no-roadmap"]
+    if len(options) == 2 and options[0] == "--ticket":
+        only = options[1]
+    elif options and not timers:
+        raise ManifestError("queue: expected MANIFEST SLOT [--off] [--no-roadmap | --ticket REPO/ID]")
+    root = repo_root(manifest)
     for entry in build_queue(load(manifest), slot, root):
+        if not off and not entry.get("enabled", True):
+            continue
         if only is not None and f"{entry['repo']}/{entry['ticket_id']}" != only:
             continue
         if timers and (entry.get("roadmap") or entry.get("on_request")):
@@ -1032,6 +1075,7 @@ def cmd_list_repos(args: list) -> int:
                 "kind": key,
                 "name": project.get("name", ""),
                 "path": expand(str(project["path"])),
+                **({} if in_scope(project) else {"enabled": False}),
             }))
     return 0
 
@@ -1107,6 +1151,8 @@ from manifest_write import (  # noqa: E402
 )
 from policy_override import cmd_policy_check, cmd_policy_effective  # noqa: E402
 from budget import cmd_set_budget, cmd_show_budget  # noqa: E402
+from fleet_scope import cmd_show_scope  # noqa: E402
+from scope_write import cmd_set_scope  # noqa: E402
 
 
 COMMANDS = {
@@ -1129,6 +1175,8 @@ COMMANDS = {
     "set-image-digest": (cmd_set_image_digest, 3),
     "set-budget": (cmd_set_budget, 6),
     "show-budget": (cmd_show_budget, 1),
+    "show-scope": (cmd_show_scope, 1),
+    "set-scope": (cmd_set_scope, 4),
 }
 
 

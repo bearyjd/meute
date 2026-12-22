@@ -52,7 +52,8 @@ eligible() {
   { read -r key; read -r kind; read -r path; read -r tier; read -r engine; read -r stage_entry; } \
     < <(jq -r '.key, .kind, .path, .tier, .engine, .stage_entry' <<< "$entry")
 
-  if [[ ! -d "$path/.git" && ! -f "$path/.git" ]]; then
+  # An entry with clone: may have no checkout yet; run_entry makes it.
+  if [[ ! -d "$path/.git" && ! -f "$path/.git" ]] && ! jq -e '.clone' <<< "$entry" >/dev/null; then
     note "skipping ${key}: not a git repository at $path"
     # A staged path that is no longer a repository (an agent worktree torn
     # down after staging) can never be attempted; unmarked, it would hold the

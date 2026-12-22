@@ -422,6 +422,8 @@ repos: []
 #   spec: "Android app that shows which installed apps are talking to which hosts, on-device, no cloud."
 #   default_branch: main               # worktrees branch from here; omit to use current HEAD
 #   tasks: [audit-security, gen-tests, lint-sweep, dep-audit, conventions]
+#   enabled: false                     # switched off: keeps everything here, but no
+#                                      # timer picks it. `meute repos on|off NAME`
 #   file_budget: 20                    # optional per-repo override
 #   model: sonnet                      # optional per-repo override
 #   worktree_files: [local.properties] # gitignored build plumbing to copy into
@@ -459,6 +461,16 @@ repos: []
 #         Repro: start a capture, toggle airplane mode. Expected: capture stops
 #         cleanly and the wakelock is released. Fix belongs in CaptureService,
 #         not in the UI layer.
+
+# A repo with no checkout of yours. `meute repos add owner/name` writes this; meute
+# clones it into its own state/ and refreshes it before each run:
+# - name: far-repo
+#   repo: you/far-repo
+#   path: /ABSOLUTE/meute/state/checkouts/you/far-repo   # must be exactly this place
+#   clone: {account: you}              # the gh login that reads it
+#   default_branch: origin/HEAD
+#   spec: "What it is, in one line."
+#   tasks: [audit-security, architecture-review, suggest-features]
 
 # ---------------------------------------------------------------------------
 # Community track. Runs only when the personal track has left headroom under

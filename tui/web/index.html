@@ -14,6 +14,7 @@
     <button type="button" data-tab="findings" class="active">Findings</button>
     <button type="button" data-tab="drafts">Drafts</button>
     <button type="button" data-tab="reports">Reports</button>
+    <button type="button" data-tab="repos">Repos</button>
     <button type="button" data-tab="run">Run</button>
   </nav>
   <span id="status"></span>
@@ -66,11 +67,13 @@ do not bookmark or share it.</p></noscript>
       <th>repo</th><th>task</th><th>lens</th><th>date</th><th>state</th><th>findings</th><th>summary</th>
     </tr></thead><tbody></tbody></table>
   </section>
+  <section id="repos" class="tab" hidden></section>
   <section id="run" class="tab" hidden></section>
 </main>
 <script src="/static/app.js" defer></script>
 <script src="/static/run.js" defer></script>
 <script src="/static/projects.js" defer></script>
+<script src="/static/repos.js" defer></script>
 <script src="/static/budget.js" defer></script>
 <script src="/static/managed.js" defer></script>
 </body>

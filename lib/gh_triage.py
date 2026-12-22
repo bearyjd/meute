@@ -254,9 +254,10 @@ def identify(gh: Gh, account: str | None, *extra: str) -> str:
     return login
 
 
-def enumerate_repos(gh: Gh, cov: Coverage,
-                    account: str | None) -> tuple[str, list[str], dict[str, bool], str]:
-    """(login, owners, {owner/repo: private}, org list status)."""
+def enumerate_repos(gh: Gh, cov: Coverage, account: str | None, fields: str = "",
+                    details: dict | None = None) -> tuple[str, list[str], dict[str, bool], str]:
+    """(login, owners, {owner/repo: private}, org list status). With `fields`
+    (more --json names, comma separated) each repository's row goes in `details`."""
     login = identify(gh, account)
     orgs, org_status = [], "ok"
     try:
@@ -271,7 +272,8 @@ def enumerate_repos(gh: Gh, cov: Coverage,
         try:
             rows = cov.listed(gh.rows(
                 "repo", "list", owner, "--limit", str(LIMIT), "--no-archived", "--source",
-                "--json", "nameWithOwner,isPrivate"), f"repo list {owner}")
+                "--json", "nameWithOwner,isPrivate" + (f",{fields}" if fields else "")),
+                f"repo list {owner}")
         except GhError as exc:
             cov.unread.append(f"repo list {owner} ({exc})")
             continue
@@ -279,6 +281,8 @@ def enumerate_repos(gh: Gh, cov: Coverage,
             name = str(row.get("nameWithOwner", ""))
             if REPO_RE.fullmatch(name):
                 repos[name] = bool(row.get("isPrivate"))
+                if details is not None:
+                    details[name] = row
             else:
                 cov.unread.append(f"unusable repository name under {owner}")
     if not repos and cov.unread:

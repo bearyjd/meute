@@ -207,7 +207,7 @@ class ManagedRouteTests(Root):
             try:
                 status, session = self.get(address, "/api/v1/managed/session")
                 self.assertEqual((status, session["api_version"], session["capabilities"]),
-                                 (200, 1, ["results"]))
+                                 (200, 1, ["results", "repos"]))
                 self.assertEqual(self.get(address, "/api/v1/managed/results"), (200, EXPECTED))
                 self.assertEqual(len(self.get(address, "/api/v1/managed/results?limit=1")[1]["results"]), 1)
                 for bad in ("limit=0", "limit=201", "limit=x", "limit=1&limit=2", "limit="):

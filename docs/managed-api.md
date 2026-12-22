@@ -16,7 +16,7 @@ operations and the API reference.
   Anything else that runs as that user can read the credentials file and the
   database and is not defended against.
 - **Token scopes are shared.** Whoever can call the Paseo plugin uses that
-  token's scopes (`read`, `start`, `stop`, `reconcile`, `budget`). Issue the plugin the
+  token's scopes (`read`, `start`, `stop`, `reconcile`, `budget`, `repos`). Issue the plugin the
   narrowest scopes it needs; do not hand `reconcile` to a client that should
   only watch.
 - **Separate tokens per listener.** The browser listener
@@ -71,9 +71,11 @@ JSON array:
 ```
 
 `operator` matches `[A-Za-z0-9._@:-]{1,64}` and is recorded on every receipt;
-`scopes` is a non-empty subset of `read`, `start`, `stop`, `reconcile`, `budget`.
+`scopes` is a non-empty subset of `read`, `start`, `stop`, `reconcile`, `budget`, `repos`.
 `budget` lets the holder change the permanent weekly ceiling (see below); it is
-never implied by the other scopes and is the only scope that edits the manifest.
+never implied by the other scopes. `repos` lets the holder switch repos in and out
+of the scope and add new ones (see [Repos](#repos)); nothing else implies it. These
+two are the only scopes that edit the manifest.
 
 The plugin file is `{"token": "..."}`; clients send
 `Authorization: Bearer <token>`, with `Host: localhost` over the socket.
@@ -192,6 +194,9 @@ know: new fields can be added to any object without a version bump (the
 | `POST reconcile` | `reconcile` | `{"run_id", "request_key"}` | 200 run |
 | `GET budget` | `read` | none | 200 `{"manifest", "effective", "override", "week", "spent", "remaining"}` |
 | `POST budget` | `budget` | `{"kind": "cost"\|"runs", "amount", "expect"?, "reason"?}` | 200 `{"ok", "changed", "old", "new"}` |
+| `GET repos` | `read` | none | 200 scope document (see [Repos](#repos)); needs the `repos` capability |
+| `POST repos` | `repos` | `{"expect", "enable"?, "disable"?, "add"?}` | 200 `{"ok", "changed", "enabled", "disabled", "added", "revision"}` |
+| `POST review` | `start` | `{"name", "task", "request_key"}` | 202 run |
 | `GET inbox`, `GET finding` | `read` | as the browser inbox | 200 |
 | `GET results?limit=N` | `read` | `limit`: 1 to 200, default 50 | 200 results document (see [Results](#results)); needs the `results` capability |
 
@@ -282,6 +287,25 @@ gated by `state/fleet-writes.enabled`: the `budget` scope is the owner's grant.
 A temporary override (`meute policy set --for`) still wins while it lasts and is
 reported in `override`.
 
+### Repos
+
+`GET repos` returns `revision`, `writable`, `running`, `capacity`, `github` and
+`repos`. Each repo has an `id`, a `state` (`on`, `off`, or `new` for one that is
+not in the manifest) and the facts the picker shows. Host paths are left out. The
+GitHub list is read in the background and kept for five minutes: while
+`github.loading` is true, ask again.
+
+`POST repos` is a compare-and-set on `revision` (`scope-changed` when it moved).
+`enable` and `disable` take names. `add` takes `{"id", "spec"}` for a `new` row, or
+`{"github": "owner/name", "spec"}`, with `"enabled": false` to add it switched off.
+A client can never send a path or an account. The edit touches only the lines of
+the repos named, keeps comments, leaves a `.bak`, and is recorded as
+`paseo:<operator>` in `state/scope-changes.log`. It takes effect at the next run and
+is not gated by `state/fleet-writes.enabled`: the `repos` scope is the owner's grant.
+
+`POST review` stages and starts one read-only report on a configured repo, on or
+off. It passes every gate `start` does, including `state/fleet-writes.enabled`.
+
 ### Errors
 
 Every non-2xx response is `{"ok": false, "error": "<code>", "message": "..."}`.
@@ -307,6 +331,13 @@ for humans. A test (`tests/test_webserver_managed.py`) fixes this list.
 | 409 | `budget-changed` | `budget`: `expect` no longer matches the manifest |
 | 409 | `budget-unwritable` | `budget`: only the tracked `repos.yaml` exists |
 | 400 | `budget-refused` | `budget`: the amount or the manifest was refused (message says why) |
+| 409 | `scope-changed` | `repos`: `expect` no longer matches the manifest |
+| 409 | `scope-unwritable` | `repos`: only the tracked `repos.yaml` exists |
+| 400 | `scope-refused` | `repos`: the change was refused and nothing was written (message says why) |
+| 503 | `scope-unreadable` | `repos`: the manifest could not be read |
+| 409 | `github-off` | `repos`: no GitHub account is configured |
+| 404 | `repo-not-found` | `repos`, `review`: no such repo, or the account cannot read it |
+| 400 | `task-refused` | `review`: not a read-only report task |
 | 409 | `run-not-unconfirmed` | `reconcile`: the run is not `unconfirmed` |
 | 409 | `reconciliation-evidence-unavailable` | `reconcile`: drain could not be verified |
 | 500 | `internal-error` | unexpected server error (all routes) |
