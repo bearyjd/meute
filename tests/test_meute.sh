@@ -4015,7 +4015,8 @@ test_web_invariants() {
   for f in "$REPO/tui/webserver.py" "$REPO/tui/runctl.py" "$REPO/tui/runprogress.py" \
            "$REPO/lib/inbox.py" "$REPO/lib/report.py" "$REPO/lib/finding_status.py" \
            "$REPO/lib/receipt_keys.py" "$REPO/lib/decisions.py" "$REPO/lib/results.py" \
-           "$REPO/tui/managed_web.py" "$REPO/tui/managed_token.py"; do
+           "$REPO/tui/managed_web.py" "$REPO/tui/managed_token.py" \
+           "$REPO/tui/repoctl.py" "$REPO/lib/gh_origin.py"; do
     bad="$(python3 - "$f" <<'PY2'
 import ast, sys
 std = sys.stdlib_module_names
@@ -4024,8 +4025,10 @@ std = sys.stdlib_module_names
 # decisions is the durable resolve/dismiss transaction POST /api/act runs;
 # managed_web holds the managed-run credentials and token tool the web server mounts;
 # redact is stdlib-only and cleans the finding body `meute promote` copies into a ticket;
-# results is the stdlib-only read-only ticket view behind GET results
-siblings = {"inbox", "report", "finding_status", "receipt_keys", "decisions", "runctl", "runprogress", "managed_web", "redact", "results"}
+# results is the stdlib-only read-only ticket view behind GET results;
+# repoctl and gh_origin are the repo picker and the origin matching, checked here too
+siblings = {"inbox", "report", "finding_status", "receipt_keys", "decisions", "runctl", "runprogress", "managed_web", "redact", "results",
+            "repoctl", "gh_origin"}
 tree = ast.parse(open(sys.argv[1]).read())
 bad = []
 for n in ast.walk(tree):

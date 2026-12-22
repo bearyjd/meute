@@ -340,13 +340,15 @@ main() {
       PLAN_MODE=1
     fi
   fi
+  # A repo named on the command line runs even while it is switched off.
+  local -a queue_scope=(); [[ -z "$FORCE_REPO" ]] || queue_scope=( --off )
   if [[ "$SOURCE" == staged ]]; then
     plan_queue_unlock
     (( PLAN_MODE )) || skip no-queue "no staged plan entries for slot ${SLOT}"
   elif [[ -n "$MANAGED_SELECTION_DIR" ]]; then
     cat "${MANAGED_SELECTION_DIR}/entry.json" > "$queue_file" || die "managed selection entry is unavailable"
   elif (( ! PLAN_MODE )); then
-    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" > "$queue_file" || die "queue build failed"
+    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" "${queue_scope[@]}" > "$queue_file" || die "queue build failed"
   fi
   # A managed selection already contains the force-selected entry. Fleet-wide
   # scope accounting is only used for the eligibility of unforced queue entries.
@@ -380,7 +382,7 @@ main() {
     note "no eligible staged plan item for slot ${SLOT}; falling back to the manifest queue"
     plan_queue_locked retire_completed_plan
     PLAN_MODE=0
-    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" > "$queue_file" || die "queue build failed"
+    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" "${queue_scope[@]}" > "$queue_file" || die "queue build failed"
     load_queue "$queue_file"
     select_entry || true
     entry="$SELECTED"
@@ -447,6 +449,18 @@ run_entry() {
     local -x GIT_NO_REPLACE_OBJECTS=1
   fi
   engine="${ENGINE_OVERRIDE:-$(jq -r '.engine' <<< "$entry")}"
+  # A GitHub repository meute keeps the checkout of: clone or refresh it first,
+  # so the run reads what is on GitHub now and never a stale copy.
+  local clone_account; clone_account="$(jq -r '.clone // ""' <<< "$entry")"
+  if [[ -n "$clone_account" ]]; then
+    if (( DRY_RUN )); then
+      [[ -d "$REPO_PATH/.git" ]] || { note "dry run: ${key} would first clone $(jq -r '.upstream' <<< "$entry")"; exit 0; }
+    else
+      python3 -B "${MEUTE_ROOT}/lib/checkout.py" --root "$MEUTE_ROOT" --account "$clone_account" \
+          --repo "$(jq -r '.upstream' <<< "$entry")" --path "$REPO_PATH" 9>&- \
+        || abort_entry "$entry" "checkout-failed"
+    fi
+  fi
   local kind; kind="$(jq -r '.kind' <<< "$entry")"
   local collect; collect="$(jq -r '.collect // ""' <<< "$entry")"
   # A pinned run's token must not reach the engine by another door: the same

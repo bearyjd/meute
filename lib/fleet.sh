@@ -136,11 +136,12 @@ fleet_load_policy() {
 }
 
 # Tier-3 accounting spans both slots, so gather the whole fleet, not one slot.
+# --off: a repo switched off still holds the drafts it already has.
 fleet_load_scope() {
   local all_file
   all_file="$(mktemp)"
-  python3 "$MANIFEST_PY" queue "$MANIFEST" daily  >  "$all_file" || { rm -f "$all_file"; return 1; }
-  python3 "$MANIFEST_PY" queue "$MANIFEST" weekly >> "$all_file" || { rm -f "$all_file"; return 1; }
+  python3 "$MANIFEST_PY" queue "$MANIFEST" daily --off  >  "$all_file" || { rm -f "$all_file"; return 1; }
+  python3 "$MANIFEST_PY" queue "$MANIFEST" weekly --off >> "$all_file" || { rm -f "$all_file"; return 1; }
   TIER3_TASKS="$(jq -rs 'map(select(.tier == "tier3") | .task) | unique | .[]' "$all_file")"
   REPO_PATHS="$(jq -rs 'map(.path) | unique | .[]' "$all_file")"
   rm -f "$all_file"
