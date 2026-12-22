@@ -340,13 +340,18 @@ main() {
       PLAN_MODE=1
     fi
   fi
+  # MEUTE_ONLY_TICKET=<repo>/<ticket>, set by the roadmap driver, narrows without forcing.
+  # The roadmap's own tasks are left out of every other fire that does not name one.
+  local -a queue_scope=(--no-roadmap)
+  [[ -z "$FORCE_TASK" ]] || queue_scope=()
+  [[ -z "${MEUTE_ONLY_TICKET:-}" ]] || queue_scope=(--ticket "$MEUTE_ONLY_TICKET")
   if [[ "$SOURCE" == staged ]]; then
     plan_queue_unlock
     (( PLAN_MODE )) || skip no-queue "no staged plan entries for slot ${SLOT}"
   elif [[ -n "$MANAGED_SELECTION_DIR" ]]; then
     cat "${MANAGED_SELECTION_DIR}/entry.json" > "$queue_file" || die "managed selection entry is unavailable"
   elif (( ! PLAN_MODE )); then
-    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" > "$queue_file" || die "queue build failed"
+    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" "${queue_scope[@]}" > "$queue_file" || die "queue build failed"
   fi
   # A managed selection already contains the force-selected entry. Fleet-wide
   # scope accounting is only used for the eligibility of unforced queue entries.
@@ -380,7 +385,7 @@ main() {
     note "no eligible staged plan item for slot ${SLOT}; falling back to the manifest queue"
     plan_queue_locked retire_completed_plan
     PLAN_MODE=0
-    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" > "$queue_file" || die "queue build failed"
+    python3 "$MANIFEST_PY" queue "$MANIFEST" "$SLOT" "${queue_scope[@]}" > "$queue_file" || die "queue build failed"
     load_queue "$queue_file"
     select_entry || true
     entry="$SELECTED"
@@ -555,9 +560,13 @@ run_entry() {
     BRANCH="$(jq -r '.branch' <<< "$entry")"
     report_rel="reports/${repo}/${task}-${STAGE}-${DATE}.md"
   else
-    BRANCH="${BRANCH_PREFIX}/${task}-${DATE}"
+    # A roadmap item's branch carries its ticket: the driver deletes a merged draft, and
+    # the next one that day must not take the name its pull request still has on GitHub.
+    local branch_stem="${BRANCH_PREFIX}/${task}-${DATE}"
+    [[ -z "$(jq -r '.roadmap // ""' <<< "$entry")" ]] || branch_stem+="-$(jq -r '.ticket_id' <<< "$entry")"
+    BRANCH="$branch_stem"
     while git -C "$REPO_PATH" rev-parse --verify -q "$BRANCH" >/dev/null 2>&1; do
-      BRANCH="${BRANCH_PREFIX}/${task}-${DATE}.${suffix}"; suffix=$(( suffix + 1 ))
+      BRANCH="${branch_stem}.${suffix}"; suffix=$(( suffix + 1 ))
     done
     report_rel="reports/${repo}/${task}-${DATE}.md"
   fi
@@ -695,6 +704,13 @@ run_entry() {
     "ISSUE_CONTENT=${issue_content}" "FINDINGS=${stage_findings}" \
     > "$prompt_file" || die "prompt render failed for ${template}"
   [[ -z "$stage_appendix" ]] || cat -- "$stage_appendix" >> "$prompt_file"
+  # What the roadmap already holds, delivered and skipped items too, so a planning run
+  # does not propose it again.
+  if [[ "$(jq -r '.on_request // false' <<< "$entry")" == true && -f "${STATE_DIR}/roadmap.json" ]]; then
+    { printf '\n## Already on the Meute roadmap (do not propose these again)\n\n'
+      jq -r --arg repo "$repo" '.items[] | select(.repo == $repo) | "- \(.title) (\(.state))"' "${STATE_DIR}/roadmap.json"
+    } >> "$prompt_file" || die "state/roadmap.json could not be read"
+  fi
   if [[ -n "$audit_claims" ]]; then
     {
       printf '\n## Operator claim list\n\n```json\n'

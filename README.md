@@ -1336,6 +1336,9 @@ stage of a host repo with both `review: true` and `push: true`.
 | `audit-security` | 2 | daily/weekly | security audit through one rotating lens |
 | `audit-intent` | 2 | weekly | compares documented product claims with evidence at the audited commit, by explicit enrollment |
 | `draft-ticket` | 3 | weekly | fixes a `specced: true` ticket, reproduction first |
+| `roadmap-plan` | 2 | on request | turns a repo's own roadmap into items you approve; only `meute roadmap plan` runs it |
+| `roadmap-features` | 2 | on request | researches comparable products on the web and proposes new features; only `meute roadmap discover` runs it |
+| `roadmap-build` | 3 | roadmap | builds one approved roadmap item, acceptance test first; only the roadmap's driver runs it |
 | `scout` / `reproduce` / `draft` | community | weekly | the contribution pipeline |
 
 Each maintenance task has a condition under which the right answer is to change
@@ -1622,6 +1625,71 @@ The reason is narrow and worth stating: PyYAML cannot round-trip a file without
 destroying its comments, and `repos.yaml` is mostly hand-written documentation.
 Rather than take a dependency so a machine can rewrite hand-curated config,
 machine-written state gets its own file. `repos.yaml` is yours alone.
+
+## Delivering a roadmap
+
+`meute roadmap` takes a list of items and delivers them one after another: build, review by the other engine, fixes, a
+second review, a draft pull request. When you merge it, the items that waited for it start. **You approve every item before it
+is built, and only you merge.**
+
+> Tested against stub engines, a stub `gh` and a local remote. It has not run with real engines or against GitHub yet: start
+> with one small item in a repo that does not matter.
+
+**1. Set up the repo** in `repos.local.yaml`. Copy the `roadmap-plan`, `roadmap-features` and `roadmap-build` tasks from `repos.yaml` if your
+manifest does not have them. `meute roadmap` names whatever is still missing.
+
+```yaml
+repos:
+  - name: my-app
+    path: ~/code/my-app
+    spec: what it is, in a line
+    repo: me/my-app            # with push: where the draft PR goes
+    default_branch: main
+    review: true               # required: nothing is delivered unreviewed
+    push: true                 # false: you get a reviewed local branch, and merge it yourself
+    tasks: [roadmap-plan, roadmap-features, roadmap-build]
+```
+
+Publishing also needs the token file described under `push:`; reviewing needs both engines to have a [quota source](#quota-gates).
+
+**2. Fill it.** Any of these only proposes items:
+
+```sh
+meute roadmap plan my-app                 # an engine reads the repo's own roadmap and splits it up
+meute roadmap discover my-app             # an engine researches comparable products and proposes new features
+meute roadmap import my-app TODO.md       # the open `- [ ]` lines; indented lines under one are its details
+meute roadmap add my-app --title "Export as CSV" --spec "Add --csv to report. Done when: a test reads it back."
+```
+
+`discover` uses the manifest's default engine; set `engine: codex` on the `roadmap-features` task to have Codex do it with live
+web search. It reads strangers' web pages, so treat its proposals as such: read an item before you approve it. Items already on the
+roadmap, skipped ones included, are shown to the engine so that it does not propose them again.
+
+**3. Approve and start.**
+
+```sh
+meute roadmap                             # read them
+meute roadmap approve R-1 R-2             # or --all; `edit` changes one, `skip` leaves it out
+meute roadmap install                     # once: the systemd user service that does the work
+meute roadmap start                       # and later: pause (finish this step) or stop (end it now)
+```
+
+Without systemd, run `meute roadmap run` in a terminal: it works until something needs you or more quota.
+
+What to expect:
+
+- **The usual limits hold.** Every step is an ordinary unforced `bin/run.sh` fire for that one ticket, so `meute pause`, the
+  weekly ceiling, the quota floor, the load check and `tier3_max_in_flight` all apply. When one says no, the roadmap waits,
+  shows why, and tries again within 10 minutes. The daily and weekly timers never pick up a roadmap item.
+- **An item waits for you** when it is proposed, blocked, or ready to merge. Others that do not depend on it go on. Up to
+  `tier3_max_in_flight` drafts (blocked ones included, until you delete their branch) can wait at once.
+- **`retry`** builds a blocked item again on a new branch and tells the builder why the last attempt failed. If only publishing
+  failed, only publishing is repeated.
+- **A merge counts once your local base branch has it,** because that is what the next item is built on. Pull it yourself, or
+  use `start --sync on` to let Meute fast-forward the base branch when the checkout is clean.
+- **The merged draft's local branch is deleted,** if it is still at the reviewed commit. Branches on GitHub are left alone.
+
+The state is in `state/roadmap.json`. The Meute Fleet plugin for Paseo shows and controls the same roadmap through these commands.
 
 ## Adding a task
 

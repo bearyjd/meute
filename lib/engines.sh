@@ -206,6 +206,8 @@ engine_argv_codex() {
   local sandbox; sandbox="$(codex_sandbox "$runtime" "${WRITES_CODE:-0}")"
   ENGINE_ARGV=( codex exec --json -o "$last_message" -s "$sandbox"
                 -c approval_policy="never" --cd "$workdir" --skip-git-repo-check )
+  # Codex ignores the tier's tool list, so a tier that grants the web says it here.
+  [[ ",${TOOLS:-}," != *,WebSearch,* ]] || ENGINE_ARGV+=( -c web_search="live" )
   [[ -n "${MEUTE_CODEX_MODEL:-}" ]] && ENGINE_ARGV+=( -m "${MEUTE_CODEX_MODEL}" )
   return 0
 }

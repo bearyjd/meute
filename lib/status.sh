@@ -96,7 +96,7 @@ next_for_slot() {
     fi
   fi
   key="$(next_in_queue "cursor.${slot}" manifest \
-           < <(python3 "$MANIFEST_PY" queue "$MANIFEST" "$slot" 2>/dev/null || true))"
+           < <(python3 "$MANIFEST_PY" queue "$MANIFEST" "$slot" --no-roadmap 2>/dev/null || true))"
   printf '%s\n' "${key:--}"
 }
 

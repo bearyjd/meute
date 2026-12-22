@@ -1,5 +1,7 @@
 # Roadmap
 
+What to build next, in order: [FEATURE-ROADMAP.md](FEATURE-ROADMAP.md). This file is the status of what exists.
+
 Status of Meute as of `main` at `be54589`.
 There are no tagged releases; see [CHANGELOG.md](../CHANGELOG.md) for what is
 done and when. Every item below names its source.

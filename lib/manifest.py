@@ -435,6 +435,8 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
                 raise ManifestError(f"tasks.{name}.slots: unknown slot {slot!r}")
         if not isinstance(task.get("portfolio", True), bool):
             raise ManifestError(f"tasks.{name}.portfolio: must be true or false")
+        if not isinstance(task.get("on_request", False), bool):
+            raise ManifestError(f"tasks.{name}.on_request: must be true or false")
         if "network" in task:
             raise ManifestError(f"tasks.{name}.network: network is a tier key only")
         if "review" in task:
@@ -798,6 +800,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         **({"collect": tier["collect"]} if tier.get("collect") else {}),
         **({"ticket_collect": task["collect"]} if task.get("collect") else {}),
         **({"account": project["account"]} if "account" in project else {}),
+        **({"on_request": True} if task.get("on_request") else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),
@@ -975,7 +978,21 @@ def cmd_queue(args: list) -> int:
     if slot not in VALID_SLOTS:
         raise ManifestError(f"unknown slot {slot!r} (expected one of {', '.join(VALID_SLOTS)})")
     root = repo_root(manifest)
+    # A roadmap's ticket is run by its driver alone (lib/roadmap.py), one named ticket a
+    # fire: `--ticket` is that fire, `--no-roadmap` every other one, so pausing the
+    # roadmap really stops it. With neither, the whole queue, for whoever only counts it.
+    only, timers = None, False
+    if args[2:3] == ["--ticket"] and len(args) == 4:
+        only = args[3]
+    elif args[2:] == ["--no-roadmap"]:
+        timers = True
+    elif args[2:]:
+        raise ManifestError("queue: expected --ticket REPO/ID or --no-roadmap")
     for entry in build_queue(load(manifest), slot, root):
+        if only is not None and f"{entry['repo']}/{entry['ticket_id']}" != only:
+            continue
+        if timers and (entry.get("roadmap") or entry.get("on_request")):
+            continue
         print(json.dumps(entry))
     return 0
 
