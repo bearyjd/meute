@@ -290,6 +290,32 @@ tasks:
     requires_specced_ticket: true
     model: opus            # changing production code unattended — use the best model
 
+  # `meute roadmap` only. Plans a repo's roadmap into items a human approves, and
+  # builds the approved ones. The timers never run any of these: no rotation picks a
+  # plan, and a roadmap ticket is run by the roadmap's own driver.
+  roadmap-plan:
+    tier: tier2
+    template: tasks/roadmap-plan.md
+    slots: [weekly]
+    on_request: true
+    model: opus
+  # Researches comparable products on the web and proposes new features. With
+  # `engine: codex` it uses Codex's live web search; note that Codex can also run
+  # read-only shell commands in that session, which claude cannot on this tier.
+  roadmap-features:
+    tier: tier2-web
+    template: tasks/roadmap-features.md
+    slots: [weekly]
+    on_request: true
+    timeout_seconds: 3600
+    model: opus
+  roadmap-build:
+    tier: tier3
+    template: tasks/roadmap-build.md
+    slots: [weekly]
+    requires_specced_ticket: true
+    model: opus
+
   # ---- tier 1: self-verifying maintenance --------------------------------
   lint-sweep:
     tier: tier1

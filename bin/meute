@@ -53,6 +53,15 @@
 #                                 changed since REV, answered with the same receipt on a
 #                                 retry of K (see `findings --json` for each revision)
 #   branches                      tier-3 drafts currently in flight
+#   roadmap [status]              deliver a list of items, one after another, from approval to draft PR
+#     plan REPO | discover REPO | import REPO FILE | add REPO --title T --spec S [--after R-1]
+#                                 propose items: read from the repo's roadmap by an engine, new
+#                                 features an engine researched, `- [ ]` lines, or typed. Nothing is built before it is approved
+#     approve R-1... | --all      also: edit, skip, retry, restore
+#     start [--sync on] | pause | stop
+#                                 work through them; finish the step, then wait; end the step now
+#     install | uninstall         the systemd user service that does the work (or: roadmap run).
+#                                 Every command takes --json (lib/roadmap.py)
 #   results [--json] [--limit N]  where each tier-3 ticket stands: stage, review verdict, reviewed head,
 #                                  branch, draft PR and its last checks snapshot. Read-only, no gh, no model
 #   prs [--refresh]               the draft PRs meute opened (state/prs); --refresh asks
@@ -1063,6 +1072,15 @@ cmd_web() {
   exec python3 "${MEUTE_ROOT}/tui/webserver.py" --host "$host" --port "$port" "${managed_args[@]}"
 }
 
+# lib/roadmap.py does everything except the units, which lib/timers.sh writes.
+cmd_roadmap() {
+  case "${1:-}" in
+    install)   shift; timers_install_roadmap "$@" ;;
+    uninstall) shift; timers_uninstall_roadmap "$@" ;;
+    *) exec python3 -B "${MEUTE_ROOT}/lib/roadmap.py" --root "$MEUTE_ROOT" --manifest "$MANIFEST" "$@" ;;
+  esac
+}
+
 main() {
   local command="${1:-help}"; shift || true
   command -v jq >/dev/null || die "jq is required"
@@ -1083,6 +1101,7 @@ main() {
     readiness) exec python3 -B "${MEUTE_ROOT}/lib/readiness.py" "$MANIFEST" "$@" ;;
     findings) cmd_findings "$@" ;;
     pressure) exec python3 -B "${MEUTE_ROOT}/lib/pressure.py" "$@" ;;
+    roadmap)  cmd_roadmap "$@" ;;
     results)  exec python3 -B "${MEUTE_ROOT}/lib/results.py" --root "$MEUTE_ROOT" "$@" ;;
     show)     cmd_show "$@" ;;
     promote)  cmd_promote "$@" ;;

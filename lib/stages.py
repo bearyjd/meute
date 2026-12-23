@@ -62,6 +62,9 @@ OTHER_ENGINE = {"claude": "codex", "codex": "claude"}
 # The tier a review stage runs on (PRP-004 s4.4). Not a task's tier: no task
 # names it, the queue builder puts a ticket there itself.
 REVIEW_TIER = "tier3-review"
+# The build task of a roadmap's items (lib/roadmap.py): a feature is built from an
+# acceptance test, where draft-ticket stops unless it can reproduce a defect.
+ROADMAP_TASK = "roadmap-build"
 # Publish runs no engine and gets no tier, but git push and gh need the egress
 # proxy: s4.4 pins it, whatever network the build tier was allowed.
 PUBLISH_NETWORK = "proxied"
@@ -184,13 +187,17 @@ def expand_tickets(entry: dict, project: dict, stages: dict, tiers: dict,
     for ticket in project.get("tickets") or []:
         if bool(ticket.get("specced")) is not want_specced:
             continue
+        # A roadmap item goes to the task written for one, and nothing else does.
+        if want_specced and bool(ticket.get("roadmap")) is not (entry["task"] == ROADMAP_TASK):
+            continue
         ticket_id = str(ticket["id"])
         item = {**entry,
                 "ticket_id": ticket_id,
                 "ticket_title": ticket.get("title", ""),
                 "ticket_notes": ticket.get("notes", ""),
                 "key": f"{entry['repo']}/{entry['task']}/{ticket_id}",
-                "engine": ticket.get("engine") or entry["engine"]}
+                "engine": ticket.get("engine") or entry["engine"],
+                **({"roadmap": str(ticket["roadmap"])} if ticket.get("roadmap") else {})}
         row = stages.get(f"{entry['repo']}/{ticket_id}") if want_specced else None
         if row and row["legacy"]:
             # Five-column row, no reviewed_head: neither a stage nor a fresh

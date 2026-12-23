@@ -194,6 +194,16 @@ class ViewTests(Fleet):
         self.assertEqual(rows["two"]["reviews"], ["audit-security"])   # gen-tests writes code
         self.assertNotIn("rank", rows["three"])
 
+    def test_the_roadmaps_tasks_are_no_review_and_no_part_of_the_pace(self):
+        before = next(r for r in self.view()["repos"] if r["name"] == "one")["items"]
+        self.path.write_text(self.path.read_text().replace(
+            "tasks: [audit-security]\n", "tasks: [audit-security, roadmap-plan, roadmap-features]\n"))
+        view = self.view()
+        one = next(r for r in view["repos"] if r["name"] == "one")
+        self.assertIn("roadmap-plan", one["tasks"])
+        self.assertEqual((one["reviews"], one["items"]), (["audit-security"], before))
+        self.assertFalse([t for t in view["review_tasks"] if t.startswith("roadmap")])
+
     def test_a_second_checkout_of_a_listed_repo_is_hidden(self):
         make_repo(self.ws / "one-copy", "git@github.com:octo/one.git")
         view = self.view()

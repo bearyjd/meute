@@ -435,6 +435,8 @@ def checked_tasks(data: dict, tiers: dict, root: str) -> dict:
                 raise ManifestError(f"tasks.{name}.slots: unknown slot {slot!r}")
         if not isinstance(task.get("portfolio", True), bool):
             raise ManifestError(f"tasks.{name}.portfolio: must be true or false")
+        if not isinstance(task.get("on_request", False), bool):
+            raise ManifestError(f"tasks.{name}.on_request: must be true or false")
         if "network" in task:
             raise ManifestError(f"tasks.{name}.network: network is a tier key only")
         if "review" in task:
@@ -831,6 +833,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         **({"collect": tier["collect"]} if tier.get("collect") else {}),
         **({"ticket_collect": task["collect"]} if task.get("collect") else {}),
         **({"account": project["account"]} if "account" in project else {}),
+        **({"on_request": True} if task.get("on_request") else {}),
         # Said only when it is not the default. build_queue keeps an off repo's
         # entries (its stage rows and drafts still exist); cmd_queue drops them.
         **({} if in_scope(project) else {"enabled": False}),
@@ -1013,12 +1016,27 @@ def cmd_queue(args: list) -> int:
         raise ManifestError(f"unknown slot {slot!r} (expected one of {', '.join(VALID_SLOTS)})")
     # --off: include repos switched off with `enabled: false`. For a run a person
     # asked for by name, and for counting drafts that still exist.
-    if args[2:] not in ([], ["--off"]):
-        raise ManifestError("queue: expected MANIFEST SLOT [--off]")
+    # A roadmap's ticket is run by its driver alone (lib/roadmap.py), one named ticket a
+    # fire: `--ticket` is that fire, `--no-roadmap` every other one, so pausing the
+    # roadmap really stops it. With neither, both kinds, for whoever only counts them.
+    options = list(args[2:])
+    off = "--off" in options
+    if off:
+        options.remove("--off")
+    only, timers = None, options == ["--no-roadmap"]
+    if len(options) == 2 and options[0] == "--ticket":
+        only = options[1]
+    elif options and not timers:
+        raise ManifestError("queue: expected MANIFEST SLOT [--off] [--no-roadmap | --ticket REPO/ID]")
     root = repo_root(manifest)
     for entry in build_queue(load(manifest), slot, root):
-        if args[2:] or entry.get("enabled", True):
-            print(json.dumps(entry))
+        if not off and not entry.get("enabled", True):
+            continue
+        if only is not None and f"{entry['repo']}/{entry['ticket_id']}" != only:
+            continue
+        if timers and (entry.get("roadmap") or entry.get("on_request")):
+            continue
+        print(json.dumps(entry))
     return 0
 
 

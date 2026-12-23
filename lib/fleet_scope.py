@@ -264,9 +264,9 @@ def pinned_account(data: dict):
 
 def local_tasks(tasks: dict, tiers: dict) -> list:
     """Read-only report tasks that never leave the checkout: all a repo added by the
-    picker gets, and all `review` may start."""
+    picker gets, and all `review` may start. Not the roadmap's: those run only on request."""
     return [name for name, task in tasks.items()
-            if plan_task_class(task, tiers[task["tier"]]) == "local"]
+            if not task.get("on_request") and plan_task_class(task, tiers[task["tier"]]) == "local"]
 
 
 def scope_view(manifest: str, now: float | None = None) -> dict:
@@ -282,7 +282,8 @@ def scope_view(manifest: str, now: float | None = None) -> dict:
     for slot in VALID_SLOTS:
         for entry in build_queue(data, slot, root):
             row = items.setdefault(entry["repo"], dict.fromkeys(VALID_SLOTS, 0))
-            row[slot] += 1
+            # The timers never run these, so they are not part of the pace.
+            row[slot] += not (entry.get("roadmap") or entry.get("on_request"))
 
     projects = [(section, project) for section in ("repos", "community")
                 for project in checked_projects(data, section, tasks, root)]

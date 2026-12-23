@@ -23,7 +23,7 @@ hold_gate() {
 source "${MEUTE_ROOT}/lib/cursor.sh"
 cursor_key() {
   local mode=manifest; (( PLAN_MODE )) && mode=plan
-  cursor_name "$SLOT" "$mode" "${MEUTE_ONLY_REPOS:-}"
+  cursor_name "$SLOT" "$mode" "${MEUTE_ONLY_TICKET:+roadmap}${MEUTE_ONLY_REPOS:-}"
 }
 
 # Would this entry be dispatched into a container, and is there a pin to

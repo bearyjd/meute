@@ -49,7 +49,7 @@ drain_keys() {
   if [[ "$mode" == plan ]]; then
     python3 "$MANIFEST_PY" plan-queue "$MANIFEST" "$PLAN_QUEUE_FILE" "$slot"
   else
-    python3 "$MANIFEST_PY" queue "$MANIFEST" "$slot"
+    python3 "$MANIFEST_PY" queue "$MANIFEST" "$slot" --no-roadmap
   fi | jq -r --arg o "$only" '($o | split("\n") | map(select(. != ""))) as $l
          | select(($l | length) == 0 or (.repo as $r | any($l[]; . == $r))) | "\(.key)\t\(.path)"'
 }

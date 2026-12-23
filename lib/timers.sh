@@ -399,3 +399,65 @@ WantedBy=timers.target
 UNIT
   note "wrote ${unit_dir}/meute-{health,alert}.service and meute-health.timer"
 }
+
+# timers_install_roadmap: the driver of `meute roadmap` (lib/roadmap.py) as a user
+# service, and a timer that starts it every 10 minutes. The service exits at once when
+# the roadmap is not running, and a second start while it works does nothing, so the
+# timer is only how it comes back after a wait. Type=exec, not oneshot: a client's
+# `systemctl start` must return at once. KillMode is systemd's default, so stopping the
+# unit ends the engine too.
+timers_install_roadmap() {
+  (( $# == 0 )) || die "usage: meute roadmap install"
+  local default="${MEUTE_ROOT}/repos.yaml"
+  [[ ! -f "${MEUTE_ROOT}/repos.local.yaml" ]] || default="${MEUTE_ROOT}/repos.local.yaml"
+  [[ "$MANIFEST" -ef "$default" ]] \
+    || die "roadmap install: the service would read ${default}, not ${MANIFEST}; run it without MEUTE_MANIFEST"
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" path_line
+  path_line="$(unit_path_line)"
+  mkdir -p "$unit_dir" "$STATE_DIR"
+  cat > "${unit_dir}/meute-roadmap.service" <<UNIT
+[Unit]
+Description=meute roadmap driver
+Documentation=https://github.com/bearyjd/meute
+
+[Service]
+Type=exec
+WorkingDirectory=${MEUTE_ROOT}
+Environment=PATH=${path_line}
+ExecStart=${MEUTE_ROOT}/bin/meute roadmap run
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+# The driver ends its own run on SIGTERM and waits for it.
+TimeoutStopSec=60
+UNIT
+  cat > "${unit_dir}/meute-roadmap.timer" <<UNIT
+[Unit]
+Description=meute roadmap driver
+Documentation=https://github.com/bearyjd/meute
+
+[Timer]
+OnCalendar=*:0/10
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl --user daemon-reload || true
+  systemctl --user enable --now meute-roadmap.timer || true
+  local state detail
+  IFS=$'\t' read -r state detail <<<"$(timer_state meute-roadmap.timer)"
+  [[ "$state" == armed ]] \
+    || die "units written, but meute-roadmap.timer is not armed (${state}). Start it where systemd can be reached:  systemctl --user enable --now meute-roadmap.timer"
+  date +%s > "${STATE_DIR}/roadmap-installed"
+  note "meute-roadmap.timer armed. Nothing is built until: meute roadmap start"
+}
+
+timers_uninstall_roadmap() {
+  (( $# == 0 )) || die "usage: meute roadmap uninstall"
+  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  systemctl --user disable --now meute-roadmap.timer || true
+  systemctl --user stop meute-roadmap.service || true
+  rm -f -- "${unit_dir}/meute-roadmap.service" "${unit_dir}/meute-roadmap.timer" "${STATE_DIR}/roadmap-installed"
+  systemctl --user daemon-reload || true
+  note "removed meute-roadmap.{service,timer}; the roadmap itself is kept"
+}
