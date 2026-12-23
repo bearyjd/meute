@@ -684,6 +684,14 @@ run_entry() {
   local dry_prompt="${STATE_DIR}/dry-run-prompt.md" prompt_file
   prompt_file="$dry_prompt"
   if (( ! DRY_RUN )) || [[ -n "$audit_claims" ]]; then prompt_file="$(mktemp)"; fi
+  # What a run writes is committed, so it must be able to take a file away again.
+  # Not a rule for `rm`, which would reach the whole host: git refuses any path
+  # outside the checkout, or through a symlink. Added here because the manifest refuses git
+  # rules. codex has its own sandbox, in which git cannot write its index.
+  local can_delete=0
+  if (( WRITES_CODE )) && [[ "$engine" == claude && -n "$ALLOWED_TOOLS" && ",${TOOLS}," == *,Bash,* ]]; then
+    can_delete=1; ALLOWED_TOOLS+=" Bash(git rm:*) Bash(git clean -fd --:*)"
+  fi
   # Said here, once, for every template that quotes the list: no rule names
   # these, and a model told "those prefixes exactly" would not try them.
   local allowed_note="${ALLOWED_TOOLS:-<none: no shell command is pre-approved>}"
@@ -704,6 +712,8 @@ run_entry() {
   fi
   if [[ ",${TOOLS}," == *,Bash,* ]]; then
     allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
+    (( ! can_delete )) \
+      || allowed_note+=$'\n\n# To delete a file git tracks: git rm -- PATH. One it does not track, such as a\n# report your test run left: git clean -fd -- PATH, always with a path. What you\n# leave in the worktree is committed.'
     ! setup_wanted "$entry" \
       || allowed_note+=$'\n\n# The runner has installed the dependencies the base commit declares. Do not\n# install any yourself.'
   fi
@@ -869,9 +879,10 @@ run_entry() {
   local -a SETUP_ENV=()
   if setup_wanted "$entry"; then
     local tests_tmp="${RUN_TMP}/review-tmp"
-    if [[ -z "$engine_writable" ]]; then
-      tests_tmp="${RUN_TMP}/tests-tmp"
-      mkdir -m 700 "$tests_tmp" || die "cannot create the tests' temp directory"
+    # codex may write only to its own TMPDIR; everyone else gets a short path.
+    if [[ -z "$engine_writable" || "$engine" != codex ]]; then
+      tests_tmp_init || die "cannot create the tests' temp directory"
+      tests_tmp="$TESTS_TMP"
     fi
     setup_env "$entry" "$tests_tmp" || abort_entry "$entry" "$SETUP_WHY"
   fi

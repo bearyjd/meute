@@ -12,7 +12,13 @@
 #
 # The caller supplies die(). The directory is mode 700 (mktemp -d).
 
+# The tests of a repo with `setup:` get a directory of their own, <pid> under
+# ${MEUTE_TESTS_TMPDIR:-~/.cache/meute}: a Unix socket's path holds about 107
+# bytes, and the run's directory uses up too many of them. The run's directory
+# links to it (tests-tmp), so whoever removes a run finds it there.
+
 RUN_TMP=""
+TESTS_TMP=""
 
 # tmp_init <state-dir>: create the run's directory and point TMPDIR at it.
 tmp_init() {
@@ -22,9 +28,31 @@ tmp_init() {
   export TMPDIR="$RUN_TMP"
 }
 
+# tests_tmp_init: TESTS_TMP, made for this run. One that is already there is a
+# dead run's: this process holds the PID now.
+tests_tmp_init() {
+  local parent="${MEUTE_TESTS_TMPDIR:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/meute}"
+  [[ "$parent" == /* ]] || return 1
+  mkdir -p -m 700 "$parent" && parent="$(cd -P "$parent" && pwd)" || return 1
+  TESTS_TMP="${parent}/$$"
+  ln -s "$TESTS_TMP" "${RUN_TMP}/tests-tmp" && tests_tmp_remove "$RUN_TMP" \
+    && mkdir -m 700 "$TESTS_TMP"
+}
+
+# tests_tmp_remove <run-dir>: what its tests-tmp links to, only when that is
+# named for the same PID and belongs to this user.
+tests_tmp_remove() {
+  local target pid="${1##*/run.}"
+  [[ -L "$1/tests-tmp" ]] || return 0
+  target="$(readlink -- "$1/tests-tmp")" || return 1
+  [[ "$target" == /* && "${target##*/}" == "${pid%%.*}" ]] || return 0
+  [[ -d "$target" && ! -L "$target" && -O "$target" ]] || return 0
+  rm -rf -- "$target"
+}
+
 # tmp_cleanup: remove the run's directory, never its parent. Safe to call
 # twice, and before tmp_init.
 tmp_cleanup() {
-  [[ -z "${RUN_TMP:-}" ]] || rm -rf "$RUN_TMP"
+  [[ -z "${RUN_TMP:-}" ]] || { tests_tmp_remove "$RUN_TMP" || true; rm -rf "$RUN_TMP"; }
   RUN_TMP=""
 }
