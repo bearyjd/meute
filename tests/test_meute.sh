@@ -5715,6 +5715,10 @@ test_p2_engine_argv() {
            WRITES_CODE=0 MEUTE_CODEX_MODEL= engine_argv_codex "$root/prompt" /work /out/codex-last
            printf '%s\n' "${ENGINE_ARGV[@]}" )"
   has "engine argv: a reading tier gets read-only" "$argv" "read-only"
+  argv="$( source "$REPO/lib/engines.sh"
+           WRITES_CODE=1 MEUTE_CODEX_MODEL= engine_argv_codex "$root/prompt" /work /out/codex-last host tmp
+           printf '%s\n' "${ENGINE_ARGV[@]}" )"
+  has "engine argv: a writing tier never gets the review's profile" "$argv" "workspace-write"
 
   # The whole sandbox decision, in one table. On the host codex's own sandbox
   # is the only boundary, so it keeps workspace-write; inside the container

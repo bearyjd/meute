@@ -199,12 +199,24 @@ codex_sandbox() {
 # /proc/<pid>/cmdline. The caller feeds $prompt_file on stdin. An empty prompt
 # file is refused here (return 1, empty argv) rather than run: codex would
 # wait on, or act on, an empty stdin.
+#
+# $5 "tmp" is for a review, which must run the repository's tests: under
+# `-s read-only` a test that makes a temp file cannot run at all. A permission
+# profile keeps every path read-only and the network off, and lets commands write
+# to TMPDIR alone; the caller points that at a directory holding nothing else.
+# Checked with codex-cli 0.179.0: the profile holds whatever sandbox_mode the
+# user's own config.toml names. `-s` must not be passed with it (it wins).
 engine_argv_codex() {
-  local prompt_file="$1" workdir="$2" last_message="$3" runtime="${4:-host}"
+  local prompt_file="$1" workdir="$2" last_message="$3" runtime="${4:-host}" writable="${5:-}"
   ENGINE_ARGV_ENGINE="codex"; ENGINE_ARGV=()
   [[ -s "$prompt_file" ]] || return 1
   local sandbox; sandbox="$(codex_sandbox "$runtime" "${WRITES_CODE:-0}")"
-  ENGINE_ARGV=( codex exec --json -o "$last_message" -s "$sandbox"
+  local -a confine=( -s "$sandbox" )
+  if [[ "$writable" == tmp && "$sandbox" == read-only ]]; then
+    confine=( -c 'permissions.meute-review.filesystem={":root"="read",":tmpdir"="write"}'
+              -c 'default_permissions="meute-review"' )
+  fi
+  ENGINE_ARGV=( codex exec --json -o "$last_message" "${confine[@]}"
                 -c approval_policy="never" --cd "$workdir" --skip-git-repo-check )
   # Codex ignores the tier's tool list, so a tier that grants the web says it here.
   [[ ",${TOOLS:-}," != *,WebSearch,* ]] || ENGINE_ARGV+=( -c web_search="live" )

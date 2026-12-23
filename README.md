@@ -1888,7 +1888,7 @@ contains a control character or a backslash.
 
 With `review: true` a ticket advances one stage per fire (PRP-004 section 4.3),
 on `runtime: host` repos: `review` by the engine that did NOT build it, then,
-on `changes`, `resolve` by the builder and a fresh-context `review-2`. The
+on `changes`, `resolve` by the builder and a second review in a new session, which also sees the first review's findings and the builder's answers. The
 reviewer is told to try to break the change and to run the repo's tests; its
 verdict is read by `lib/report.py verdict` (strict: the message must end with
 the one verdict block), and it only stands if the report also cites a test run

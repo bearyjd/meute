@@ -127,7 +127,7 @@ repos, stub-tested only); the rest is not.
   `reviewed_head` column, `stage=` in the log), and the dispatch slice: the
   runner now runs `review`, `resolve` and `review-2` on a host repo with the
   merged verdict parser (#107), the other engine reviewing, a verdict that
-  needs cited test evidence, and a fresh-context review-2. `approve` ends in
+  needs cited test evidence, and a review-2 that settles the first review. `approve` ends in
   `done` when `push:` is off, or to the publish stage when it is on (phase 5).
   Not exercised against a live fleet, real engines or a real remote. Not
   built: stages on `runtime: container` repos (aborted), and demotion. See

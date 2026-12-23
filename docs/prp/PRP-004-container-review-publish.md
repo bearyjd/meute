@@ -566,11 +566,18 @@ approve from review-2, ends in `done`, *Blocked*, no PR; every `done` fires
   reaches resolve. This is a structural check on the final message, not
   proof the command ran; a model set on fabricating a citation can, and the
   human reading the draft is the backstop.
-- **review-2 is fresh.** Its prompt is the ticket, the original build report
-  and the diff (now with the resolve's commit in it); nothing the first review
-  said, and not its own stage name. The first review's findings travel to the
-  resolve through a sidecar file (`state/stage-findings/`) that is deleted as
-  soon as the resolve has run.
+- **review-2 settles the first review.** Its prompt is the ticket, the original
+  build report and the diff (now with the resolve's commit in it), then the first
+  review's findings and the resolve's answers, as untrusted text and with the
+  order to judge the diff first. Until 2026-12-23 it was fresh and saw neither. The
+  first run with real engines showed the cost: review 1 asked for one consistent
+  rule, the resolve chose one, and review-2 asked for the other, which blocked the
+  ticket with no second resolve to answer it. The price is some anchoring on
+  review 1. Findings and answers travel in `state/stage-findings/` until the
+  ticket is done.
+- **A review may write to its own temp directory** and nowhere else, so that it can
+  run tests that use one. codex gets a permission profile for it and not
+  `-s read-only`; the network stays off.
 - **A resolve that changes nothing is Blocked** rather than sent to review-2
   (the findings would stand unanswered), and a resolve must build on the
   reviewed commit (history the reviewer judged is never rewritten).
