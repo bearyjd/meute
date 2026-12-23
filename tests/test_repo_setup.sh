@@ -40,6 +40,7 @@ setup_engine_runs() { cat "$1/stub/nclaude" 2>/dev/null || echo 0; }
 
 test_repo_setup() {
   local base="$FIXTURE/repo-setup" root out branch
+  local -x MEUTE_TESTS_TMPDIR="$base/tt"   # never this machine's ~/.cache/meute
   local good='{"run":"bash install.sh","env":{"MY_TMP":"{tmp}"},"path":["node_modules/bin"]}'
 
   # ---- a whole ticket: build, review, resolve, review-2 ------------------------
@@ -52,6 +53,11 @@ test_repo_setup() {
   hasnt "setup: is given none of the runner's credentials" "$(cat "$root/setup-env")" "tok-zebra"
   has "setup: the builder's tests find the dependency" "$(cat "$root/stub/claude-saw.1")" "dep"
   has "setup: ...and a directory they can write"    "$(cat "$root/stub/claude-saw.1")" "writable"
+  is  "setup: ...with a short path, not the run's own" \
+    "$(sed -n 's/^tmp=//p' "$root/stub/claude-saw.1" | sed -E 's/[0-9]+$/PID/')" "$base/tt/PID"
+  is  "setup: ...which goes with the run"           "$(ls -A "$base/tt")" ""
+  has "delete: the builder may, inside the checkout" "$(cat "$root/stub/claude-argv.1")" "Bash(git rm:*) Bash(git clean -fd --:*)"
+  has "delete: ...and its prompt says how"          "$(cat "$root/stub/claude-prompt.1")" "git clean -fd -- PATH"
   has "setup: the prompt says it is installed"      "$(cat "$root/stub/claude-prompt.1")" "has installed the dependencies"
   is  "setup: the ticket goes on to review"         "$(review_row_stage "$root")" "review"
   branch="$(cut -f3 "$root/state/stages")"
@@ -75,6 +81,8 @@ test_repo_setup() {
   is  "setup: the review moves to resolve"          "$(review_row_stage "$root")" "resolve"
   review_fire "$root" >/dev/null
   has "setup: the resolver works on the branch"     "$(cat "$root/stub/claude-saw.2")" "changed by the stub 1"
+  has "delete: the resolver may too"                "$(cat "$root/stub/claude-argv.2")" "Bash(git rm:*)"
+  hasnt "delete: a codex reviewer is not told to"   "$(cat "$root/stub/codex-prompt.1")" "git rm"
   is  "setup: the resolve's commit lands on it"     "$(git -C "$root/git-r" show "$branch:f.txt" | grep -c 'by the stub')" "2"
   is  "setup: the resolve moves to review-2"        "$(review_row_stage "$root")" "review-2"
   review_fire "$root" >/dev/null
@@ -83,6 +91,21 @@ test_repo_setup() {
   is  "setup: the ticket ends done"                 "$(review_row_stage "$root")" "done"
   has "setup: ...approved"                          "$(review_last_log "$root")" "verdict=approve"
   is  "setup: no worktree is left"                  "$(git -C "$root/git-r" worktree list | wc -l)" "1"
+
+  # ---- a tests directory whose run was killed is swept with that run ------------------
+  local st="$base/killed" p
+  mkdir -p "$st/tmp" "$st/cache/4999991" "$st/cache/4999992" "$st/cache/other" "$st/wt"
+  for p in 4999991:4999991 4999992:other; do
+    mkdir "$st/tmp/run.${p%%:*}.AAAAAA"; ln -s "$st/cache/${p##*:}" "$st/tmp/run.${p%%:*}.AAAAAA/tests-tmp"
+  done
+  STATE_DIR="$st" WORKTREE_DIR="$st/wt" MEUTE_PROC="$st/none" bash -c '
+    note() { :; }; die() { exit 1; }; source "$1/lib/tmp.sh"; source "$1/lib/sweep.sh"; sweep_stale' _ "$REPO"
+  is  "tests tmp: a dead run's goes with it, and nothing not named for it" "$(ls "$st/cache" | tr '\n' ' ')" "4999992 other "
+  is  "tests tmp: ...and both runs' own directories went" "$(ls "$st/tmp")" ""
+  # The PID came round again: what an earlier holder left is not handed to a new run.
+  is  "tests tmp: a leftover under this PID is emptied" "$(MEUTE_TESTS_TMPDIR="$st/again" bash -c '
+    die() { exit 1; }; source "$1/lib/tmp.sh"; mkdir -p "$MEUTE_TESTS_TMPDIR/$$"; touch "$MEUTE_TESTS_TMPDIR/$$/old"
+    tmp_init "$2"; tests_tmp_init && ls -A "$TESTS_TMP" && stat -c %a "$TESTS_TMP"; tmp_cleanup; ls "$MEUTE_TESTS_TMPDIR"' _ "$REPO" "$st")" "700"
 
   # ---- a setup that fails starts no engine and keeps the ticket ------------------
   local name json want

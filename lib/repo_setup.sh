@@ -79,7 +79,7 @@ setup_run() {
 
 # setup_env ENTRY TMP: SETUP_ENV, what the engine's environment gains so that the
 # tests find what setup installed. `{tmp}` in a value is a directory the tests may
-# write to, in a review as well. The path entries go LAST: they supply a command the
+# write to, in a review as well (short, for Unix sockets, except in a codex review). The path entries go LAST: they supply a command the
 # host lacks (pytest), and can never stand in for one the runner or an engine uses.
 setup_env() {
   local entry="$1" tmp="$2" name value dir extra=""

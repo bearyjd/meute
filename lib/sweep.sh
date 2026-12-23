@@ -18,7 +18,7 @@
 # all: a run.<digits>.* there may belong to another tool. Each removal is
 # reported after it succeeds; one that fails is reported as a failure.
 #
-# Expects STATE_DIR (default <root>/state), WORKTREE_DIR (default
+# Expects tests_tmp_remove() from lib/tmp.sh, and STATE_DIR (default <root>/state), WORKTREE_DIR (default
 # <root>/.worktrees) and note() from the caller. Never fails the caller.
 
 _sweep_dry=0
@@ -105,6 +105,7 @@ sweep_stale() {
       _sweep_mine "$d" || continue
       _sweep_live "$pid" && continue
       if (( _sweep_dry )); then _sweep_say "temp dir ${d}"; continue; fi
+      tests_tmp_remove "$d" 2>/dev/null || true   # lib/tmp.sh
       rm -rf -- "$d" 2>/dev/null
       _sweep_done "temp dir" "$d" || true
     done

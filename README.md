@@ -1325,6 +1325,10 @@ a blast-radius reducer, not a sandbox: `pytest` runs test code the agent wrote
 seconds ago, and on the host that code can do what you can. Only
 `runtime: container` confines it.
 
+The runner adds two commands for a claude run that may write code: `git rm`, and
+`git clean -fd --` for untracked files. What such a run leaves is committed, so it
+must be able to delete, and git refuses any path outside the checkout.
+
 No list names `git diff`, `git log` or `git show`. A rule for them also approves
 `--output=<path>`, which writes anywhere, even from a tier that may not edit.
 Claude runs their read-only forms without a rule and refuses that option
@@ -1668,7 +1672,7 @@ command that makes them runnable on the repo's `repos:` entry:
     setup:
       run: npm ci                      # one shell command
       timeout_seconds: 900             # optional, 1-3600
-      env: {MY_TEST_TMPDIR: "{tmp}"}   # optional, for the tests; {tmp} is a directory they may write to
+      env: {MY_TEST_TMPDIR: "{tmp}"}   # optional, for the tests; {tmp} is a directory they may write to, with a short path
       path: [.venv/bin]                # optional: where run put commands this host lacks
 ```
 
@@ -1688,6 +1692,9 @@ then run `pytest`. Without uv, `python3 -m venv .venv && .venv/bin/pip install -
 - `env` takes no credentials and nothing that steers the engine (`PATH`, `HOME`, `*_TOKEN`, ...). `path` is searched last, so it
   can add a command but never replace one of yours.
 - A Codex review cannot write to the checkout. If the tests do, point them at `{tmp}` through `env`.
+- `{tmp}` is `~/.cache/meute/<pid>` (`MEUTE_TESTS_TMPDIR` moves the parent), short because a Unix socket's path is limited to about
+  107 bytes, and removed after the run. In a Codex review it is inside the run's own, longer, temp directory. Codex's sandbox also
+  refuses Unix sockets, so tests that open one fail in its reviews.
 
 Not available with `runtime: container`, whose image carries the dependencies.
 

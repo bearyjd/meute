@@ -24,3 +24,8 @@ coverage/
 .coverage
 htmlcov/
 .nyc_output/
+.vitest/
+.stryker-tmp/
+.hypothesis/
+test-results/
+playwright-report/
