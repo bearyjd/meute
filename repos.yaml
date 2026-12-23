@@ -430,6 +430,15 @@ repos: []
 #                                      # every worktree (Android: the SDK path lives
 #                                      # here and nowhere git can see). Relative
 #                                      # paths inside the repo only.
+#   setup:                             # makes the tests runnable in a fresh checkout. The
+#                                      # runner runs it before each run that tests (tier 1
+#                                      # and 3, reviews too), on YOUR base commit, never on
+#                                      # an engine's branch. It runs the packages' install
+#                                      # scripts as you, unsandboxed. README, "Dependencies"
+#     run: npm ci                      # required; one shell command
+#     timeout_seconds: 900             # 1-3600
+#     env: {MY_TEST_TMPDIR: "{tmp}"}   # for the tests; {tmp} is a directory they may write
+#     path: [.venv/bin]                # where setup put commands the host lacks (pytest)
 #   # ---- containers and publishing (PRP-004) --------------------------------
 #   runtime: container                 # run in the Atelier image below instead of
 #                                      # on the host; tiers marked runtime: host

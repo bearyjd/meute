@@ -514,6 +514,7 @@ def checked_projects(data: dict, key: str, tasks: dict, root: str = "") -> list:
         if "account" in project:
             checked_account(key, name, project["account"])
         checked_container_fields(key, name, project, defaults)
+        checked_setup(key, name, project, defaults)
         files = project.get("worktree_files") or []
         if not isinstance(files, list):
             raise ManifestError(f"{key}.{name}.worktree_files: must be a list of relative paths")
@@ -554,6 +555,62 @@ def checked_scope_fields(key: str, name: str, project: dict) -> None:
     # lib/checkout.py fetches into this directory, so it may never be one of the owner's.
     if not expand(str(project["path"])).endswith(f"/state/checkouts/{upstream}"):
         raise ManifestError(f"{key}.{name}.path: must be <meute>/state/checkouts/{upstream} with clone:")
+
+
+# setup.env reaches the engine as well as the tests, so it may not steer either: no
+# credential, no switch of login or billing, nothing a loader or git obeys.
+SETUP_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+SETUP_ENV_REFUSED = re.compile(
+    r"(PATH|HOME|TMPDIR|SHELL|IFS|ENV|BASH_ENV|NODE_OPTIONS"
+    r"|(LD|DYLD|GIT|XDG|MEUTE|ANTHROPIC|CLAUDE|OPENAI|CODEX)_.*"
+    r"|.*_(KEY|TOKEN|SECRET|PASSWORD|PROXY))", re.IGNORECASE)
+SETUP_TIMEOUT = 900
+
+
+def checked_setup(key: str, name: str, project: dict, defaults: dict) -> None:
+    """`setup:`, what makes a fresh checkout's tests runnable (lib/repo_setup.sh)."""
+    if "setup" not in project:
+        return
+    where = f"{key}.{name}.setup"
+    setup = project["setup"]
+    if key != "repos":
+        raise ManifestError(f"{where}: allowed on a repos: entry only")
+    if not isinstance(setup, dict):
+        raise ManifestError(f"{where}: must be a mapping with run:")
+    for field in setup:
+        if field not in ("run", "timeout_seconds", "env", "path"):
+            raise ManifestError(f"{where}.{field}: unknown field (known: run, timeout_seconds, env, path)")
+    if (project.get("runtime") or defaults["runtime"]) != "host":
+        raise ManifestError(f"{where}: host runs only; a container's image carries its dependencies")
+    if not isinstance(setup.get("run"), str) or not setup["run"].strip():
+        raise ManifestError(f"{where}.run: required, one shell command")
+    limit = setup.get("timeout_seconds", SETUP_TIMEOUT)
+    if type(limit) is not int or not 1 <= limit <= 3600:
+        raise ManifestError(f"{where}.timeout_seconds: must be a whole number from 1 to 3600")
+    env = setup.get("env", {})
+    if not isinstance(env, dict):
+        raise ManifestError(f"{where}.env: must map a variable name to its value")
+    for variable, value in env.items():
+        if not isinstance(variable, str) or not SETUP_ENV_NAME.fullmatch(variable):
+            raise ManifestError(f"{where}.env: every name must match {SETUP_ENV_NAME.pattern}")
+        if SETUP_ENV_REFUSED.fullmatch(variable):
+            raise ManifestError(f"{where}.env.{variable}: not allowed here")
+        if type(value) not in (str, int) or not str(value).isprintable():
+            raise ManifestError(f"{where}.env.{variable}: must be one line of text (quote true, false and "
+                                "decimals)")
+    path = setup.get("path", [])
+    if not isinstance(path, list):
+        raise ManifestError(f"{where}.path: must be a list of relative paths")
+    for rel in path:
+        if not isinstance(rel, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", rel) \
+                or rel.startswith(("/", "-")) or {"", ".", ".."} & set(rel.split("/")):
+            raise ManifestError(f"{where}.path: {rel!r} must be a relative path inside the repo")
+
+
+def setup_entry(setup: dict) -> dict:
+    return {"run": setup["run"], "timeout_seconds": setup.get("timeout_seconds", SETUP_TIMEOUT),
+            "env": {name: str(value) for name, value in setup.get("env", {}).items()},
+            "path": list(setup.get("path", []))}
 
 
 def in_scope(project: dict) -> bool:
@@ -838,6 +895,7 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         # entries (its stage rows and drafts still exist); cmd_queue drops them.
         **({} if in_scope(project) else {"enabled": False}),
         **({"clone": project["clone"]["account"]} if "clone" in project else {}),
+        **({"setup": setup_entry(project["setup"])} if "setup" in project else {}),
         "kind": kind,
         "repo": project["name"],
         "path": expand(project["path"]),

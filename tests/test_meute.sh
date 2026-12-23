@@ -57,6 +57,7 @@ skip() { printf '  skip  %s\n        %s\n' "$1" "$2"; }
 source "$REPO/tests/test_resilience.sh"
 source "$REPO/tests/test_stages_write.sh"
 source "$REPO/tests/test_review_dispatch.sh"
+source "$REPO/tests/test_repo_setup.sh"
 source "$REPO/tests/test_publish.sh"
 source "$REPO/tests/test_publish_stage.sh"
 source "$REPO/tests/test_engines_codex.sh"
@@ -7122,6 +7123,7 @@ test_p26_unknown_policy_keys
 test_kv_writes_locked
 test_stages_write
 test_review_dispatch
+test_repo_setup
 test_durable_decisions
 test_publish; test_publish_invariants
 test_publish_stage
