@@ -59,6 +59,8 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 - `tui/serve.py` and the `textual-serve` dependency (and the packages only it needed) from `tui/pyproject.toml` and `tui/uv.lock`; `meute web` has used the stdlib server since the web inbox landed (#103).
 
 ### Fixed
+- A Codex review can run tests that need a temp directory: it may write to one of its own, and still to nothing else. Before, such a test failed in every review and the ticket ended blocked. A finding must now be something the author can fix on the branch.
+- The second review of a tier-3 ticket sees the first review's findings and the builder's answers, and settles them, instead of starting fresh and sometimes asking for the opposite. It still judges the diff first, and a real defect still blocks.
 - `meute doctor --help` now explains both checks, including which checkout and credential files to use for the managed pilot. Pilot options without `--pilot` and unknown arguments now exit 2 instead of silently running the deployability check. Plain `meute doctor` is unchanged.
 - `meute doctor --pilot`: a unit with more than one `ExecStart` entry, or text around its path that cannot be read, is a FAIL ("cannot tell which checkout") instead of matching on the first entry; a mistyped `--pil` or `--pilo` is a usage error (exit 2) instead of running the legacy `doctor`; the "no ledger yet" line says it is about this checkout's `state/`.
 - `meute doctor` finishes its checklist after a failed provider sign-in check.

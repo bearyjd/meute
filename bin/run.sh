@@ -681,8 +681,7 @@ run_entry() {
   # The resolve template carries the reviewer's findings; a missing sidecar is a
   # Blocked ticket, not a resolve with nothing to resolve.
   local stage_findings="" stage_appendix="" stage_report_path=""
-  # Not the real name: a review-2 must not learn from its own filename that it
-  # is a second look.
+  # Not the real name: the reviewer is not to write it.
   (( ! STAGE_RUN )) || stage_report_path="(the runner files it)"
   if [[ "$STAGE" == resolve ]]; then
     stage_findings="$(stage_findings_text "${repo}/$(jq -r '.ticket_id' <<< "$entry")")" \
@@ -691,6 +690,8 @@ run_entry() {
     stage_appendix="${RUN_TMP}/stage-appendix"
     stage_review_appendix "$(jq -r '.build_report' <<< "$entry")" "$REPO_PATH" "$BASE_SHA" "$stage_head" \
       > "$stage_appendix" || stage_block "$entry" "$STAGE_WHY"
+    [[ "$STAGE" != review-2 ]] \
+      || stage_earlier_review "${repo}/$(jq -r '.ticket_id' <<< "$entry")" >> "$stage_appendix"
   fi
   if [[ ",${TOOLS}," == *,Bash,* ]]; then
     allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
@@ -821,7 +822,14 @@ run_entry() {
   # because what codex's `-s workspace-write` derives its writable root from
   # -- cwd or --cd -- is unverified (PRP-004 §8), and moving the process
   # would change the sandbox's shape on a guess.
-  local -a engine_cd=()
+  local -a engine_cd=() review_env=()
+  # A reviewer runs the branch's tests, which need a temp directory. Its own: the
+  # run's holds the prompt and the verdict file, and the branch is untrusted code.
+  local engine_writable=""
+  if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]]; then
+    mkdir -m 700 "${RUN_TMP}/review-tmp" || die "cannot create the review's temp directory"
+    review_env=( "TMPDIR=${RUN_TMP}/review-tmp" ); engine_writable=tmp
+  fi
   # Both engines read the prompt on stdin, never the runner's own, which from
   # a terminal would hold the run until its timeout.
   local engine_stdin=/dev/null
@@ -843,14 +851,14 @@ run_entry() {
   else
     case "$engine" in
       claude) engine_argv_claude; engine_stdin="$prompt_file"; engine_cd=( cd "$WORKTREE" ) ;;
-      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host \
+      codex)  engine_argv_codex  "$prompt_file" "$WORKTREE" "$CODEX_LAST" host "$engine_writable" \
                 || abort_precondition "$entry" "empty prompt"
               engine_stdin="$prompt_file"; engine_cd=( : ) ;;
       *) die "unknown engine: $engine" ;;
     esac
     reserve_codex_run "$engine"
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \
-        "${ENGINE_ENV[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
+        "${ENGINE_ENV[@]}" "${review_env[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
   fi
   case "$engine" in
     claude) extract_claude "$out" || true ;;
@@ -1173,6 +1181,7 @@ stage_conclude() {
                    "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$stage_head"; then
               stage_conclude_block "approved, but the publish row could not be written"; return 0
             fi
+            stage_findings_clear "$key"
             stage_report_note "$rel" "Outcome" "$(printf 'Verdict approve, with cited test evidence. The ticket moves to the publish stage, which opens a draft pull request for `%s` if the branch is still at the reviewed commit. Nothing merges.' "$BRANCH")"
             ENGINE_DETAIL="verdict=approve; ticket moves to publish"
           else
@@ -1216,7 +1225,8 @@ stage_conclude() {
              "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$new_tip"; then
         stage_conclude_block "the resolve committed but the review-2 row could not be written"; return 0
       fi
-      stage_findings_clear "$key"
+      # Kept with the findings until review-2 ends. Without it review-2 still runs.
+      stage_answer_save "$key" "$file" || note "the resolve's answers were not kept for review-2"
       ENGINE_DETAIL="resolved; ticket moves to review-2 at ${new_tip:0:12}" ;;
   esac
   return 0

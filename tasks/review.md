@@ -42,8 +42,7 @@ Read the diff against the ticket and answer four questions:
 
 ## Try to break it
 
-You have no history with this change and have seen no earlier review of it; judge
-only what is in front of you. Do not try to confirm the author's story. Try to
+You have no history with this change; judge only what is in front of you. Do not try to confirm the author's story. Try to
 break the change: find the input, state or caller that makes it fail, and then
 run the repository's own tests and see whether anything catches it.
 
@@ -53,6 +52,11 @@ reported Blocked. Run the narrowest test command that covers the change (and the
 wider suite if it is cheap), read what it prints, and report it truthfully. If
 the tests cannot run in this checkout, say so with the command and its failing
 output; that is evidence too, and it is not an `approve`.
+
+The checkout may be read-only to your commands; `$TMPDIR` is writable. A test that
+fails only because of that is a limit of this review, not a fault in the change: say
+so under *Review*, and run the tests that can run. A finding must be something the
+author can fix on this branch.
 
 ## What you are allowed to run
 
