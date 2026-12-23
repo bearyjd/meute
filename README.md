@@ -1658,6 +1658,39 @@ destroying its comments, and `repos.yaml` is mostly hand-written documentation.
 Rather than take a dependency so a machine can rewrite hand-curated config,
 machine-written state gets its own file. `repos.yaml` is yours alone.
 
+## Dependencies
+
+Every run works in a fresh checkout, which holds only what git tracks: no `node_modules`, no `.venv`. Engines may not install
+anything, so without help the tests of such a repo cannot run, and a tier-3 ticket or roadmap item on it ends Blocked. Name the
+command that makes them runnable on the repo's `repos:` entry:
+
+```yaml
+    setup:
+      run: npm ci                      # one shell command
+      timeout_seconds: 900             # optional, 1-3600
+      env: {MY_TEST_TMPDIR: "{tmp}"}   # optional, for the tests; {tmp} is a directory they may write to
+      path: [.venv/bin]                # optional: where run put commands this host lacks
+```
+
+For Python, for example: `run: uv venv -q .venv && uv pip install -q -p .venv -e . pytest` with `path: [.venv/bin]`; the engine can
+then run `pytest`. Without uv, `python3 -m venv .venv && .venv/bin/pip install -e . pytest` does the same (Debian and Ubuntu need the
+`python3-venv` package for it).
+
+- **The runner runs it, not an engine,** before every host run whose tier has a shell: tier 1, tier-3 builds, and each review and
+  resolve. The engines get no new permission. A run that only reads and reports skips it.
+- **It is not sandboxed.** Installing runs the packages' own install scripts, as you, with the network. Use it on repos whose
+  dependencies you already install on this machine; `npm ci --ignore-scripts` is safer where it is enough.
+- **It only ever runs your base commit's code.** A review works on a branch an engine wrote; setup runs on the base first, and the
+  branch is checked out over the result. So a branch that adds a dependency is tested without it, and its review will say so: add
+  the dependency yourself first.
+- **It must leave no trace.** The run stops, before any engine starts, if setup fails, takes too long, leaves a file git does not
+  ignore, or changes the repo's shared `.git/config` or hooks. The ticket stays, and the log line says `setup-failed` and why.
+- `env` takes no credentials and nothing that steers the engine (`PATH`, `HOME`, `*_TOKEN`, ...). `path` is searched last, so it
+  can add a command but never replace one of yours.
+- A Codex review cannot write to the checkout. If the tests do, point them at `{tmp}` through `env`.
+
+Not available with `runtime: container`, whose image carries the dependencies.
+
 ## Delivering a roadmap
 
 `meute roadmap` takes a list of items and delivers them one after another: build, review by the other engine, fixes, a
@@ -1682,7 +1715,7 @@ repos:
     tasks: [roadmap-plan, roadmap-features, roadmap-build]
 ```
 
-Publishing also needs the token file described under `push:`; reviewing needs both engines to have a [quota source](#quota-gates).
+If the repo's tests need installed packages, give it a [`setup:`](#dependencies) step, or every item ends Blocked. Publishing also needs the token file described under `push:`; reviewing needs both engines to have a [quota source](#quota-gates).
 
 **2. Fill it.** Any of these only proposes items:
 

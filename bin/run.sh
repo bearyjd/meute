@@ -60,7 +60,7 @@ source "${MEUTE_ROOT}/lib/state.sh"
 source "${MEUTE_ROOT}/lib/fleet.sh"
 source "${MEUTE_ROOT}/lib/engines.sh"
 source "${MEUTE_ROOT}/lib/container.sh"
-source "${MEUTE_ROOT}/lib/scratch.sh"
+source "${MEUTE_ROOT}/lib/scratch.sh"; source "${MEUTE_ROOT}/lib/repo_setup.sh"
 source "${MEUTE_ROOT}/lib/publish.sh"
 source "${MEUTE_ROOT}/lib/stage_run.sh"
 source "${MEUTE_ROOT}/lib/preflight.sh"
@@ -704,6 +704,8 @@ run_entry() {
   fi
   if [[ ",${TOOLS}," == *,Bash,* ]]; then
     allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
+    ! setup_wanted "$entry" \
+      || allowed_note+=$'\n\n# The runner has installed the dependencies the base commit declares. Do not\n# install any yourself.'
   fi
   python3 "$MANIFEST_PY" render "$template" \
     "REPO_NAME=${repo}" "REPO_SPEC=${spec}" "REPO_PATH=${agent_path}" \
@@ -752,6 +754,7 @@ run_entry() {
       note "  branch=${BRANCH} base=${base_ref}@${BASE_SHA:0:8} tools=${TOOLS} mode=${PERMISSION_MODE}"
       note "  allowed=${ALLOWED_TOOLS:-<none>}"
     fi
+    ! setup_wanted "$entry" || note "  setup: the repo's setup.run comes first, on the base commit"
     note "  report=${report_rel} auth=${AUTH_MODE} prompt=${prompt_file} ($(wc -c < "$prompt_file") bytes)"
     exit 0
   fi
@@ -797,7 +800,19 @@ run_entry() {
     # command, never the run.
     local -a checkout_c=()
     if (( SCRATCH_LFS_OVERRIDE )); then checkout_c=( -c core.hooksPath=/dev/null ); fi
-    if [[ "$STAGE" == resolve ]]; then
+    if (( STAGE_RUN )) && setup_wanted "$entry"; then
+      # Setup runs the checkout's own install scripts, so never the branch's: see
+      # lib/repo_setup.sh. The branch is checked out over what it installed.
+      local stage_ref="$stage_head"
+      local -a stage_detach=( --detach )
+      if [[ "$STAGE" == resolve ]]; then stage_ref="$BRANCH"; stage_detach=(); fi
+      git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q --detach "$WORKTREE" "$BASE_SHA" 9>&- \
+        || abort_entry "$entry" "worktree-add-failed"
+      copy_worktree_files "$entry"
+      setup_run "$entry" || abort_entry "$entry" "$SETUP_WHY"
+      git -C "$WORKTREE" "${checkout_c[@]}" checkout -q --force "${stage_detach[@]}" "$stage_ref" -- 9>&- \
+        || abort_entry "$entry" "worktree-add-failed"
+    elif [[ "$STAGE" == resolve ]]; then
       # The branch itself, no -b: the resolve's commit lands on it. Its tip was
       # asserted to be the reviewed head above.
       git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q "$WORKTREE" "$BRANCH" 9>&- \
@@ -819,6 +834,11 @@ run_entry() {
     copy_worktree_files "$entry"
   elif jq -e '.worktree_files | length > 0' <<< "$entry" >/dev/null; then
     note "pinned audit uses the commit checkout without worktree file overlays"
+  fi
+  # A build's checkout is the base commit. A failure is the attempt's: the ticket or
+  # the stage row stays, and no engine was started.
+  if (( ! STAGE_RUN )) && setup_wanted "$entry"; then
+    setup_run "$entry" || abort_entry "$entry" "$SETUP_WHY"
   fi
 
   local out err; out="$(mktemp)"; err="$(mktemp)"
@@ -845,6 +865,15 @@ run_entry() {
   if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]]; then
     mkdir -m 700 "${RUN_TMP}/review-tmp" || die "cannot create the review's temp directory"
     review_env=( "TMPDIR=${RUN_TMP}/review-tmp" ); engine_writable=tmp
+  fi
+  local -a SETUP_ENV=()
+  if setup_wanted "$entry"; then
+    local tests_tmp="${RUN_TMP}/review-tmp"
+    if [[ -z "$engine_writable" ]]; then
+      tests_tmp="${RUN_TMP}/tests-tmp"
+      mkdir -m 700 "$tests_tmp" || die "cannot create the tests' temp directory"
+    fi
+    setup_env "$entry" "$tests_tmp" || abort_entry "$entry" "$SETUP_WHY"
   fi
   # Both engines read the prompt on stdin, never the runner's own, which from
   # a terminal would hold the run until its timeout.
@@ -874,7 +903,7 @@ run_entry() {
     esac
     reserve_codex_run "$engine"
     ( "${engine_cd[@]}" && timeout --kill-after=30 "$TIMEOUT_SECONDS" \
-        "${ENGINE_ENV[@]}" "${review_env[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
+        "${ENGINE_ENV[@]}" "${review_env[@]}" "${SETUP_ENV[@]}" "${ENGINE_ARGV[@]}" ) 9>&- < "$engine_stdin" > "$out" 2> "$err" || rc=$?
   fi
   case "$engine" in
     claude) extract_claude "$out" || true ;;
