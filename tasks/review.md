@@ -50,13 +50,22 @@ run the repository's own tests and see whether anything catches it.
 cited test run is discarded by the runner: nothing advances and the ticket is
 reported Blocked. Run the narrowest test command that covers the change (and the
 wider suite if it is cheap), read what it prints, and report it truthfully. If
-the tests cannot run in this checkout, say so with the command and its failing
-output; that is evidence too, and it is not an `approve`.
+no test that covers the change can run in this checkout, say so with the command and
+its failing output; that is evidence too, and it is not an `approve`.
 
-The checkout may be read-only to your commands; `$TMPDIR` is writable. A test that
-fails only because of that is a limit of this review, not a fault in the change: say
-so under *Review*, and run the tests that can run. A finding must be something the
-author can fix on this branch.
+**Your sandbox is not a fault in the change.** The checkout may be read-only to your
+commands (`$TMPDIR` is writable), and every socket may be refused, a local one too
+(`listen EPERM`, `Operation not permitted`). A test that fails only because of that
+says nothing about the branch: name it under *Review*, and run the tests that can
+run. It is never a finding, and by itself no reason to withhold `approve`: a finding
+must be something the author can fix on this branch. Only if the change touches what
+those tests cover, and nothing else shows that it works, is it not an `approve`.
+
+If this prompt ends with *The tests, run by the runner*, that run was outside your
+sandbox: rely on how it ended for the tests you cannot run. If it failed, find out
+why. A failure this change causes is a finding. One it cannot have caused (another
+program on the machine, a test that fails on the base as well) is not: say how you
+know, under *Review*. Still run and cite the tests that cover the change yourself.
 
 ## What you are allowed to run
 

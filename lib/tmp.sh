@@ -29,8 +29,11 @@ tmp_init() {
 }
 
 # tests_tmp_init: TESTS_TMP, made for this run. One that is already there is a
-# dead run's: this process holds the PID now.
+# dead run's: this process holds the PID now. Asked again, this run's own is emptied.
 tests_tmp_init() {
+  if [[ -n "$TESTS_TMP" ]]; then
+    tests_tmp_remove "$RUN_TMP" && mkdir -m 700 "$TESTS_TMP"; return
+  fi
   local parent="${MEUTE_TESTS_TMPDIR:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/meute}"
   [[ "$parent" == /* ]] || return 1
   mkdir -p -m 700 "$parent" && parent="$(cd -P "$parent" && pwd)" || return 1

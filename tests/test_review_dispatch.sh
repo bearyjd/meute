@@ -163,7 +163,8 @@ test_review_dispatch() {
   hasnt "review: no -s, which would switch the profile off" "$(cat "$root/stub/codex-argv.1")" " -s "
   has "review: that directory is the review's own" "$(head -1 "$root/stub/codex-tmp.1")" "/review-tmp"
   is  "review: and holds none of the runner's files" "$(tail -n +2 "$root/stub/codex-tmp.1")" ""
-  has "review prompt: a sandbox limit is no finding" "$prompt" "a limit of this review, not a fault in the change"
+  has "review prompt: a sandbox limit is no finding" "$prompt" "It is never a finding, and by itself no reason to withhold \`approve\`"
+  has "review prompt: ...a local socket refused included" "$prompt" "every socket may be refused, a local one too"
   hasnt "review prompt: a first review has no earlier one" "$prompt" "An earlier review of this branch"
   # No stage entry survives a done row: the next queue entry is a fresh build.
   is  "done: the queue yields a build entry again" \

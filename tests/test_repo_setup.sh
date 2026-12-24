@@ -136,6 +136,84 @@ CASES
   rm "$base/offline"; review_fire "$root" >/dev/null
   is  "setup: ...and the next fire ends it"         "$(review_row_stage "$root")" "done"
 
+  # ---- setup.test: the runner runs the tests itself before each review -----------------
+  # It fails, writes over the checkout, prints a colour and a token, and works in {tmp}.
+  root="$base/tests"
+  setup_fixture "$root" '{"run":"bash install.sh","test":"bash suite.sh","env":{"MY_TMP":"{tmp}"},"path":["node_modules/bin"]}'
+  ( cd "$root/git-r" || exit 1
+    cat > suite.sh <<SUITE
+{ only-in-deps; echo "tmp=\$MY_TMP tmpdir=\$TMPDIR"; grep -c 'by the stub' f.txt; env; } >> "$root/suite-saw.\$(cat "$root/stub/ncodex" 2>/dev/null || echo 0)"
+echo x > "\$MY_TMP/left"; echo spoiled > f.txt; echo x > stray.txt; git add -A
+printf '\033[31mSUITE-ZEBRA red\033[0m\nhttps://u:hunter2zebra@h/x\n'
+exit 3
+SUITE
+    git add -A; git -c user.email=t@t -c user.name=t commit -qm suite )
+  review_fire "$root" >/dev/null
+  is  "review tests: not before a build"            "$(ls "$root" | grep -c suite-saw)" "0"
+  hasnt "review tests: ...whose prompt has none"    "$(cat "$root/stub/claude-prompt.1")" "run by the runner"
+  review_msg changes good > "$root/stub/msg.1"; review_msg approve good > "$root/stub/msg.2"
+  out="$(env PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=100 MEUTE_CODEX_QUOTA_CMD='echo 100' "$root/bin/run.sh" weekly --dry-run 2>&1)"
+  has "review tests: a dry run says it"             "$out" "the runner runs setup.test before the review"
+  is  "review tests: ...and does not run it"        "$(ls "$root" | grep -c suite-saw)" "0"
+  GH_TOKEN=tok-zebra GITHUB_TOKEN=tok-zebra CLAUDE_CODE_OAUTH_TOKEN=tok-zebra ANTHROPIC_API_KEY=tok-zebra review_fire "$root" >/dev/null
+  local saw prompt; saw="$(cat "$root/suite-saw.0")"; prompt="$(cat "$root/stub/codex-prompt.1")"
+  has "review tests: find the dependency"           "$saw" "dep"
+  is  "review tests: run the branch's code"         "$(sed -n 3p <<< "$saw")" "1"
+  hasnt "review tests: are given no credentials"    "$saw" "tok-zebra"
+  is  "review tests: get the short temp path"       "$(sed -n 2p <<< "$saw" | sed -E 's/[0-9]+( |$)/PID\1/g')" "tmp=$base/tt/PID tmpdir=$base/tt/PID"
+  is  "review tests: ...which goes with the run"    "$(ls -A "$base/tt")" ""
+  has "review tests: the reviewer reads how it ended" "$prompt" "    exit status 3, after "
+  has "review tests: ...and the command"            "$prompt" "    bash suite.sh"
+  has "review tests: ...and its output, without colour codes" "$prompt" $'\nSUITE-ZEBRA red\n'
+  hasnt "review tests: ...or secrets"               "$prompt" "hunter2zebra"
+  has "review tests: the reviewer's checkout is the commit" "$(cat "$root/stub/codex-saw.1")" "f=x|changed by the stub 1|"
+  has "review tests: ...with its dependencies"      "$(cat "$root/stub/codex-saw.1")" "dep"
+  out="$(cat "$root/reports/r/"t-review-2*.md)"
+  has "review tests: the report says it"            "$out" "bash suite.sh: exit status 3, "
+  is  "review tests: a failing suite does not decide for the reviewer" "$(review_row_stage "$root")" "resolve"
+  review_fire "$root" >/dev/null
+  is  "review tests: not before a resolve"          "$(ls "$root" | grep -c suite-saw)" "1"
+  review_fire "$root" >/dev/null
+  is  "review tests: run again at review-2, on the resolve's commit" "$(sed -n 3p "$root/suite-saw.1")" "2"
+  is  "review tests: the ticket ends done"          "$(review_row_stage "$root")" "done"
+  has "review tests: ...approved"                   "$(review_last_log "$root")" "verdict=approve"
+  is  "review tests: no worktree is left"           "$(git -C "$root/git-r" worktree list | wc -l)" "1"
+
+  # A claude reviewer has the same temp directory after them, empty.
+  root="$base/tests-claude"
+  setup_fixture "$root" '{"run":"bash install.sh","test":"touch $MY_TMP/left","env":{"MY_TMP":"{tmp}"}}'
+  python3 - "$root" <<'PY'
+import sys, yaml
+root = sys.argv[1]
+d = yaml.safe_load(open(root + "/repos.yaml"))
+d["repos"][0]["tickets"][0]["engine"] = "codex"
+yaml.safe_dump(d, open(root + "/repos.yaml", "w"), sort_keys=False)
+for stub, old, new in (("codex", 'msg="$here/msg.$n"', 'echo built >> "$wd/f.txt"; msg="$here/msg.$n"'),
+                       ("claude", 'wd="$PWD"', 'ls -A "$MY_TMP" > "$here/tmp-saw"; wd="$PWD"')):
+    path = "%s/stub/%s" % (root, stub)
+    s = open(path).read()
+    assert old in s
+    open(path, "w").write(s.replace(old, new, 1))
+PY
+  review_msg approve good > "$root/stub/msg"
+  review_fire "$root" >/dev/null
+  is  "review tests: a codex build waits for claude" "$(review_row_stage "$root")" "review"
+  review_fire "$root" >/dev/null
+  has "review tests: claude reads them too"         "$(cat "$root/stub/claude-prompt.1")" "    exit status 0, after "
+  has "review tests: ...and can use the directory"  "$(cat "$root/stub/claude-saw.1")" "writable"
+  is  "review tests: ...which they left empty"      "$(cat "$root/stub/tmp-saw")" ""
+
+  # Too slow is said, not fatal; a changed .git/config stops the review and keeps the row.
+  root="$base/tests-slow"; setup_fixture "$root" '{"run":"true","test":"echo begun; sleep 30","timeout_seconds":1}'
+  review_fire "$root" >/dev/null; review_msg approve good > "$root/stub/msg"; review_fire "$root" >/dev/null
+  has "review tests: no end is said"                "$(cat "$root/stub/codex-prompt.1")" "stopped: no end after 1s"
+  has "review tests: ...with what it printed"       "$(cat "$root/stub/codex-prompt.1")" "begun"
+  root="$base/tests-hook"; setup_fixture "$root" '{"run":"true","test":"git config core.hooksPath x"}'
+  review_fire "$root" >/dev/null; review_fire "$root" >/dev/null
+  has "review tests: a changed git config is an error" "$(review_last_log "$root")" "detail=tests-failed: setup.test changed"
+  is  "review tests: ...no reviewer ran"            "$(cat "$root/stub/ncodex" 2>/dev/null || echo 0)" "0"
+  is  "review tests: ...and the ticket stays"       "$(review_row_stage "$root")" "review"
+
   # ---- a tier with no shell runs no tests, so it needs no setup --------------------
   root="$base/noshell"; setup_fixture "$root" "$good"
   sed -i 's/tools: Read,Bash/tools: Read/' "$root/repos.yaml"

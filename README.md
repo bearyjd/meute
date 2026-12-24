@@ -1671,7 +1671,8 @@ command that makes them runnable on the repo's `repos:` entry:
 ```yaml
     setup:
       run: npm ci                      # one shell command
-      timeout_seconds: 900             # optional, 1-3600
+      test: npm test                   # optional: the runner runs it before each review and gives the reviewer the result
+      timeout_seconds: 900             # optional, 1-3600; for run and for test, each
       env: {MY_TEST_TMPDIR: "{tmp}"}   # optional, for the tests; {tmp} is a directory they may write to, with a short path
       path: [.venv/bin]                # optional: where run put commands this host lacks
 ```
@@ -1684,7 +1685,7 @@ then run `pytest`. Without uv, `python3 -m venv .venv && .venv/bin/pip install -
   resolve. The engines get no new permission. A run that only reads and reports skips it.
 - **It is not sandboxed.** Installing runs the packages' own install scripts, as you, with the network. Use it on repos whose
   dependencies you already install on this machine; `npm ci --ignore-scripts` is safer where it is enough.
-- **It only ever runs your base commit's code.** A review works on a branch an engine wrote; setup runs on the base first, and the
+- **`run` only ever runs your base commit's code.** A review works on a branch an engine wrote; setup runs on the base first, and the
   branch is checked out over the result. So a branch that adds a dependency is tested without it, and its review will say so: add
   the dependency yourself first.
 - **It must leave no trace.** The run stops, before any engine starts, if setup fails, takes too long, leaves a file git does not
@@ -1693,8 +1694,15 @@ then run `pytest`. Without uv, `python3 -m venv .venv && .venv/bin/pip install -
   can add a command but never replace one of yours.
 - A Codex review cannot write to the checkout. If the tests do, point them at `{tmp}` through `env`.
 - `{tmp}` is `~/.cache/meute/<pid>` (`MEUTE_TESTS_TMPDIR` moves the parent), short because a Unix socket's path is limited to about
-  107 bytes, and removed after the run. In a Codex review it is inside the run's own, longer, temp directory. Codex's sandbox also
-  refuses Unix sockets, so tests that open one fail in its reviews.
+  107 bytes, and removed after the run. In a Codex review it is inside the run's own, longer, temp directory.
+- **Set `test` if your tests open a socket**, a local one included. Codex's sandbox refuses them all, so a Codex reviewer can never
+  see such a suite pass, and may block good work over it. With `test`, the runner runs the suite on the reviewed commit just before
+  each review, outside that sandbox, and gives the reviewer the exit status and the end of the output; the report names both. A
+  failing suite does not end the ticket by itself: the reviewer decides whether the change caused it. The review starts later by as
+  long as your suite takes. If yours is slow, run `meute install-timers` again so that the timers allow for it.
+- **`test` is the one step that runs an engine's branch unsandboxed,** as you, with the network but without Meute's tokens. Claude's
+  own test runs already do that in a build, a resolve or a review; leave `test` out if you do not want the runner to. It may not
+  change the repo's shared `.git/config` or hooks, and whatever it does to the checkout is undone before the review.
 
 Not available with `runtime: container`, whose image carries the dependencies.
 

@@ -765,6 +765,8 @@ run_entry() {
       note "  allowed=${ALLOWED_TOOLS:-<none>}"
     fi
     ! setup_wanted "$entry" || note "  setup: the repo's setup.run comes first, on the base commit"
+    ! { (( STAGE_RUN )) && [[ "$STAGE" != resolve ]] && review_tests_wanted "$entry"; } \
+      || note "  tests: the runner runs setup.test before the review, on the reviewed commit"
     note "  report=${report_rel} auth=${AUTH_MODE} prompt=${prompt_file} ($(wc -c < "$prompt_file") bytes)"
     exit 0
   fi
@@ -838,6 +840,11 @@ run_entry() {
       git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q -b "$BRANCH" "$WORKTREE" "$BASE_SHA" 9>&- \
         || abort_entry "$entry" "worktree-add-failed"
     fi
+  fi
+  local REVIEW_TESTS_SAID=""
+  if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]] && review_tests_wanted "$entry"; then
+    review_tests_run "$entry" "$stage_head" > "${RUN_TMP}/review-tests" || abort_entry "$entry" "$SETUP_WHY"
+    cat -- "${RUN_TMP}/review-tests" >> "$prompt_file" || die "cannot add the test result to the prompt"
   fi
   if [[ -n "$collect" ]]; then collect_input "$entry" "$collect"; fi
   if [[ -z "$audit_claims" ]]; then
@@ -975,6 +982,8 @@ run_entry() {
     check_audit_claim_results "$audit_claims"
   fi
   write_report "$report_rel" "$entry" "$engine" "$lens" "$base_ref" "$err" "$run_id"
+  [[ -z "$REVIEW_TESTS_SAID" ]] || stage_report_note "$report_rel" "Tests" "$REVIEW_TESTS_SAID" \
+    || note "could not add the test result to ${report_rel}"
   if [[ -n "$run_id" ]]; then
     report_sha256="$(sha256sum < "${MEUTE_ROOT}/${report_rel}")"
     report_sha256="${report_sha256%% *}"

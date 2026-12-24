@@ -27,7 +27,7 @@ class SetupTest(unittest.TestCase):
         self.assertIn(needle, str(caught.exception))
 
     def test_accepted(self):
-        for setup in ({"run": "npm ci"},
+        for setup in ({"run": "npm ci"}, {"run": "npm ci", "test": "npm test"},
                       {"run": "npm ci", "timeout_seconds": 3600, "env": {"A_TMPDIR": "{tmp}", "N": 3, "E": ""},
                        "path": [".venv/bin", "node_modules/.bin"]}):
             check(copy.deepcopy(setup))
@@ -38,6 +38,7 @@ class SetupTest(unittest.TestCase):
                 ("must be a mapping", "npm ci"), ("must be a mapping", None),
                 ("setup.run: required", {}), ("setup.run: required", {"run": "  "}), ("setup.run: required", {"run": ["a"]}),
                 ("setup.comand: unknown field", {**run, "comand": "y"}),
+                *(("setup.test: must be", {**run, "test": bad}) for bad in ("", "  ", None, True, ["npm", "test"])),
                 *(("timeout_seconds", {**run, "timeout_seconds": bad}) for bad in (0, 3601, True, "60", 1.5)),
                 ("setup.env", {**run, "env": ["A"]}), ("every name must match", {**run, "env": {"A-B": "x"}}),
                 *(("one line of text", {**run, "env": {"A": bad}}) for bad in ("a\nb", "a\tb", True, None, 1.5, ["x"])),
@@ -70,6 +71,7 @@ class SetupTest(unittest.TestCase):
         self.assertNotIn("setup", entry(project()))
         self.assertEqual(entry(project(setup={"run": "npm ci", "env": {"N": 3}}))["setup"],
                          {"run": "npm ci", "timeout_seconds": 900, "env": {"N": "3"}, "path": []})
+        self.assertEqual(entry(project(setup={"run": "npm ci", "test": "npm test"}))["setup"]["test"], "npm test")
 
     def test_the_documented_example_is_valid(self):
         with open(os.path.join(ROOT, "repos.yaml"), encoding="utf-8") as handle:

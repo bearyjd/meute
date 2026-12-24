@@ -10,12 +10,13 @@
 UNIT_TIMEOUT_SLACK=600     # seconds on top of the longest item timeout
 UNIT_TIMEOUT_DEFAULT=1800  # manifest default, used when the queue cannot be read
 
-# The longest timeout_seconds any queued item can carry, plus the slack.
+# The longest timeout_seconds any queued item can carry, with the test run that
+# comes before its review (setup.test), plus the slack.
 unit_timeout_start_sec() {
   local longest
   longest="$({ python3 "$MANIFEST_PY" queue "$MANIFEST" daily
                python3 "$MANIFEST_PY" queue "$MANIFEST" weekly; } 2>/dev/null \
-             | jq -rs 'map(.timeout_seconds) | max // empty' 2>/dev/null)" || longest=""
+             | jq -rs 'map(.timeout_seconds + (if .setup.test then .setup.timeout_seconds else 0 end)) | max // empty' 2>/dev/null)" || longest=""
   [[ "$longest" =~ ^[0-9]+$ ]] || longest="$UNIT_TIMEOUT_DEFAULT"
   printf '%s\n' $(( longest + UNIT_TIMEOUT_SLACK ))
 }
