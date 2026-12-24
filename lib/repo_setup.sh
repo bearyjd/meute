@@ -112,7 +112,7 @@ setup_env() {
 }
 
 # end_group PGID: end what a finished command left running, so that nothing writes to
-# the checkout after it was put back. A process that made its own session gets away.
+# the checkout after it was put back. A process in a group or session of its own gets away.
 end_group() {
   local i
   kill -KILL -- "-$1" 2>/dev/null || return 0

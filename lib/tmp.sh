@@ -45,7 +45,11 @@ tests_tmp_init() {
 # dirs_writable DIR: let its owner empty it. A test may leave a directory nobody can
 # write to (Go's module cache), which no rm gets past. Directories only: a file may be
 # a hard link into a package manager's own store.
-dirs_writable() { find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || true; }
+# The first pass is the quick one; the second gets into those that could not be read.
+dirs_writable() {
+  find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} + 2>/dev/null || true
+  find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || true
+}
 
 # tests_tmp_remove <run-dir>: what its tests-tmp links to, only when that is
 # named for the same PID and belongs to this user.

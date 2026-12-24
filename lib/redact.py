@@ -65,8 +65,11 @@ def redact(data: bytes) -> bytes:
     return TOKEN_RE.sub(rb"\1" + MARK, data)
 
 
-# No token is longer than this.
+# More than a token is long.
 MARGIN = 4096
+# The word a read may have begun inside, and the next one on its line: "Bearer" is
+# what gives the word after it away.
+CUT_RE = re.compile(rb"\S*(?:\n|[^\S\n]+\S*|$)")
 # Colour and cursor codes, then every control character but tab and newline.
 TERMINAL_RE = re.compile("\x1b\\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -76,7 +79,8 @@ def tail(path: str, limit: int) -> bytes:
 
     A cut through a token leaves a piece no pattern knows, and one through a
     character leaves bytes that make codex refuse the whole prompt. So the read
-    starts MARGIN early, and what that adds is dropped after the redaction.
+    starts MARGIN early, and the words it began in are dropped after the redaction:
+    not all of MARGIN, since a log that is mostly colour codes has little else left.
     """
     with open(path, "rb") as log:
         size = log.seek(0, os.SEEK_END)
@@ -85,7 +89,7 @@ def tail(path: str, limit: int) -> bytes:
         data = log.read()
     data = redact(TERMINAL_RE.sub("", data.decode("utf-8", "ignore")).encode())
     if early:
-        data = data[MARGIN:]
+        data = data[min(CUT_RE.match(data).end(), MARGIN):]
     return data[-limit:].decode("utf-8", "ignore").encode()
 
 

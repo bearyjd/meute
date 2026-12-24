@@ -213,7 +213,7 @@ PY
     ( cd "$root/git-r" || exit 1
       git rm -q --cached .gitignore; rm .gitignore
       cat > suite.sh <<SUITE
-echo x > stray.txt; mkdir -p ro/in "\$MY_TMP/ro/in"; chmod 500 ro ro/in "\$MY_TMP/ro" "\$MY_TMP/ro/in"
+echo x > stray.txt; mkdir -p ro/in "\$MY_TMP/ro/in"; touch ro/in/f "\$MY_TMP/ro/in/f"; chmod 000 ro/in "\$MY_TMP/ro/in"; chmod 000 ro "\$MY_TMP/ro"
 { sleep 2; echo LATE > f.txt; echo ran > "$root/late"; } > /dev/null 2>&1 &
 [[ -e /proc/self/fd/9 ]] && echo "fd 9 open" > "$root/fd9"
 python3 -c 'import sys; sys.stdout.buffer.write(b"\xe2\x9c\x93" * 9000 + b"\nEND \xff ZEBRA\n")'
@@ -251,6 +251,11 @@ SUITE
   # The piece where the read itself began: codes that are taken out bring it into view.
   { head -c 9000 /dev/zero | tr '\0' .; printf ' ghp_ZEBRAZEBRAZEBRAZEBRAZEBRAZEBRA'; printf '\033[0m%.0s' {1..1269}; } > "$log"
   hasnt "review tests: a token cut where the read began" "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "ZEBRA"
+  { head -c 9000 /dev/zero | tr '\0' .; printf 'Bearer abcdefghij0123456789ZEBRA end'; printf '\033[0m%.0s' {1..1266}; } > "$log"
+  hasnt "review tests: ...or in the word before it" "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "ZEBRA"
+  # Mostly colour codes: the end is still there.
+  { printf '\033[32m.\033[39m%.0s' {1..5000}; printf '\nFAIL! one\n'; } > "$log"
+  has "review tests: coloured output keeps its end" "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "FAIL! one"
   printf 'short \342\234\223\n' > "$log"
   is  "review tests: a short log is whole"          "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "short ✓"
 
