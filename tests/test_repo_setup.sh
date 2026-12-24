@@ -19,7 +19,7 @@ path, name = sys.argv[1:]
 lines = open(path).read().split("\n")
 at = next(i for i, l in enumerate(lines) if l.startswith("n=$(("))
 probe = ('wd="$PWD"; prev=""; for a in "$@"; do [[ "$prev" != --cd ]] || wd="$a"; prev="$a"; done\n'
-         '{ command -v only-in-deps >/dev/null && only-in-deps || echo no-dep; echo "tmp=${MY_TMP:-unset}"; '
+         '{ command -v only-in-deps >/dev/null && only-in-deps || echo MISSING; echo "tmp=${MY_TMP:-unset}"; '
          '[[ -z "${MY_TMP:-}" ]] || { echo x > "$MY_TMP/w" && echo writable; }; '
          'echo "f=$(tr "\\n" "|" < "$wd/f.txt")"; echo "path=$PATH"; } > "$here/%s-saw.$n"' % name)
 lines.insert(at + 1, probe)
@@ -202,6 +202,57 @@ PY
   has "review tests: claude reads them too"         "$(cat "$root/stub/claude-prompt.1")" "    exit status 0, after "
   has "review tests: ...and can use the directory"  "$(cat "$root/stub/claude-saw.1")" "writable"
   is  "review tests: ...which they left empty"      "$(cat "$root/stub/tmp-saw")" ""
+
+  # What a suite leaves behind: a file nobody added, read-only directories, a process
+  # that writes later, output that is not UTF-8 and is cut inside a character. The
+  # repo's own .gitignore does not name node_modules. Codex refuses a prompt that is not UTF-8.
+  local who
+  for who in codex claude; do
+    root="$base/tests-mess-$who"
+    setup_fixture "$root" '{"run":"bash install.sh","test":"bash suite.sh","env":{"MY_TMP":"{tmp}"},"path":["node_modules/bin"]}'
+    ( cd "$root/git-r" || exit 1
+      git rm -q --cached .gitignore; rm .gitignore
+      cat > suite.sh <<SUITE
+echo x > stray.txt; mkdir -p ro/in "\$MY_TMP/ro/in"; chmod 500 ro ro/in "\$MY_TMP/ro" "\$MY_TMP/ro/in"
+{ sleep 2; echo LATE > f.txt; echo ran > "$root/late"; } > /dev/null 2>&1 &
+[[ -e /proc/self/fd/9 ]] && echo "fd 9 open" > "$root/fd9"
+python3 -c 'import sys; sys.stdout.buffer.write(b"\xe2\x9c\x93" * 9000 + b"\nEND \xff ZEBRA\n")'
+SUITE
+      git add suite.sh; git -c user.email=t@t -c user.name=t commit -qam suite )
+    if [[ "$who" == claude ]]; then
+      yaml_edit "$root/repos.yaml" "$root/repos.new" 'd["repos"][0]["tickets"][0]["engine"] = "codex"'; mv "$root/repos.new" "$root/repos.yaml"
+      sed -i '0,/msg="$here\/msg.$n"/s//echo built >> "$wd\/f.txt"; &/' "$root/stub/codex"
+    fi
+    sed -i 's|^wd="$PWD".*|&; ls -A "$wd" > "$here/wd-saw"; sleep 3; cp "$wd/f.txt" "$here/f-saw"|' "$root/stub/$who"
+    review_msg approve good > "$root/stub/msg"
+    review_fire "$root" >/dev/null; review_fire "$root" >/dev/null
+    prompt="$root/stub/$who-prompt.1"
+    is  "review tests mess ($who): the ticket ends done" "$(review_row_stage "$root")" "done"
+    is  "review tests mess ($who): the prompt is UTF-8" "$(iconv -f UTF-8 -t UTF-8 "$prompt" >/dev/null 2>&1 && echo yes)" "yes"
+    has "review tests mess ($who): ...and has the end of the output" "$(cat "$prompt")" "END  ZEBRA"
+    has "review tests mess ($who): the dependency is still there" "$(cat "$root/stub/$who-saw.1")" "dep"
+    hasnt "review tests mess ($who): no stray file"    "$(cat "$root/stub/wd-saw")" "stray.txt"
+    hasnt "review tests mess ($who): no read-only directory" "$(grep -x ro "$root/stub/wd-saw")" "ro"
+    is  "review tests mess ($who): what they left running was ended" "$(ls "$root" | grep -cx late)" "0"
+    hasnt "review tests mess ($who): ...and wrote nothing" "$(cat "$root/stub/f-saw")" "LATE"
+    is  "review tests mess ($who): the run lock is not theirs" "$(cat "$root/fd9" 2>/dev/null)" ""
+    is  "review tests mess ($who): no temp directory is left" "$(ls -A "$base/tt")" ""
+    is  "review tests mess ($who): no worktree is left" "$(git -C "$root/git-r" worktree list | wc -l)" "1"
+  done
+
+  # The end of a log: a token the cut goes through is not shown in part.
+  local log="$base/tail.log" cutat
+  for cutat in 10 20 33; do
+    { head -c 9000 /dev/zero | tr '\0' .; printf ' ghp_ZEBRAZEBRAZEBRAZEBRAZEBRAZEBRA'; head -c "$(( 1000 - cutat ))" /dev/zero | tr '\0' .; } > "$log"
+    hasnt "review tests: a token cut $cutat bytes from its end" "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "ZEBRA"
+  done
+  head -c 9000 /dev/zero | tr '\0' . > "$log"
+  is  "review tests: the output is bounded"         "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log" | wc -c)" "1000"
+  # The piece where the read itself began: codes that are taken out bring it into view.
+  { head -c 9000 /dev/zero | tr '\0' .; printf ' ghp_ZEBRAZEBRAZEBRAZEBRAZEBRAZEBRA'; printf '\033[0m%.0s' {1..1269}; } > "$log"
+  hasnt "review tests: a token cut where the read began" "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "ZEBRA"
+  printf 'short \342\234\223\n' > "$log"
+  is  "review tests: a short log is whole"          "$(python3 "$REPO/lib/redact.py" --tail 1000 "$log")" "short ✓"
 
   # Too slow is said, not fatal; a changed .git/config stops the review and keeps the row.
   root="$base/tests-slow"; setup_fixture "$root" '{"run":"true","test":"echo begun; sleep 30","timeout_seconds":1}'

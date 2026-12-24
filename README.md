@@ -1699,10 +1699,12 @@ then run `pytest`. Without uv, `python3 -m venv .venv && .venv/bin/pip install -
   see such a suite pass, and may block good work over it. With `test`, the runner runs the suite on the reviewed commit just before
   each review, outside that sandbox, and gives the reviewer the exit status and the end of the output; the report names both. A
   failing suite does not end the ticket by itself: the reviewer decides whether the change caused it. The review starts later by as
-  long as your suite takes. If yours is slow, run `meute install-timers` again so that the timers allow for it.
+  long as your suite takes. Name a plain test command (`npm test`), which the reviewer may cite. If your suite is slow, run `meute install-timers` again so that the timers allow for it.
 - **`test` is the one step that runs an engine's branch unsandboxed,** as you, with the network but without Meute's tokens. Claude's
   own test runs already do that in a build, a resolve or a review; leave `test` out if you do not want the runner to. It may not
-  change the repo's shared `.git/config` or hooks, and whatever it does to the checkout is undone before the review.
+  change the repo's shared `.git/config` or hooks. Before the review the runner ends what the suite left running and puts back
+  every file git does not ignore. Ignored files stay as the suite left them (installed dependencies, build output, caches), and
+  a process that started its own session is not found.
 
 Not available with `runtime: container`, whose image carries the dependencies.
 

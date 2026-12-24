@@ -844,7 +844,7 @@ run_entry() {
   local REVIEW_TESTS_SAID=""
   if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]] && review_tests_wanted "$entry"; then
     review_tests_run "$entry" "$stage_head" > "${RUN_TMP}/review-tests" || abort_entry "$entry" "$SETUP_WHY"
-    cat -- "${RUN_TMP}/review-tests" >> "$prompt_file" || die "cannot add the test result to the prompt"
+    cat -- "${RUN_TMP}/review-tests" >> "$prompt_file" || abort_entry "$entry" "cannot add the test result to the prompt"
   fi
   if [[ -n "$collect" ]]; then collect_input "$entry" "$collect"; fi
   if [[ -z "$audit_claims" ]]; then
@@ -888,7 +888,7 @@ run_entry() {
     local tests_tmp="${RUN_TMP}/review-tmp"
     # codex may write only to its own TMPDIR; everyone else gets a short path.
     if [[ -z "$engine_writable" || "$engine" != codex ]]; then
-      tests_tmp_init || die "cannot create the tests' temp directory"
+      tests_tmp_init || abort_entry "$entry" "cannot create the tests' temp directory"
       tests_tmp="$TESTS_TMP"
     fi
     setup_env "$entry" "$tests_tmp" || abort_entry "$entry" "$SETUP_WHY"

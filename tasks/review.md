@@ -50,8 +50,9 @@ run the repository's own tests and see whether anything catches it.
 cited test run is discarded by the runner: nothing advances and the ticket is
 reported Blocked. Run the narrowest test command that covers the change (and the
 wider suite if it is cheap), read what it prints, and report it truthfully. If
-no test that covers the change can run in this checkout, say so with the command and
-its failing output; that is evidence too, and it is not an `approve`.
+no test that covers the change can run, neither in this checkout nor in the runner's
+own run (below), say so with the command and its failing output; that is evidence too,
+and it is not an `approve`.
 
 **Your sandbox is not a fault in the change.** The checkout may be read-only to your
 commands (`$TMPDIR` is writable), and every socket may be refused, a local one too
@@ -65,7 +66,10 @@ If this prompt ends with *The tests, run by the runner*, that run was outside yo
 sandbox: rely on how it ended for the tests you cannot run. If it failed, find out
 why. A failure this change causes is a finding. One it cannot have caused (another
 program on the machine, a test that fails on the base as well) is not: say how you
-know, under *Review*. Still run and cite the tests that cover the change yourself.
+know, under *Review*. Still run and cite the tests that cover the change and can run
+here. If none of them can, the runner's run may be your test evidence, provided it
+covers the change: cite its command, exit status and output as it gave them, and say
+under *Review* that the runner ran it.
 
 ## What you are allowed to run
 
@@ -119,7 +123,7 @@ The test run your verdict rests on, in the shape described below.
 The `## Test evidence` section holds one group of three kinds of line for each
 test run, with no code fence. The lines start at the left margin of your message:
 
-    Command: <the test command, exactly as you ran it>
+    Command: <the test command, exactly as it was run>
     Exit status: <the integer it exited with>
     > <a line of its output, quoted verbatim>
 
