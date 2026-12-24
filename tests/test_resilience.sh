@@ -644,6 +644,14 @@ test_unit_limits() {
     has "unit limits: ${unit} service has TimeoutStartSec = max timeout + 600" "$text" "TimeoutStartSec=660"
   done
 
+  # What the runner runs before the engine (setup.run, setup.test) is allowed for.
+  yaml_edit "$root/repos.yaml" "$root/with-test.yaml" 'd["repos"][0]["setup"] = {"run": "true", "test": "true", "timeout_seconds": 100}'
+  yaml_edit "$root/repos.yaml" "$root/with-setup.yaml" 'd["repos"][0]["setup"] = {"run": "true", "timeout_seconds": 100}'
+  is "unit limits: ...plus the time for setup.run" \
+    "$(MANIFEST_PY="$REPO/lib/manifest.py" MANIFEST="$root/with-setup.yaml" MEUTE_ROOT="$root" bash -c 'source "$1"; unit_timeout_start_sec' _ "$REPO/lib/unitlimits.sh")" "760"
+  is "unit limits: ...and again for setup.test" \
+    "$(MANIFEST_PY="$REPO/lib/manifest.py" MANIFEST="$root/with-test.yaml" MEUTE_ROOT="$root" bash -c 'source "$1"; unit_timeout_start_sec' _ "$REPO/lib/unitlimits.sh")" "860"
+
   # doctor: an installed unit without the directives is flagged; one with them is not.
   local old="$FIXTURE/unitlimits/old"; mkdir -p "$old"
   printf '[Service]\nType=oneshot\nExecStart=/x/run.sh daily\n' > "$old/meute-daily.service"

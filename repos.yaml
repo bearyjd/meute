@@ -436,7 +436,11 @@ repos: []
 #                                      # an engine's branch. It runs the packages' install
 #                                      # scripts as you, unsandboxed. README, "Dependencies"
 #     run: npm ci                      # required; one shell command
-#     timeout_seconds: 900             # 1-3600
+#     test: npm test                   # optional: the runner runs it, unsandboxed, on the
+#                                      # reviewed commit before each review and shows the
+#                                      # reviewer the result. Set it if the tests open
+#                                      # sockets: codex's sandbox refuses them
+#     timeout_seconds: 900             # 1-3600, for each of the two
 #     env: {MY_TEST_TMPDIR: "{tmp}"}   # for the tests; {tmp} is a directory they may write
 #     path: [.venv/bin]                # where setup put commands the host lacks (pytest)
 #   # ---- containers and publishing (PRP-004) --------------------------------

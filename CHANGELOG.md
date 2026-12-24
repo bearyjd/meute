@@ -12,6 +12,7 @@ Roadmap and open work: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## [Unreleased]
 
 ### Fixed
+- A Codex review no longer has to block work because its sandbox refuses sockets, which made a full test run fail there whatever the branch held. `setup.test` (new, optional) names the repo's test command: the runner runs it on the reviewed commit before each review, outside that sandbox, and gives the reviewer the exit status and the end of the output. That runs the branch's code as you; it is off unless you set it. The review prompt, which contradicted itself on this, now says that a test only the sandbox stops is neither a finding nor a reason to withhold approval, unless the change touches what it covers and nothing else shows that it works.
 - A claude run that writes code is told how to delete files inside its checkout, and may (`git rm`, `git clean -fd --`). Before, its prompt listed no such command and said that nothing else would run: a report that a test run left was committed, the reviewer asked for its removal, the resolver took that to be forbidden, and the ticket ended Blocked. More test-report directories are never committed (`.vitest/`, `.stryker-tmp/`, `.hypothesis/`, `test-results/`, `playwright-report/`).
 - `{tmp}` in `setup.env` has a short path (`~/.cache/meute/<pid>`, or under `MEUTE_TESTS_TMPDIR`), so tests can open Unix sockets there. Not in a Codex review, whose sandbox refuses them.
 

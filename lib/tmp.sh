@@ -29,14 +29,26 @@ tmp_init() {
 }
 
 # tests_tmp_init: TESTS_TMP, made for this run. One that is already there is a
-# dead run's: this process holds the PID now.
+# dead run's: this process holds the PID now. Asked again, this run's own is emptied.
 tests_tmp_init() {
+  if [[ -n "$TESTS_TMP" ]]; then
+    tests_tmp_remove "$RUN_TMP" && mkdir -m 700 "$TESTS_TMP"; return
+  fi
   local parent="${MEUTE_TESTS_TMPDIR:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/meute}"
   [[ "$parent" == /* ]] || return 1
   mkdir -p -m 700 "$parent" && parent="$(cd -P "$parent" && pwd)" || return 1
   TESTS_TMP="${parent}/$$"
   ln -s "$TESTS_TMP" "${RUN_TMP}/tests-tmp" && tests_tmp_remove "$RUN_TMP" \
     && mkdir -m 700 "$TESTS_TMP"
+}
+
+# dirs_writable DIR: let its owner empty it. A test may leave a directory nobody can
+# write to (Go's module cache), which no rm gets past. Directories only: a file may be
+# a hard link into a package manager's own store.
+# The first pass is the quick one; the second gets into those that could not be read.
+dirs_writable() {
+  find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} + 2>/dev/null || true
+  find "$1" -type d ! -perm -u+rwx -exec chmod u+rwx {} \; 2>/dev/null || true
 }
 
 # tests_tmp_remove <run-dir>: what its tests-tmp links to, only when that is
@@ -47,6 +59,7 @@ tests_tmp_remove() {
   target="$(readlink -- "$1/tests-tmp")" || return 1
   [[ "$target" == /* && "${target##*/}" == "${pid%%.*}" ]] || return 0
   [[ -d "$target" && ! -L "$target" && -O "$target" ]] || return 0
+  dirs_writable "$target"
   rm -rf -- "$target"
 }
 

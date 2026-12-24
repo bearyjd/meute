@@ -578,12 +578,14 @@ def checked_setup(key: str, name: str, project: dict, defaults: dict) -> None:
     if not isinstance(setup, dict):
         raise ManifestError(f"{where}: must be a mapping with run:")
     for field in setup:
-        if field not in ("run", "timeout_seconds", "env", "path"):
-            raise ManifestError(f"{where}.{field}: unknown field (known: run, timeout_seconds, env, path)")
+        if field not in ("run", "test", "timeout_seconds", "env", "path"):
+            raise ManifestError(f"{where}.{field}: unknown field (known: run, test, timeout_seconds, env, path)")
     if (project.get("runtime") or defaults["runtime"]) != "host":
         raise ManifestError(f"{where}: host runs only; a container's image carries its dependencies")
     if not isinstance(setup.get("run"), str) or not setup["run"].strip():
         raise ManifestError(f"{where}.run: required, one shell command")
+    if "test" in setup and (not isinstance(setup["test"], str) or not setup["test"].strip()):
+        raise ManifestError(f"{where}.test: must be one shell command")
     limit = setup.get("timeout_seconds", SETUP_TIMEOUT)
     if type(limit) is not int or not 1 <= limit <= 3600:
         raise ManifestError(f"{where}.timeout_seconds: must be a whole number from 1 to 3600")
@@ -610,7 +612,8 @@ def checked_setup(key: str, name: str, project: dict, defaults: dict) -> None:
 def setup_entry(setup: dict) -> dict:
     return {"run": setup["run"], "timeout_seconds": setup.get("timeout_seconds", SETUP_TIMEOUT),
             "env": {name: str(value) for name, value in setup.get("env", {}).items()},
-            "path": list(setup.get("path", []))}
+            "path": list(setup.get("path", [])),
+            **({"test": setup["test"]} if "test" in setup else {})}
 
 
 def in_scope(project: dict) -> bool:
