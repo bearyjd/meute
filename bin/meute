@@ -58,6 +58,7 @@
 #                                 propose items: read from the repo's roadmap by an engine, new
 #                                 features an engine researched, `- [ ]` lines, or typed. Nothing is built before it is approved
 #     approve R-1... | --all      also: edit, skip, retry, restore
+#     deliver R-1 --pr N          a merged PR has its work, but not from the branch Meute built
 #     start [--sync on] | pause | stop
 #                                 work through them; finish the step, then wait; end the step now
 #     install | uninstall         the systemd user service that does the work (or: roadmap run).
