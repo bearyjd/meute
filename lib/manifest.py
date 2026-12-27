@@ -69,6 +69,9 @@ REQUIRED_TIER_KEYS = ("tools", "permission_mode", "writes_code")
 VALID_RUNTIMES = ("host", "container")
 VALID_NETWORKS = ("none", "proxied")
 VALID_ENGINES = ("claude", "codex")
+# How many times a review's `changes` may send a tier-3 branch back to its builder
+# (repos: `resolve_rounds`). The stage machine has stages for no more than these.
+MAX_RESOLVE_ROUNDS = 2
 # A tier with `collect:` has the runner gather its input before the engine
 # starts: `github` the whole account (lib/gh_triage.py), `github-project` one
 # upstream project (lib/gh_community.py). That input is third-party text, so
@@ -774,6 +777,11 @@ def checked_container_fields(key: str, name: str, project: dict, defaults: dict)
         raise ManifestError(f"{where}.review: must be true or false")
     if "review" in project and key != "repos":
         raise ManifestError(f"{where}.review: only repos: entries may set review")
+    rounds = project.get("resolve_rounds", 1)
+    if type(rounds) is not int or not 1 <= rounds <= MAX_RESOLVE_ROUNDS:
+        raise ManifestError(f"{where}.resolve_rounds: must be a whole number from 1 to {MAX_RESOLVE_ROUNDS}")
+    if "resolve_rounds" in project and key != "repos":
+        raise ManifestError(f"{where}.resolve_rounds: only repos: entries may set resolve_rounds")
 
 
 def checked_image(where: str, name: str, image: dict, runtime: str) -> None:
@@ -931,6 +939,9 @@ def build_entry(kind: str, project: dict, task_name: str, task: dict,
         # other entry reads exactly as before.
         **({"review": True} if project.get("review") and task.get("requires_specced_ticket")
            and tier.get("writes_code") and tier_name != REVIEW_TIER else {}),
+        # Said only when it is not the default, and only to a ticket's task.
+        **({"resolve_rounds": project["resolve_rounds"]}
+           if project.get("resolve_rounds", 1) > 1 and task.get("requires_specced_ticket") else {}),
         "stage_entry": False,
     }
 

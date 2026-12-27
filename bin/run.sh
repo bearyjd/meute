@@ -143,6 +143,8 @@ BASE_SHA=""
 # run is one. cleanup() reads STAGE_RUN: the branch a stage works is the ticket's
 # deliverable, never an empty scratch branch to delete.
 STAGE=""
+# The stage without its round: `review` for review-2 and -3, `resolve` for resolve-2.
+STAGE_KIND=""
 STAGE_RUN=0
 
 # --------------------------------------------------------------------------
@@ -479,17 +481,18 @@ run_entry() {
   [[ -z "$collect" || "$engine" == "claude" ]] \
     || abort_precondition "$entry" "this task runs on claude only: codex ignores the tier's tool list"
 
-  # A stage entry (PRP-004 s4.3) is a tier-3 ticket mid-pipeline: review,
-  # resolve or review-2 run below (host runtime); publish runs no engine and is
+  # A stage entry (PRP-004 s4.3) is a tier-3 ticket mid-pipeline: a review or a
+  # resolve of either round runs below (host runtime); publish runs no engine and is
   # handled whole by stage_publish (lib/stage_run.sh). The log names the stage the entry
-  # is FOR (review-2 is the review stage again).
+  # is FOR (review-2 is the review stage again, resolve-2 the resolve).
   local stage_entry stage_head=""
   stage_entry="$(jq -r '.stage_entry' <<< "$entry")"
   if [[ "$stage_entry" == "true" ]]; then
     STAGE="$(jq -r '.stage' <<< "$entry")"; STAGE_RUN=1
-    LOG_STAGE="${STAGE%-2}"
+    STAGE_KIND="${STAGE%-[0-9]}"
+    LOG_STAGE="$STAGE_KIND"
     case "$STAGE" in
-      review|review-2|resolve) ;;
+      review|review-2|review-3|resolve|resolve-2) ;;
       publish) stage_publish "$entry" ;;   # runs no engine, and never returns
       *) abort_entry "$entry" "the ${STAGE} stage is not runnable" ;;
     esac
@@ -499,7 +502,7 @@ run_entry() {
     engine="$(jq -r '.engine' <<< "$entry")"
     [[ -z "$ENGINE_OVERRIDE" || "$ENGINE_OVERRIDE" == "$engine" ]] \
       || abort_precondition "$entry" "--engine ${ENGINE_OVERRIDE} cannot retarget the ${STAGE} stage, which runs on ${engine}"
-    case "$STAGE" in
+    case "$STAGE_KIND" in
       resolve) template="${MEUTE_ROOT}/tasks/resolve.md" ;;
       *)       template="${MEUTE_ROOT}/tasks/review.md" ;;
     esac
@@ -624,11 +627,15 @@ run_entry() {
       stage_why="branch missing: ${BRANCH} no longer exists"
     elif [[ "$stage_tip" != "$stage_head" ]]; then
       stage_why="the branch moved since it was reviewed: ${BRANCH} is at ${stage_tip:0:12}, the row recorded ${stage_head:0:12}"
+    elif [[ "$STAGE" == resolve-2 ]] && (( $(jq -r '.resolve_rounds // 1' <<< "$entry") < 2 )); then
+      # The manifest is asked again, as for a publish: a row left behind by a
+      # setting since turned off spends no builder.
+      stage_why="a second resolve round is off for this repo"
     fi
     [[ -z "$stage_why" ]] || stage_block "$entry" "$stage_why"
     # Not a verdict on the ticket: the owner has the branch open, which is how a
     # draft is read. Stepped over and retried, the row untouched.
-    if [[ "$STAGE" == resolve ]] && scratch_branch_is_checked_out "$REPO_PATH" "$BRANCH"; then
+    if [[ "$STAGE_KIND" == resolve ]] && scratch_branch_is_checked_out "$REPO_PATH" "$BRANCH"; then
       abort_entry "$entry" "branch ${BRANCH} is checked out in the owner's repository"
     fi
   fi
@@ -700,15 +707,17 @@ run_entry() {
   local stage_findings="" stage_appendix="" stage_report_path=""
   # Not the real name: the reviewer is not to write it.
   (( ! STAGE_RUN )) || stage_report_path="(the runner files it)"
-  if [[ "$STAGE" == resolve ]]; then
+  if [[ "$STAGE_KIND" == resolve ]]; then
     stage_findings="$(stage_findings_text "${repo}/$(jq -r '.ticket_id' <<< "$entry")")" \
       || stage_block "$entry" "the review's findings were not recorded for this ticket"
   elif (( STAGE_RUN )); then
     stage_appendix="${RUN_TMP}/stage-appendix"
     stage_review_appendix "$(jq -r '.build_report' <<< "$entry")" "$REPO_PATH" "$BASE_SHA" "$stage_head" \
       > "$stage_appendix" || stage_block "$entry" "$STAGE_WHY"
-    [[ "$STAGE" != review-2 ]] \
-      || stage_earlier_review "${repo}/$(jq -r '.ticket_id' <<< "$entry")" >> "$stage_appendix"
+    local last_review=1
+    [[ "$STAGE" != review-2 ]] || (( $(jq -r '.resolve_rounds // 1' <<< "$entry") < 2 )) || last_review=0
+    [[ "$STAGE" == review ]] \
+      || stage_earlier_review "${repo}/$(jq -r '.ticket_id' <<< "$entry")" "$last_review" >> "$stage_appendix"
   fi
   if [[ ",${TOOLS}," == *,Bash,* ]]; then
     allowed_note+=$'\n\n# Also allowed, though not listed above: read-only git status, diff, log and\n# show. Do not use --output or redirect output into files.'
@@ -765,7 +774,7 @@ run_entry() {
       note "  allowed=${ALLOWED_TOOLS:-<none>}"
     fi
     ! setup_wanted "$entry" || note "  setup: the repo's setup.run comes first, on the base commit"
-    ! { (( STAGE_RUN )) && [[ "$STAGE" != resolve ]] && review_tests_wanted "$entry"; } \
+    ! { (( STAGE_RUN )) && [[ "$STAGE_KIND" != resolve ]] && review_tests_wanted "$entry"; } \
       || note "  tests: the runner runs setup.test before the review, on the reviewed commit"
     note "  report=${report_rel} auth=${AUTH_MODE} prompt=${prompt_file} ($(wc -c < "$prompt_file") bytes)"
     exit 0
@@ -817,14 +826,14 @@ run_entry() {
       # lib/repo_setup.sh. The branch is checked out over what it installed.
       local stage_ref="$stage_head"
       local -a stage_detach=( --detach )
-      if [[ "$STAGE" == resolve ]]; then stage_ref="$BRANCH"; stage_detach=(); fi
+      if [[ "$STAGE_KIND" == resolve ]]; then stage_ref="$BRANCH"; stage_detach=(); fi
       git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q --detach "$WORKTREE" "$BASE_SHA" 9>&- \
         || abort_entry "$entry" "worktree-add-failed"
       copy_worktree_files "$entry"
       setup_run "$entry" || abort_entry "$entry" "$SETUP_WHY"
       git -C "$WORKTREE" "${checkout_c[@]}" checkout -q --force "${stage_detach[@]}" "$stage_ref" -- 9>&- \
         || abort_entry "$entry" "worktree-add-failed"
-    elif [[ "$STAGE" == resolve ]]; then
+    elif [[ "$STAGE_KIND" == resolve ]]; then
       # The branch itself, no -b: the resolve's commit lands on it. Its tip was
       # asserted to be the reviewed head above.
       git -C "$REPO_PATH" "${checkout_c[@]}" worktree add -q "$WORKTREE" "$BRANCH" 9>&- \
@@ -842,7 +851,7 @@ run_entry() {
     fi
   fi
   local REVIEW_TESTS_SAID=""
-  if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]] && review_tests_wanted "$entry"; then
+  if (( STAGE_RUN )) && [[ "$STAGE_KIND" != resolve ]] && review_tests_wanted "$entry"; then
     review_tests_run "$entry" "$stage_head" > "${RUN_TMP}/review-tests" || abort_entry "$entry" "$SETUP_WHY"
     cat -- "${RUN_TMP}/review-tests" >> "$prompt_file" || abort_entry "$entry" "cannot add the test result to the prompt"
   fi
@@ -879,7 +888,7 @@ run_entry() {
   # A reviewer runs the branch's tests, which need a temp directory. Its own: the
   # run's holds the prompt and the verdict file, and the branch is untrusted code.
   local engine_writable=""
-  if (( STAGE_RUN )) && [[ "$STAGE" != resolve ]]; then
+  if (( STAGE_RUN )) && [[ "$STAGE_KIND" != resolve ]]; then
     mkdir -m 700 "${RUN_TMP}/review-tmp" || die "cannot create the review's temp directory"
     review_env=( "TMPDIR=${RUN_TMP}/review-tmp" ); engine_writable=tmp
   fi
@@ -1222,8 +1231,8 @@ stage_conclude() {
     ENGINE_DETAIL="$(engine_detail_clean "$ENGINE_DETAIL")"
   }
   tip="$(git -C "$REPO_PATH" rev-parse --verify -q "refs/heads/${BRANCH}^{commit}" 2>/dev/null)" || tip=""
-  case "$STAGE" in
-    review|review-2)
+  case "$STAGE_KIND" in
+    review)
       if [[ "$ENGINE_STATUS" != "ok" ]]; then
         stage_conclude_block "the ${STAGE} did not complete"; return 0
       fi
@@ -1255,13 +1264,22 @@ stage_conclude() {
             ENGINE_DETAIL="verdict=approve; ticket done (push is off for this repo), no PR"
           fi ;;
         changes)
-          if [[ "$STAGE" == review ]]; then
-            if ! stage_findings_save "$key" "$verdict_json" \
-               || ! stage_row_put "$repo" "$ticket" resolve "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+          # The one place a ticket goes back to its builder, so the one place the
+          # rounds are bounded: review opens the first, review-2 the second only
+          # where the repo asks for it, review-3 none.
+          local next=""
+          case "$STAGE" in
+            review)   next=resolve; stage_findings_clear "$key" ;;
+            review-2) (( $(jq -r '.resolve_rounds // 1' <<< "$entry") < 2 )) || next=resolve-2 ;;
+          esac
+          if [[ -n "$next" ]]; then
+            if { [[ "$next" == resolve-2 ]] && ! stage_findings_rotate "$key"; } \
+               || ! stage_findings_save "$key" "$verdict_json" \
+               || ! stage_row_put "$repo" "$ticket" "$next" "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
                     "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$stage_head"; then
-              stage_conclude_block "the review asked for changes but the resolve row could not be written"; return 0
+              stage_conclude_block "the review asked for changes but the ${next} row could not be written"; return 0
             fi
-            ENGINE_DETAIL="verdict=changes; ticket moves to resolve"
+            ENGINE_DETAIL="verdict=changes; ticket moves to ${next}"
           else
             stage_report_note "$rel" "Blocked" "$(printf 'Verdict changes after the resolve. No pull request; the branch `%s` is kept.' "$BRANCH")"
             stage_done "$entry" "$stage_head"
@@ -1274,6 +1292,8 @@ stage_conclude() {
       esac
       return 0 ;;
     resolve)
+      local after=review-2
+      [[ "$STAGE" == resolve ]] || after=review-3
       if [[ "$ENGINE_STATUS" != "ok" ]]; then
         stage_conclude_block "the resolve did not complete"; return 0
       fi
@@ -1286,13 +1306,13 @@ stage_conclude() {
       if ! git -C "$REPO_PATH" merge-base --is-ancestor "$stage_head" "$new_tip" 2>/dev/null; then
         stage_conclude_block "the resolve did not build on the reviewed commit"; return 0
       fi
-      if ! stage_row_put "$repo" "$ticket" review-2 "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
+      if ! stage_row_put "$repo" "$ticket" "$after" "$BRANCH" "$(jq -r '.base' <<< "$entry")" \
              "$(jq -r '.build_report' <<< "$entry")" "$(jq -r '.build_engine' <<< "$entry")" "$new_tip"; then
-        stage_conclude_block "the resolve committed but the review-2 row could not be written"; return 0
+        stage_conclude_block "the resolve committed but the ${after} row could not be written"; return 0
       fi
-      # Kept with the findings until review-2 ends. Without it review-2 still runs.
-      stage_answer_save "$key" "$file" || note "the resolve's answers were not kept for review-2"
-      ENGINE_DETAIL="resolved; ticket moves to review-2 at ${new_tip:0:12}" ;;
+      # Kept with the findings until the next review ends. Without it that review still runs.
+      stage_answer_save "$key" "$file" || note "the resolve's answers were not kept for ${after}"
+      ENGINE_DETAIL="resolved; ticket moves to ${after} at ${new_tip:0:12}" ;;
   esac
   return 0
 }

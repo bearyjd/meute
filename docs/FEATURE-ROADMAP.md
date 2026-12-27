@@ -102,5 +102,5 @@ Every box below is built by a pipeline that has only run against stub engines an
 - **Merging, or taking a PR out of draft.** The merge is your release decision and what moves the roadmap on.
 - **Falling back to metered API keys** when a subscription is used up. Waiting is the intended result.
 - **An issue label or a webhook that starts a build.** It may propose; a person approves.
-- **Retrying until a model says it is done.** One resolve and one second review, then it is yours.
+- **Retrying until a model says it is done.** One resolve and one second review, then it is yours; a repo may ask for one more of each (`resolve_rounds: 2`), and no more.
 - **Dependency updates.** Renovate and Dependabot do that well.

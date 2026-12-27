@@ -1,7 +1,8 @@
 """The tier-3 stage machine, queue side: state/stages -> stage entries.
 
 PRP-004 s4.3. A tier-3 ticket advances one stage per timer fire -- build,
-review, resolve, review-2, publish -- and where it stands lives in
+review, resolve, review-2, publish (and, on a repo with `resolve_rounds: 2`,
+resolve-2 and review-3 before publish) -- and where it stands lives in
 state/stages, one row per <repo>/<ticket> in lib/state.sh's kv_set_row
 format. This module reads those rows and, expanding a repo's tickets for
 the queue, turns a ticket mid-pipeline into its next stage entry;
@@ -35,8 +36,13 @@ from manifest import (
 # fire. A row exists once a build has committed, so its stage is one of these.
 # state/log's stage= column is wider: preflight and build (no row), plus
 # review, resolve and publish -- review-2 logs as `review`, it is the same
-# stage run again.
-ROW_STAGES = ("review", "resolve", "review-2", "publish", "done")
+# stage run again, and so are review-3 and (as `resolve`) resolve-2.
+#
+# The round is part of the stage's name, not a counter beside it: there is no
+# stage past review-3, so no lost or edited file can make a ticket loop.
+REVIEW_STAGES = ("review", "review-2", "review-3")
+RESOLVE_STAGES = ("resolve", "resolve-2")
+ROW_STAGES = ("review", "resolve", "review-2", "resolve-2", "review-3", "publish", "done")
 # reviewed_head is the commit the build left at the branch tip, the one a
 # review judges; publish asserts the branch is still there before it pushes
 # anything. Appended last, so the first five columns keep their meaning.
@@ -226,7 +232,7 @@ def stage_entry(item: dict, row: dict, tiers: dict) -> dict:
     review tier's alone.
     """
     stage = row["stage"]
-    if stage in ("review", "review-2"):
+    if stage in REVIEW_STAGES:
         if REVIEW_TIER not in tiers:
             raise ManifestError(
                 f"tiers.{REVIEW_TIER}: required -- state/stages has a review row "
@@ -234,7 +240,7 @@ def stage_entry(item: dict, row: dict, tiers: dict) -> dict:
         tier = tiers[REVIEW_TIER]
         profile = {**tier_profile(tier), "allowed_tools": tier.get("allowed_tools", "")}
         engine, tier_name = OTHER_ENGINE[row["engine"]], REVIEW_TIER
-    elif stage == "resolve":
+    elif stage in RESOLVE_STAGES:
         # The builder returns to its own branch under its own tier; the
         # task/repo allowlist it built with stays, so it can still verify.
         profile = tier_profile(tiers[item["tier"]])

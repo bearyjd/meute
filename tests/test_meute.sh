@@ -7123,6 +7123,7 @@ test_p26_unknown_policy_keys
 test_kv_writes_locked
 test_stages_write
 test_review_dispatch
+test_review_rounds
 test_repo_setup
 test_durable_decisions
 test_publish; test_publish_invariants

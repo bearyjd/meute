@@ -315,6 +315,22 @@ review-2                       → approve → publish / done
 publish (no engine)            → done; pr= recorded
 ```
 
+Opt-in, `resolve_rounds: 2` on a `repos:` entry (default 1, the table above;
+nothing higher is accepted):
+
+```
+review-2                       → changes → stage: resolve-2
+resolve-2 (as resolve)         → stage: review-3
+review-3                       → approve → publish / done
+                               → anything else → done; Blocked; no PR
+```
+
+The round is in the stage's name, so no counter or sidecar can be lost and let a
+ticket loop. `resolve-2` asks the manifest again: with the setting off it is
+Blocked before an engine is spent. `review-3` is told it is the last and sees
+both earlier reviews. An older Meute refuses a row naming either new stage
+(unknown stage, no queue), so let them finish before a rollback.
+
 Why per-fire rather than one fire running the loop: it keeps PRP-001 §3's
 one-unit-of-work model, so the quota gate is checked **per engine, per
 stage** (a build-engine reading says nothing about the review engine's

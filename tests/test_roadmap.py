@@ -280,6 +280,35 @@ class Local(Base):
         self.assertNotEqual(self.item()["branch"], item["branch"], "the rejected branch is kept, not reused")
         self.assertIn("An earlier attempt ended", (self.root / "stub" / "claude-prompt.2").read_text())
 
+    def test_a_second_resolve_round_is_walked_to_the_merge(self):
+        self.change(lambda d: d["repos"][0].update(resolve_rounds=2))
+        good = (self.root / "stub" / "msg").read_text()
+        changes = good.replace("verdict: approve\nfindings:", "verdict: changes\nfindings:\n  - f.txt:1 fix it")
+        for name in ("msg.1", "msg.2"):
+            (self.root / "stub" / name).write_text(changes)
+        self.add("x", "--approve")
+        self.meute("start")
+        self.meute("run")
+        self.assertEqual((self.item()["state"], self.engine_runs()), ("merge", 3), self.item())
+        said = [e["text"] for e in self.meute("status")["events"]]
+        self.assertIn("resolve: second resolve round", said)
+        self.assertIn("review-2: second resolve round", said)
+
+    def test_the_second_round_is_marked_when_the_stage_name_is_unchanged(self):
+        # Timer fires can advance a ticket two stages while the roadmap is paused.
+        self.add("x", "--approve")
+        store = roadmap.Store(str(self.root))
+        driver = roadmap.Driver(store, str(self.manifest))
+        for stored, row in (("resolve", "resolve-2"), ("review-2", "review-3")):
+            with store.edit() as doc:
+                item = roadmap.find(doc, "R-1")
+                item["ticket"] = "t"
+                roadmap.move(doc, item, stored)
+            (self.root / "state" / "stages").write_text(f"r/t\t{row}\tmeute/t\tb\tx\tclaude\t{'7' * 40}\n")
+            driver.refresh()
+            self.assertEqual((self.item()["state"], self.item()["reason"]), (stored, "second resolve round"), row)
+            self.assertIsNone(driver.observe(roadmap.find(store.read(), "R-1")), "seen once, it is no longer news")
+
     def test_stop_ends_the_engine_and_start_runs_the_step_again(self):
         stub = self.root / "stub" / "claude"
         body = stub.read_text()
