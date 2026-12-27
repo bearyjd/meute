@@ -598,9 +598,11 @@ class Driver:
             return None
         found = {"branch": row["branch"], "head": row["head"]}
         if row["stage"] != "done":
-            if "round" in row:
+            changed = row["stage"] != item["state"]
+            if "round" in row:          # the same stage names again: the reason alone may be news
                 found["reason"] = "second resolve round"
-            return {**found, "state": row["stage"]} if row["stage"] != item["state"] else None
+                changed = changed or item["reason"] != found["reason"]
+            return {**found, "state": row["stage"]} if changed else None
         said = self.last_line(item["repo"], row["branch"])
         prs = [p for p in results.read_prs(self.root).get(row["branch"], []) if row["head"] and p[2] == row["head"]]
         if len(prs) == 1:

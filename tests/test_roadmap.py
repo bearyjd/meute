@@ -294,6 +294,21 @@ class Local(Base):
         self.assertIn("resolve: second resolve round", said)
         self.assertIn("review-2: second resolve round", said)
 
+    def test_the_second_round_is_marked_when_the_stage_name_is_unchanged(self):
+        # Timer fires can advance a ticket two stages while the roadmap is paused.
+        self.add("x", "--approve")
+        store = roadmap.Store(str(self.root))
+        driver = roadmap.Driver(store, str(self.manifest))
+        for stored, row in (("resolve", "resolve-2"), ("review-2", "review-3")):
+            with store.edit() as doc:
+                item = roadmap.find(doc, "R-1")
+                item["ticket"] = "t"
+                roadmap.move(doc, item, stored)
+            (self.root / "state" / "stages").write_text(f"r/t\t{row}\tmeute/t\tb\tx\tclaude\t{'7' * 40}\n")
+            driver.refresh()
+            self.assertEqual((self.item()["state"], self.item()["reason"]), (stored, "second resolve round"), row)
+            self.assertIsNone(driver.observe(roadmap.find(store.read(), "R-1")), "seen once, it is no longer news")
+
     def test_stop_ends_the_engine_and_start_runs_the_step_again(self):
         stub = self.root / "stub" / "claude"
         body = stub.read_text()
