@@ -1729,6 +1729,7 @@ repos:
     repo: me/my-app            # with push: where the draft PR goes
     default_branch: main
     review: true               # required: nothing is delivered unreviewed
+    # resolve_rounds: 2        # a second fix round before an item ends Blocked (default 1)
     push: true                 # false: you get a reviewed local branch, and merge it yourself
     tasks: [roadmap-plan, roadmap-features, roadmap-build]
 ```
@@ -1943,13 +1944,13 @@ contains a control character or a backslash.
 
 With `review: true` a ticket advances one stage per fire (PRP-004 section 4.3),
 on `runtime: host` repos: `review` by the engine that did NOT build it, then,
-on `changes`, `resolve` by the builder and a second review in a new session, which also sees the first review's findings and the builder's answers. The
+on `changes`, `resolve` by the builder and a second review in a new session, which also sees the first review's findings and the builder's answers. By default that is the only round. `resolve_rounds: 2` on the repo (1 or 2; nothing higher is accepted) lets a second review that says `changes` send the branch back once more: `resolve-2`, then `review-3` by the reviewing engine, which sees both earlier reviews and is the last. A repo pays for it only when the second review asks: one more run of each engine, under the same hold, budget, quota, load and cap gates as any stage. Turning it off while a ticket waits at `resolve-2` ends that ticket Blocked; a ticket already at `review-3` still gets its review. Before going back to an older Meute, let second rounds finish (or delete their lines from `state/stages`): it does not know these stage names and refuses to build a queue. The
 reviewer is told to try to break the change and to run the repo's tests; its
 verdict is read by `lib/report.py verdict` (strict: the message must end with
 the one verdict block), and it only stands if the report also cites a test run
 (a `## Test evidence` section, `lib/report.py evidence`). An `approve` ends the
 ticket in `done` (`push:` off) or moves it to the publish stage (`push: true`); reject, no verdict, no evidence, a failed review or login, a
-moved branch and a second `changes` end it `done` with a Blocked note in the
+moved branch and a `changes` with no round left end it `done` with a Blocked note in the
 report and no PR. A review engine below the quota floor, or a 429 (which sets
 the 24 h hold), leaves the ticket waiting; `--engine` cannot change which
 engine reviews. A hand-written ticket stays `specced: true` after `done` until you flip it.

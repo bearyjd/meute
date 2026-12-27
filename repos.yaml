@@ -455,6 +455,13 @@ repos: []
 #                                      # image is a step-over, not a silent change.
 #                                      # Written by `meute image bump <name>` only,
 #                                      # into repos.local.yaml, never here.
+#   review: true                       # repos: only. The other engine reviews each
+#                                      # tier-3 build before anything is published
+#   resolve_rounds: 2                  # repos: only; 1 (default) or 2. With 2, a second
+#                                      # review that asks for changes sends the branch
+#                                      # back once more, then to one last review. Each
+#                                      # round is one more build-engine and one more
+#                                      # review-engine run
 #   push: true                         # repos: only. A tier-3 branch whose review
 #                                      # verdict is approve becomes a DRAFT PR on
 #                                      # `repo:`; nothing is ever merged

@@ -116,6 +116,20 @@ class CollectTests(Root):
         (self.root / "state" / "stages").write_text(f"r/t\tpublish\tmeute/t\tb\tx\tclaude\t{h1}\n")
         self.assertEqual(results.collect(str(self.root))["results"][0]["verdict"], "approve")
 
+    def test_a_second_round_keeps_the_known_stage_names_and_says_the_round(self):
+        h = "7" * 40
+        (self.root / "state" / "prs").write_text("")
+        (self.root / "state" / "log").write_text(
+            "2026-12-15T01:00:00+00:00\tweek=x\tstatus=ok\trepo=r\tbranch=meute/t"
+            "\tstage=review\tdetail=verdict=changes; ticket moves to resolve-2\n")
+        for stage, shown, verdict in (("resolve-2", "resolve", "changes"), ("review-3", "review-2", None)):
+            (self.root / "state" / "stages").write_text(f"r/t\t{stage}\tmeute/t\tb\tx\tclaude\t{h}\n")
+            item = results.collect(str(self.root))["results"][0]
+            self.assertEqual((item["stage"], item["round"], item["verdict"], item["phase"]),
+                             (shown, 2, verdict, "in-flight"), stage)
+        (self.root / "state" / "stages").write_text(f"r/t\tresolve\tmeute/t\tb\tx\tclaude\t{h}\n")
+        self.assertNotIn("round", results.collect(str(self.root))["results"][0])
+
     def test_two_prs_at_the_reviewed_head_are_no_pr(self):
         h = "7" * 40
         (self.root / "state" / "stages").write_text(f"r/t\tdone\tmeute/t\tb\tx\tclaude\t{h}\n")

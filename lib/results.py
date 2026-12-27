@@ -49,7 +49,11 @@ TEXT_MAX = 200
 STAGES_MAX_BYTES = 1 << 20
 PRS_MAX_BYTES = 1 << 20
 LOG_TAIL_BYTES = 2 << 20
-ROW_STAGES = ("review", "resolve", "review-2", "publish", "done")
+ROW_STAGES = ("review", "resolve", "review-2", "resolve-2", "review-3", "publish", "done")
+# A second resolve round (repos: `resolve_rounds: 2`) is shown under the first
+# round's stage names, with `round: 2`: clients validate the stage against a
+# fixed list, and one they do not know would cost them the whole document.
+SECOND_ROUND = {"resolve-2": "resolve", "review-3": "review-2"}
 VERDICTS = ("approve", "changes", "reject")
 CHECKS = ("none", "pending", "pass", "fail")
 HEAD_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -102,12 +106,15 @@ def read_stages(root: str) -> dict:
         if len(cols) not in (6, 7) or cols[1] not in ROW_STAGES:
             continue
         key, stage, branch = cols[0], cols[1], cols[2]
+        second = stage in SECOND_ROUND
+        stage = SECOND_ROUND.get(stage, stage)
         repo, _, ticket = key.partition("/")
         if not repo or not ticket:
             continue
         head = cols[6] if len(cols) == 7 else ""
         rows[key] = {"repo": repo, "ticket": ticket, "stage": stage, "branch": branch,
-                     "head": head if HEAD_RE.match(head) else None}
+                     "head": head if HEAD_RE.match(head) else None,
+                     **({"round": 2} if second else {})}
     return rows
 
 
@@ -188,6 +195,7 @@ def collect(root: str, limit: int = LIMIT_DEFAULT) -> dict:
             "ticket": clean(row["ticket"]),
             "phase": phase,
             "stage": row["stage"],
+            **({"round": row["round"]} if "round" in row else {}),
             "outcome": outcome,
             "verdict": verdict,
             "reviewed_head": row["head"],
@@ -218,7 +226,7 @@ def main(argv=None) -> int:
         status = r["outcome"] or r["stage"]
         head = (r["reviewed_head"] or "-")[:12]
         print(f"  {r['key'] or '-':<40} {status:<9} verdict={r['verdict'] or '-':<8} "
-              f"head={head:<12} {r['branch'] or '-'}")
+              f"head={head:<12} {r['branch'] or '-'}" + (f"  round={r['round']}" if "round" in r else ""))
         if r["pr_url"]:
             print(f"    checks={r['checks']} (snapshot)  {r['pr_url']}")
     if any(r["pr_url"] for r in doc["results"]):

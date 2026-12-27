@@ -5,6 +5,9 @@ to build; it may wait for other items. An item goes
 
     proposed -> ready -> building -> review -> (resolve -> review-2) -> publish -> merge -> delivered
 
+On a repo with `resolve_rounds: 2` the bracket may be walked twice; the item then shows
+the same states again, with "second resolve round" as its reason.
+
 A human approves an item before anything is built from it. The runner's own tier-3
 pipeline (lib/stages.py, lib/stage_run.sh) does every step from building to publish:
 this module writes the ticket, fires `bin/run.sh` for that one ticket until its row is
@@ -595,6 +598,8 @@ class Driver:
             return None
         found = {"branch": row["branch"], "head": row["head"]}
         if row["stage"] != "done":
+            if "round" in row:
+                found["reason"] = "second resolve round"
             return {**found, "state": row["stage"]} if row["stage"] != item["state"] else None
         said = self.last_line(item["repo"], row["branch"])
         prs = [p for p in results.read_prs(self.root).get(row["branch"], []) if row["head"] and p[2] == row["head"]]

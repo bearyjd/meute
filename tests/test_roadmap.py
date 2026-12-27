@@ -280,6 +280,20 @@ class Local(Base):
         self.assertNotEqual(self.item()["branch"], item["branch"], "the rejected branch is kept, not reused")
         self.assertIn("An earlier attempt ended", (self.root / "stub" / "claude-prompt.2").read_text())
 
+    def test_a_second_resolve_round_is_walked_to_the_merge(self):
+        self.change(lambda d: d["repos"][0].update(resolve_rounds=2))
+        good = (self.root / "stub" / "msg").read_text()
+        changes = good.replace("verdict: approve\nfindings:", "verdict: changes\nfindings:\n  - f.txt:1 fix it")
+        for name in ("msg.1", "msg.2"):
+            (self.root / "stub" / name).write_text(changes)
+        self.add("x", "--approve")
+        self.meute("start")
+        self.meute("run")
+        self.assertEqual((self.item()["state"], self.engine_runs()), ("merge", 3), self.item())
+        said = [e["text"] for e in self.meute("status")["events"]]
+        self.assertIn("resolve: second resolve round", said)
+        self.assertIn("review-2: second resolve round", said)
+
     def test_stop_ends_the_engine_and_start_runs_the_step_again(self):
         stub = self.root / "stub" / "claude"
         body = stub.read_text()

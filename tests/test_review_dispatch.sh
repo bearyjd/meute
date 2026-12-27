@@ -384,3 +384,125 @@ test_review_dispatch() {
   review_fire "$root" >/dev/null
   has "resolve without findings: Blocked" "$(review_last_log "$root")" "the review's findings were not recorded"
 }
+
+# $1 root, $2 the value of resolve_rounds (YAML) on the fixture's repo.
+rounds_set() {
+  sed -i '/^  resolve_rounds:/d' "$1/repos.yaml"
+  sed -i "/^  review: true\$/a\\  resolve_rounds: $2" "$1/repos.yaml"
+}
+# Build with resolve_rounds: 2, then script the three reviews. $2..$4 verdicts.
+rounds_built() {
+  local root="$1" n=0 v; review_built "$root"; rounds_set "$root" 2
+  shift
+  for v in "$@"; do
+    n=$(( n + 1 )); review_msg "$v" good > "$root/stub/msg.$n"
+    sed -i "s/REVIEW-FINDING-ZEBRA/FINDING-OF-REVIEW-$n/" "$root/stub/msg.$n"
+  done
+}
+rounds_fires() { local root="$1" i; for (( i = 0; i < $2; i++ )); do review_fire "$root" >/dev/null; done; }
+
+# repos: `resolve_rounds: 2` -- a second resolve and a third review, and no more.
+test_review_rounds() {
+  local base="$FIXTURE/review-rounds" root out p head
+
+  # ---- the whole second round, ending in approve -----------------------------
+  root="$base/approve"; rounds_built "$root" changes changes approve
+  is  "rounds: the setting reaches the queue entry" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly | jq -r .resolve_rounds)" "2"
+  rounds_fires "$root" 3
+  is  "rounds: review-2 changes moves to resolve-2" "$(review_row_stage "$root")" "resolve-2"
+  has "rounds: ...and the log says so"        "$(review_last_log "$root")" "verdict=changes; ticket moves to resolve-2"
+  has "rounds: review-2 knows it is not the last review" "$(cat "$root/stub/codex-prompt.2")" "preference costs another round"
+  head="$(cut -f7 "$root/state/stages")"
+  review_fire "$root" >/dev/null
+  is  "rounds: resolve-2 moves to review-3"   "$(review_row_stage "$root")" "review-3"
+  has "rounds: resolve-2 runs on the build engine" "$(review_last_log "$root")" "engine=claude"
+  has "rounds: resolve-2 logs as resolve"     "$(review_last_log "$root")" "stage=resolve"$'\t'
+  is  "rounds: resolve-2 commits on the reviewed head" \
+      "$(git -C "$root/git-r" merge-base --is-ancestor "$head" "$(cut -f7 "$root/state/stages")" && echo yes)" "yes"
+  p="$(cat "$root/stub/claude-prompt.3")"
+  has   "rounds: resolve-2 gets the second review's finding" "$p" "FINDING-OF-REVIEW-2"
+  hasnt "rounds: ...and not the first's"      "$p" "FINDING-OF-REVIEW-1"
+  review_fire "$root" >/dev/null
+  is  "rounds: review-3 approve ends in done" "$(review_row_stage "$root")" "done"
+  has "rounds: review-3 runs on the other engine" "$(review_last_log "$root")" "engine=codex"
+  has "rounds: review-3 logs as review"       "$(review_last_log "$root")" "stage=review"$'\t'
+  has "rounds: review-3 is a tier3-review run" "$(review_last_log "$root")" "tier=tier3-review"
+  p="$(cat "$root/stub/codex-prompt.3")"
+  has   "rounds: review-3 sees the second review's finding" \
+        "$(sed -n '/^<<<EARLIER-FINDINGS-/,/^EARLIER-FINDINGS-/p' <<< "$p")" "FINDING-OF-REVIEW-2"
+  has   "rounds: ...and the first's, as the one before" \
+        "$(sed -n '/^<<<FIRST-REVIEW-/,/^FIRST-REVIEW-/p' <<< "$p")" "FINDING-OF-REVIEW-1"
+  has   "rounds: ...with the answer it got"   "$(sed -n '/^<<<FIRST-REVIEW-/,/^FIRST-REVIEW-/p' <<< "$p")" "The author answered:"
+  has   "rounds: review-3 is told it is the last" "$p" "is the last review"
+  has   "rounds: review-3 judges the diff with both resolves" "$p" "+changed by the stub 3"
+  is    "rounds: three builder runs, three reviews" "$(cat "$root/stub/nclaude") $(cat "$root/stub/ncodex")" "3 3"
+  is    "rounds: no sidecar survives done"    "$(ls "$root/state/stage-findings" | wc -l)" "0"
+  [[ ! -e "$root/stub/gh-calls" ]] && ok "rounds: no gh call with push off" || bad "rounds: no gh call with push off" "called"
+
+  # ---- the bound: a third `changes` is Blocked --------------------------------
+  root="$base/bound"; rounds_built "$root" changes changes changes
+  rounds_fires "$root" 5
+  has "rounds: review-3 changes is Blocked"   "$(review_last_log "$root")" "verdict=changes after resolve; blocked, no PR"
+  is  "rounds: ...and done"                   "$(review_row_stage "$root")" "done"
+  review_fire "$root" >/dev/null
+  is  "rounds: never a third resolve"         "$(cat "$root/stub/ncodex")" "3"
+
+  # ---- the default, said or not, is one round ---------------------------------
+  root="$base/one"; review_built "$root"; rounds_set "$root" 1
+  review_msg changes good > "$root/stub/msg"; rounds_fires "$root" 3
+  is  "rounds 1: review-2 changes ends the ticket" "$(review_row_stage "$root")" "done"
+  has "rounds 1: review-2 is told it is the last" "$(cat "$root/stub/codex-prompt.2")" "is the last review"
+  hasnt "rounds 1: the queue entry says nothing" \
+      "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" queue "$root/repos.yaml" weekly)" "resolve_rounds"
+
+  # ---- turned off under a row at resolve-2 -------------------------------------
+  root="$base/off"; rounds_built "$root" changes changes; rounds_fires "$root" 3
+  rounds_set "$root" 1
+  review_fire "$root" >/dev/null
+  has "rounds off: resolve-2 is Blocked"      "$(review_last_log "$root")" "a second resolve round is off for this repo"
+  is  "rounds off: done"                      "$(review_row_stage "$root")" "done"
+  is  "rounds off: no builder was spent"      "$(cat "$root/stub/nclaude")" "2"
+
+  # ---- the gates hold the second round as they hold the first -----------------
+  root="$base/gates"; rounds_built "$root" changes changes approve; rounds_fires "$root" 3
+  out="$(env PATH="$root/stub:$PATH" MEUTE_QUOTA_STUB=10 MEUTE_CODEX_QUOTA_CMD='echo 100' "$root/bin/run.sh" weekly 2>&1)"
+  has "rounds: resolve-2 waits below the quota floor" "$out" "claude quota 10% below floor 30%"
+  env MEUTE_ROOT="$root" "$root/bin/meute" pause --for 1h >/dev/null 2>&1
+  review_fire "$root" >/dev/null
+  is  "rounds: resolve-2 waits on a hold"     "$(cat "$root/stub/nclaude")" "2"
+  rm -f "$root/state/hold"
+  : > "$root/stub/claude-429"; review_fire "$root" >/dev/null
+  is  "rounds: a 429 leaves the row at resolve-2" "$(review_row_stage "$root")" "resolve-2"
+  rm -f "$root/stub/claude-429" "$root/state/hold"
+  review_fire "$root" >/dev/null
+  is  "rounds: ...and the retry resolves"     "$(review_row_stage "$root")" "review-3"
+  out="$(REVIEW_CODEX_QUOTA='echo 10' review_fire "$root")"
+  has "rounds: review-3 waits below the reviewer's floor" "$out" "codex quota 10% below floor 30%"
+  is  "rounds: ...with the row kept"          "$(review_row_stage "$root")" "review-3"
+
+  # ---- resolve-2 that changes nothing, and reject at review-2 -----------------
+  root="$base/noop"; rounds_built "$root" changes changes; rounds_fires "$root" 3
+  : > "$root/stub/edit"; review_fire "$root" >/dev/null
+  has "rounds: an empty resolve-2 is Blocked" "$(review_last_log "$root")" "the resolve changed nothing"
+  root="$base/reject"; rounds_built "$root" changes reject; rounds_fires "$root" 3
+  is  "rounds: reject at review-2 is still final" "$(review_row_stage "$root")" "done"
+
+  # ---- push on: review-3's approve reaches publish ----------------------------
+  root="$base/push"; review_built "$root" true; rounds_set "$root" 2
+  review_msg changes good > "$root/stub/msg"; review_msg approve good > "$root/stub/msg.3"
+  rounds_fires "$root" 5
+  is  "rounds: push on, review-3 approve moves to publish" "$(review_row_stage "$root")" "publish"
+
+  # ---- the value is bounded at validation -------------------------------------
+  root="$base/valid"; review_fixture "$root"
+  local value
+  for value in 0 3 true '"2"' 2.0 null; do
+    rounds_set "$root" "$value"
+    has "rounds: resolve_rounds $value is refused" \
+        "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" validate "$root/repos.yaml" 2>&1 || true)" \
+        "repos.r.resolve_rounds: must be a whole number from 1 to 2"
+  done
+  rounds_set "$root" 2
+  is  "rounds: 2 validates" "$(MEUTE_ROOT="$root" python3 "$REPO/lib/manifest.py" validate "$root/repos.yaml" >/dev/null 2>&1; echo $?)" "0"
+}
