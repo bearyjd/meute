@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -345,6 +346,95 @@ class Local(Base):
         self.meute("run")
         self.assertEqual(self.item("R-2")["state"], "merge", self.item("R-2"))
         self.assertNotIn("web_search", (self.root / "stub" / "codex-argv.2").read_text(), "a review gets no web")
+
+
+class Deliver(Base):
+    """A merged PR has an item's work, but not from the branch Meute built."""
+
+    def built(self):
+        self.change(lambda d: d["repos"][0].update(repo="owner/name"))
+        self.add("x", "--approve")
+        self.add("next", "--after", "R-1")
+        self.meute("start")
+        self.meute("run")
+        item = self.item()
+        self.assertEqual(item["state"], "merge", item)
+        return item
+
+    def github(self, **said):
+        (self.root / "stublog").mkdir(exist_ok=True)
+        (self.root / "stublog" / "pr-state").write_text(json.dumps(
+            {"state": "MERGED", "baseRefName": "main", "title": "Reworked", "mergeCommit": {"oid": self.git("rev-parse", "main")},
+             **said}))
+
+    def test_a_reworked_item_is_delivered_and_frees_its_place(self):
+        item = self.built()
+        head = self.git("rev-parse", item["branch"])
+        self.assertIn("deliver", item["actions"])
+        self.github()
+        said = self.meute("deliver", "R-1", "--pr", "42")["message"]
+        for part in ("owner/name#42", "Reworked", item["branch"], head):
+            self.assertIn(part, said)
+        now = self.item()
+        self.assertEqual((now["state"], now["needs_pull"], now["pr_url"], now["actions"]),
+                         ("delivered", False, "https://github.com/owner/name/pull/42", []))
+        self.assertEqual(self.item("R-2")["waits_for"], [])
+        self.assertNotIn(item["branch"], self.git("branch", "--list"))
+        self.assertEqual(self.meute("deliver", "R-1", "--pr", "42", status=4)["error"], "state")
+
+    def test_what_waits_for_it_waits_for_the_pull(self):
+        self.built()
+        self.github(mergeCommit={"oid": "f" * 40})
+        self.meute("deliver", "R-1", "--pr", "https://github.com/Owner/name/pull/42")
+        self.assertEqual((self.item()["needs_pull"], self.item("R-2")["waits_for"]), (True, ["R-1"]))
+
+    def test_a_skipped_item_can_be_corrected_and_the_remote_names_the_repo(self):
+        self.built()
+        self.meute("skip", "R-1")
+        self.github()
+        self.change(lambda d: d["repos"][0].pop("repo"))
+        self.assertEqual(self.meute("deliver", "R-1", "--pr", "42", status=4)["error"], "setup")
+        self.git("remote", "add", "origin", "git@github.com:owner/name.git")
+        self.meute("deliver", "R-1", "--pr", "#42")
+        self.assertEqual(self.item()["state"], "delivered")
+
+    def test_a_branch_that_moved_is_kept(self):
+        item = self.built()
+        self.git("branch", "-f", item["branch"], "main")
+        self.github()
+        self.assertIn("was kept", self.meute("deliver", "R-1", "--pr", "42")["message"])
+        self.assertIn(item["branch"], self.git("branch", "--list"))
+
+    def test_without_proof_of_the_merge_nothing_changes(self):
+        item = self.built()
+        path = self.root / "state" / "roadmap.json"
+        before = path.read_text()
+        for said, error in (({"state": "OPEN"}, "not-merged"), ({"state": "CLOSED"}, "not-merged"),
+                            ({"baseRefName": "other"}, "not-merged"), ({"mergeCommit": None}, "github")):
+            self.github(**said)
+            self.assertEqual(self.meute("deliver", "R-1", "--pr", "42", status=4)["error"], error, said)
+        (self.root / "stublog" / "pr-state").write_text("not json")
+        self.assertEqual(self.meute("deliver", "R-1", "--pr", "42", status=4)["error"], "github")
+        self.github()
+        for pr in ("0", "-R", "42x", "https://github.com/other/name/pull/42", "https://example.com/owner/name/pull/42"):
+            self.assertEqual(self.meute("deliver", "R-1", f"--pr={pr}", status=2)["error"], "invalid", pr)
+        self.assertEqual(self.meute("deliver", "R-2", "--pr", "42", status=4)["error"], "state", "never built")
+        self.assertEqual(path.read_text(), before)
+        self.assertIn(item["branch"], self.git("branch", "--list"))
+
+    def test_a_retry_meanwhile_wins(self):
+        self.built()
+        store = roadmap.Store(str(self.root))
+        fleet = roadmap.Fleet(str(self.root), str(self.manifest))
+        said = {"state": "MERGED", "baseRefName": "main", "title": "t", "mergeCommit": {"oid": "f" * 40}}
+
+        def answer(*_args):
+            with store.edit() as doc:
+                roadmap.move(doc, roadmap.find(doc, "R-1"), "blocked", "changed meanwhile")
+            return said
+        with mock.patch.object(roadmap, "ask_pr", answer), self.assertRaises(roadmap.Refused) as caught:
+            roadmap.deliver(store, fleet, "R-1", "42")
+        self.assertEqual((caught.exception.code, self.item()["state"]), ("stale", "blocked"))
 
 
 class Published(Base):

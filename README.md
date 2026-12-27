@@ -1770,7 +1770,11 @@ What to expect:
   failed, only publishing is repeated.
 - **A merge counts once your local base branch has it,** because that is what the next item is built on. Pull it yourself, or
   use `start --sync on` to let Meute fast-forward the base branch when the checkout is clean.
-- **The merged draft's local branch is deleted,** if it is still at the reviewed commit. Branches on GitHub are left alone.
+- **Did you change the work before merging it,** or merge it in another pull request? Then Meute cannot see that the item is done.
+  `meute roadmap deliver R-1 --pr 42` tells it. Meute asks GitHub (read-only, with your `gh` login) that the pull request is merged
+  into the item's base branch; it cannot check that the work in it is this item's. It works on an item that is blocked, ready to
+  merge or skipped, and cannot be undone. An item that waits for this one starts once your local base branch has the merge.
+- **The delivered draft's local branch is deleted,** if it is still at the commit Meute recorded; `deliver` prints that commit. Branches on GitHub are left alone.
 
 The state is in `state/roadmap.json`. The Meute Fleet plugin for Paseo shows and controls the same roadmap through these commands.
 

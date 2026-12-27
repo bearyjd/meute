@@ -11,7 +11,7 @@ this module writes the ticket, fires `bin/run.sh` for that one ticket until its 
 done, and reads the outcome from the files the runner writes. Every gate the timers
 obey (hold, budget, quota floor, load, the tier-3 cap) applies, because the fires are
 not forced. Meute never merges: an item waits at `merge` until GitHub says a human
-merged its draft PR, and items that wait for it start only once the merge is in the
+merged its draft PR (or `deliver` names the merged PR that has its work instead), and items that wait for it start only once the merge is in the
 local base branch.
 
 Two halves that never call each other:
@@ -44,6 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import manifest  # noqa: E402
 import results  # noqa: E402
+from gh_origin import github_name  # noqa: E402
 
 SCHEMA = 1
 UNIT = "meute-roadmap.service"
@@ -228,8 +229,8 @@ def waits_for(doc: dict, item: dict) -> list:
     return [dep for dep in item["after"] if not satisfied(doc, dep)]
 
 
-ACTIONS = {"proposed": ["approve", "skip"], "ready": ["skip"], "blocked": ["retry", "skip"],
-           "merge": ["skip"], "skipped": ["restore"]}
+ACTIONS = {"proposed": ["approve", "skip"], "ready": ["skip"], "blocked": ["retry", "skip", "deliver"],
+           "merge": ["skip", "deliver"], "skipped": ["restore", "deliver"]}
 
 
 def driver_info(store: Store) -> dict | None:
@@ -429,6 +430,8 @@ def control(store: Store, fleet: Fleet, args) -> dict:
                     raise Refused("invalid", "that would make the items wait for each other", 2)
             move(doc, item, "proposed")
         return {"message": f"{args.id} changed; it needs approval again"}
+    if verb == "deliver":
+        return deliver(store, fleet, args.id, args.pr)
     with store.edit() as doc:   # retry, skip, restore
         item = find(doc, args.id)
         if verb not in ACTIONS.get(item["state"], []):
@@ -454,6 +457,84 @@ def control(store: Store, fleet: Fleet, args) -> dict:
             message = f"{item['id']} will be tried again"
         running = doc["desired"] == "running"
     return {"message": message + ". " + (woken(store) if running else "The roadmap is not running.")}
+
+
+def ask_pr(repo: str, number: str, fields: str) -> dict:
+    """What GitHub says about a pull request (read-only), or {} when it could not be asked."""
+    try:
+        done = subprocess.run(["gh", "pr", "view", "-R", repo, number, "--json", fields],
+                              capture_output=True, text=True, timeout=40, stdin=subprocess.DEVNULL,
+                              env={**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"})
+        said = json.loads(done.stdout) if done.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    return said if isinstance(said, dict) else {}
+
+
+def deliver(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
+    """Record that a merged pull request, which Meute cannot match to the item itself, has its work."""
+    def deliverable(doc: dict) -> dict:
+        item = find(doc, item_id)
+        if "deliver" not in ACTIONS.get(item["state"], []):
+            raise Refused("state", f"{item_id} is {item['state']}: it cannot be marked delivered")
+        return item
+
+    was = dict(deliverable(store.read()))
+    name = was["repo"]
+    repo = fleet.repo(name).get("repo") or github_name(fleet.git(name, "remote", "get-url", "origin").stdout)
+    if not repo:
+        raise Refused("setup", f"no GitHub repository is known for {name}: set repo: owner/name on it")
+    base = fleet.base(name).removeprefix("origin/")
+    if base == "HEAD":
+        raise Refused("setup", f"set default_branch on {name}")
+    match = PR_RE.fullmatch(pr)
+    if not match and not re.fullmatch(r"#?[1-9][0-9]{0,9}", pr):
+        raise Refused("invalid", "--pr takes a pull request number or its https://github.com/... address", 2)
+    if match and match[1].casefold() != repo.casefold():
+        raise Refused("invalid", f"that pull request is not in {repo}", 2)
+    number = match[2] if match else pr.lstrip("#")
+    said = ask_pr(repo, number, "state,mergeCommit,baseRefName,title")
+    if not said:
+        raise Refused("github", f"GitHub gave no answer about {repo}#{number}; nothing was changed")
+    if said.get("state") != "MERGED":
+        raise Refused("not-merged", f"{repo}#{number} is not merged")
+    if said.get("baseRefName") != base:
+        raise Refused("not-merged", f"{repo}#{number} was not merged into {base}")
+    merged = str((said.get("mergeCommit") or {}).get("oid") or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", merged):
+        raise Refused("github", f"GitHub names no merge commit for {repo}#{number}; nothing was changed")
+    url = f"https://github.com/{repo}/pull/{number}"
+    with store.edit() as doc:
+        item = deliverable(doc)
+        if any(item[k] != was[k] for k in ("state", "ticket", "branch", "head")):
+            raise Refused("stale", f"{item_id} changed meanwhile; look again", 3)
+        item.update(pr_url=url, merged=merged, checks=None, in_base=False)
+        item["in_base"] = has_merge(fleet, item)
+        move(doc, item, "delivered")
+        event(doc, f"marked delivered by {url}", item_id)
+        running = doc["desired"] == "running"
+    message = f"{item_id} is delivered by {repo}#{number} ({results.clean(said.get('title'), 120) or 'no title'})"
+    if was["branch"]:
+        tip = drop_branch(fleet, was)
+        if tip:
+            message += f". Its local branch {was['branch']} was deleted (it was at {tip})"
+        elif fleet.git(name, "rev-parse", "--verify", "-q", f"refs/heads/{was['branch']}").returncode == 0:
+            message += f". Its local branch {was['branch']} was kept, as it could not be deleted safely: it still counts as a draft"
+    return {"message": message + ". " + (woken(store) if running else "The roadmap is not running.")}
+
+
+def drop_branch(fleet: Fleet, item: dict) -> str | None:
+    """Delete a delivered item's local branch, only at the very commit that was reviewed, and
+    return that commit. The tier-3 cap counts every local draft: three would jam the roadmap."""
+    ref = f"refs/heads/{item['branch']}"
+    tip = fleet.git(item["repo"], "rev-parse", "--verify", "-q", ref).stdout.strip()
+    if tip and tip == item["head"] and fleet.git(item["repo"], "branch", "-D", "--", item["branch"]).returncode == 0:
+        return tip
+    return None
+
+
+def has_merge(fleet: Fleet, item: dict) -> bool:
+    return fleet.git(item["repo"], "merge-base", "--is-ancestor", item["merged"], fleet.base(item["repo"])).returncode == 0
 
 
 def retire(item: dict) -> None:
@@ -547,14 +628,7 @@ class Driver:
         match = PR_RE.fullmatch(item["pr_url"])
         if not match:
             return None
-        try:
-            done = subprocess.run(["gh", "pr", "view", "-R", match[1], match[2], "--json",
-                                   "state,mergeCommit,statusCheckRollup"], capture_output=True, text=True, timeout=40,
-                                  stdin=subprocess.DEVNULL,
-                                  env={**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1"})
-            said = json.loads(done.stdout) if done.returncode == 0 else {}
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            said = {}
+        said = ask_pr(match[1], match[2], "state,mergeCommit,statusCheckRollup")
         if said.get("state") == "MERGED":
             merged = (said.get("mergeCommit") or {}).get("oid")
             return self.delivered(item, merged)
@@ -576,20 +650,15 @@ class Driver:
         return self.delivered(item, tip)
 
     def delivered(self, item: dict, merged: str | None) -> dict:
-        # The tier-3 cap counts every local draft branch. The merged one is dropped, only at
-        # the very commit that was reviewed, or three deliveries would jam the roadmap.
-        tip = self.fleet.git(item["repo"], "rev-parse", "--verify", "-q", f"refs/heads/{item['branch']}").stdout.strip()
-        if tip and tip == item["head"]:
-            self.fleet.git(item["repo"], "branch", "-D", "--", item["branch"])
+        drop_branch(self.fleet, item)
         item = {**item, "merged": merged}
         return {"state": "delivered", "merged": merged, "in_base": self.in_base(item), "reason": None}
 
     def in_base(self, item: dict) -> bool:
         if not item["merged"]:
             return False
-        have = lambda: self.fleet.git(item["repo"], "merge-base", "--is-ancestor", item["merged"],  # noqa: E731
-                                      self.fleet.base(item["repo"])).returncode == 0
-        return have() or (self.store.read()["sync"] and self.pull(item["repo"]) and have())
+        return has_merge(self.fleet, item) or (
+            self.store.read()["sync"] and self.pull(item["repo"]) and has_merge(self.fleet, item))
 
     def pull(self, repo: str) -> bool:
         """Opt-in (`start --sync on`): fast-forward the local base branch, or leave it alone."""
@@ -968,6 +1037,9 @@ def parser() -> argparse.ArgumentParser:
     for name, text in (("retry", "try a blocked item again"), ("skip", "leave an item out"),
                        ("restore", "propose a skipped item again")):
         verb(name, text).add_argument("id")
+    given = verb("deliver", "mark an item delivered by a merged pull request, and delete its local draft branch")
+    given.add_argument("id")
+    given.add_argument("--pr", required=True, help="the merged pull request: its number or address")
     return top
 
 
