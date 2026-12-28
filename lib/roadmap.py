@@ -153,6 +153,7 @@ def find(doc: dict, item_id: str) -> dict:
 def move(doc: dict, item: dict, state: str, reason: str | None = None) -> None:
     if item["state"] != state:
         item["tries"] = 0
+        item.pop("delivery", None)      # asked about the state it was in
         event(doc, state + (f": {reason}" if reason else ""), item["id"])
     item.update(state=state, reason=reason, updated=now())
 
@@ -260,6 +261,7 @@ def view(store: Store, fleet: Fleet) -> dict:
                                                "branch", "pr_url", "checks", "report", "updated")},
                       "waits_for": waits_for(doc, item) if item["state"] in ("proposed", "ready") else [],
                       "needs_pull": item["state"] == "delivered" and not item["in_base"],
+                      "delivery": item.get("delivery"),
                       "rev": item_rev(item), "actions": ACTIONS.get(item["state"], [])})
     names = sorted({i["repo"] for i in doc["items"] if i["state"] not in ("delivered", "skipped")}
                    | ({doc["plan"]["repo"]} if doc["plan"] else set()))
@@ -434,7 +436,7 @@ def control(store: Store, fleet: Fleet, args) -> dict:
             move(doc, item, "proposed")
         return {"message": f"{args.id} changed; it needs approval again"}
     if verb == "deliver":
-        return deliver(store, fleet, args.id, args.pr)
+        return (request_delivery if args.later else deliver)(store, fleet, args.id, args.pr)
     with store.edit() as doc:   # retry, skip, restore
         item = find(doc, args.id)
         if verb not in ACTIONS.get(item["state"], []):
@@ -474,16 +476,15 @@ def ask_pr(repo: str, number: str, fields: str) -> dict:
     return said if isinstance(said, dict) else {}
 
 
-def deliver(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
-    """Record that a merged pull request, which Meute cannot match to the item itself, has its work."""
-    def deliverable(doc: dict) -> dict:
-        item = find(doc, item_id)
-        if "deliver" not in ACTIONS.get(item["state"], []):
-            raise Refused("state", f"{item_id} is {item['state']}: it cannot be marked delivered")
-        return item
+def deliverable(doc: dict, item_id: str) -> dict:
+    item = find(doc, item_id)
+    if "deliver" not in ACTIONS.get(item["state"], []):
+        raise Refused("state", f"{item_id} is {item['state']}: it cannot be marked delivered")
+    return item
 
-    was = dict(deliverable(store.read()))
-    name = was["repo"]
+
+def named_pr(fleet: Fleet, name: str, pr: str):
+    """(owner/name, base branch, number) of the pull request a repo's --pr names. Asks nobody."""
     repo = fleet.repo(name).get("repo") or github_name(fleet.git(name, "remote", "get-url", "origin").stdout)
     if not repo:
         raise Refused("setup", f"no GitHub repository is known for {name}: set repo: owner/name on it")
@@ -495,7 +496,26 @@ def deliver(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
         raise Refused("invalid", "--pr takes a pull request number or its https://github.com/... address", 2)
     if match and match[1].casefold() != repo.casefold():
         raise Refused("invalid", f"that pull request is not in {repo}", 2)
-    number = match[2] if match else pr.lstrip("#")
+    return repo, base, match[2] if match else pr.lstrip("#")
+
+
+def request_delivery(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
+    """`deliver --later`: only note the request, for a caller with no GitHub login. The driver checks it."""
+    with store.edit() as doc:
+        item = deliverable(doc, item_id)
+        repo, _, number = named_pr(fleet, item["repo"], pr)
+        item["delivery"] = {"pr": f"https://github.com/{repo}/pull/{number}", "state": "waiting",
+                            "message": None, "at": now()}
+        event(doc, f"asked to mark it delivered by {repo}#{number}", item_id)
+    return {"message": f"Meute will ask GitHub about {repo}#{number} and mark {item_id} delivered if it is merged. "
+                       + woken(store)}
+
+
+def deliver(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
+    """Record that a merged pull request, which Meute cannot match to the item itself, has its work."""
+    was = dict(deliverable(store.read(), item_id))
+    name = was["repo"]
+    repo, base, number = named_pr(fleet, name, pr)
     said = ask_pr(repo, number, "state,mergeCommit,baseRefName,title")
     if not said:
         raise Refused("github", f"GitHub gave no answer about {repo}#{number}; nothing was changed")
@@ -508,8 +528,8 @@ def deliver(store: Store, fleet: Fleet, item_id: str, pr: str) -> dict:
         raise Refused("github", f"GitHub names no merge commit for {repo}#{number}; nothing was changed")
     url = f"https://github.com/{repo}/pull/{number}"
     with store.edit() as doc:
-        item = deliverable(doc)
-        if any(item[k] != was[k] for k in ("state", "ticket", "branch", "head")):
+        item = deliverable(doc, item_id)
+        if any(item.get(k) != was.get(k) for k in ("state", "ticket", "branch", "head", "delivery")):
             raise Refused("stale", f"{item_id} changed meanwhile; look again", 3)
         item.update(pr_url=url, merged=merged, checks=None, in_base=False)
         item["in_base"] = has_merge(fleet, item)
@@ -684,9 +704,32 @@ class Driver:
         except subprocess.TimeoutExpired:
             return False
 
+    def check_delivery(self, item: dict) -> None:
+        """A `deliver --later` request. No answer from GitHub is tried again; anything else is final."""
+        asked = item["delivery"]
+        try:
+            said = deliver(self.store, self.fleet, item["id"], asked["pr"])["message"]
+        except Refused as error:
+            if error.code == "stale":
+                return
+            with self.store.edit() as doc:
+                mine = find(doc, item["id"])
+                if mine.get("delivery") != asked:
+                    return
+                state = "waiting" if error.code == "github" else "refused"
+                if (state, error.message) != (asked["state"], asked["message"]):
+                    mine["delivery"] = {**asked, "state": state, "message": error.message}
+                    event(doc, f"not marked delivered: {error.message}", item["id"])
+            return
+        with self.store.edit() as doc:
+            event(doc, said, item["id"])
+
     def refresh(self) -> None:
         for item in self.store.read()["items"]:
             try:
+                if (item.get("delivery") or {}).get("state") == "waiting":
+                    self.check_delivery(item)
+                    item = find(self.store.read(), item["id"])
                 seen = self.observe(item)
             except (Refused, manifest.ManifestError, subprocess.TimeoutExpired, OSError):
                 continue          # one repo that cannot be read must not stop the others
@@ -1000,6 +1043,9 @@ def show(doc: dict) -> None:
         print(f"  {item['id']:<6} {item['state']:<10} {item['repo']:<20} {item['title']}{extra}")
         if item["reason"]:
             print(f"         {item['reason']}")
+        if item["delivery"]:
+            asked = item["delivery"]
+            print(f"         delivery by {asked['pr']}: {asked['message'] or 'not checked yet'}")
         if item["pr_url"] and item["state"] == "merge":
             print(f"         {item['pr_url']} checks={item['checks']}")
 
@@ -1047,6 +1093,8 @@ def parser() -> argparse.ArgumentParser:
     given = verb("deliver", "mark an item delivered by a merged pull request, and delete its local draft branch")
     given.add_argument("id")
     given.add_argument("--pr", required=True, help="the merged pull request: its number or address")
+    given.add_argument("--later", action="store_true",
+                       help="only note the request; the driver asks GitHub (for a caller with no login)")
     return top
 
 
