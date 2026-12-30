@@ -451,6 +451,44 @@ class Deliver(Base):
         self.assertEqual(path.read_text(), before)
         self.assertIn(item["branch"], self.git("branch", "--list"))
 
+    def test_later_only_notes_it_and_the_driver_checks(self):
+        item = self.built()
+        self.meute("pause")
+        (self.root / "stublog").mkdir(exist_ok=True)
+        (self.root / "stublog" / "pr-state").write_text("not json")
+        self.meute("deliver", "R-1", "--pr", "42", "--later")
+        self.assertEqual((self.item()["state"], self.item()["delivery"]["state"]), ("merge", "waiting"))
+        self.meute("run")
+        self.assertEqual(self.item()["delivery"]["state"], "waiting", "no answer is tried again")
+        self.assertIn("no answer", self.item()["delivery"]["message"])
+        self.github()
+        self.meute("run")
+        now = self.item()
+        self.assertEqual((now["state"], now["delivery"]), ("delivered", None))
+        self.assertNotIn(item["branch"], self.git("branch", "--list"))
+
+    def test_later_says_why_it_was_refused_and_asks_no_more(self):
+        self.built()
+        self.github(state="OPEN")
+        self.meute("deliver", "R-1", "--pr", "42", "--later")
+        self.meute("run")
+        self.assertEqual(self.item()["delivery"]["state"], "refused")
+        self.assertIn("not merged", self.item()["delivery"]["message"])
+        self.github()
+        self.meute("run")
+        self.assertEqual(self.item()["state"], "merge")
+
+    def test_later_is_dropped_when_the_item_moves_and_checks_what_it_can(self):
+        self.built()
+        self.github()
+        self.assertEqual(self.meute("deliver", "R-1", "--pr", "x", "--later", status=2)["error"], "invalid")
+        self.assertEqual(self.meute("deliver", "R-2", "--pr", "42", "--later", status=4)["error"], "state")
+        self.meute("deliver", "R-1", "--pr", "42", "--later")
+        self.meute("skip", "R-1")
+        self.assertIsNone(self.item()["delivery"])
+        self.meute("run")
+        self.assertEqual(self.item()["state"], "skipped")
+
     def test_a_retry_meanwhile_wins(self):
         self.built()
         store = roadmap.Store(str(self.root))
